@@ -22,6 +22,11 @@
 - Workspace dashboard, target detail, review filters and deterministic sorting.
 - Fictional offline demonstration data and analysis freshness indication.
 
+## Phase 4.1: compact presentation
+
+- Group historical inventory, web responses, headers and related findings without deleting evidence.
+- Present deterministic highlights and preserve access to full source details and prior IDs.
+
 ## Later phases
 
 Any reporting or other capabilities require explicit authorization

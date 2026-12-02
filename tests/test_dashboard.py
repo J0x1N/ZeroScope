@@ -56,7 +56,7 @@ def test_dashboard_metrics_scope_and_freshness(demo, tmp_path):
     assert view.freshness == "Not analyzed"
     assert summary(view) == {
         "Targets": 2,
-        "Open ports": 4,
+        "Open ports": 3,
         "Identified services": 4,
         "Web resources": 4,
         "Observations": 0,
@@ -70,7 +70,7 @@ def test_dashboard_metrics_scope_and_freshness(demo, tmp_path):
     assert counts["Observations"] > 0
     assert counts["Pending review"] == counts["Observations"]
     assert counts["Reviewed"] == 0
-    assert summary(read_view(demo, "192.0.2.10"))["Open ports"] == 3
+    assert summary(read_view(demo, "192.0.2.10"))["Open ports"] == 2
     assert summary(read_view(demo, "192.0.2.20"))["Open ports"] == 1
     result = command(demo, "dashboard", "--target", "192.0.2.10")
     assert result.exit_code == 0, result.output
@@ -96,11 +96,12 @@ def test_target_details_do_not_merge_unrelated_targets(demo):
         "Example Web",
         "/admin",
         "X-Demo",
-        "Incomplete and contradictory",
+        "Highlights",
         "Evidence and imports",
-        "SHA-256",
     ):
         assert text in result.output
+    assert "SHA-256" not in result.output
+    assert "SHA-256" in command(demo, "target", "show", "192.0.2.10", "--verbose").output
     assert "files.example.test" not in result.output
     assert "second-target" not in result.output
     result = command(demo, "target", "show", "192.0.2.20")
@@ -121,7 +122,7 @@ def test_filters_pending_sort_and_original_sources(demo):
     pending = command(demo, "findings", "--pending", "--sort", "target", "--source", "1")
     assert pending.exit_code == 0, pending.output
     assert reviewed[:12] not in pending.output
-    assert "Values (excerpt)" in pending.output
+    assert "Target / category / observed values" in pending.output
     assert "Source #1:" in pending.output
     assert "nmap-initial.xml" in pending.output
     overview = command(demo, "dashboard")
@@ -144,8 +145,8 @@ def test_findings_sort_and_reverse(demo):
         identifier[:12]
         for identifier, _ in sorted(rows, key=lambda row: ((row[1] or "").casefold(), row[0]))
     ]
-    normal = command(demo, "findings", "--sort", "target")
-    reverse = command(demo, "findings", "--sort", "target", "--reverse")
+    normal = command(demo, "findings", "--sort", "target", "--verbose")
+    reverse = command(demo, "findings", "--sort", "target", "--reverse", "--verbose")
     assert normal.exit_code == reverse.exit_code == 0
     assert re.findall(r"ID: ([0-9a-f]{12})", normal.output) == expected
     assert re.findall(r"ID: ([0-9a-f]{12})", reverse.output) == list(reversed(expected))

@@ -10,6 +10,7 @@ vulnerability severity or provide attack guidance. It does not scan networks, ex
 enumeration tools, exploit targets, detect
 vulnerabilities automatically, search CVEs, recommend exploits, attack credentials, integrate
 AI or external APIs, or make network connections. NSE output remains unclassified text.
+Compact highlights are descriptive and do not recommend attacks.
 These technical limitations alone do not establish exam compliance.
 
 Before any exam use, consult the current official exam rules and obtain the necessary

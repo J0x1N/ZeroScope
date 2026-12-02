@@ -95,24 +95,27 @@ def read_view(root: Path, target: str | None = None) -> ViewData:
     return ViewData(root, selected, known, data, findings, imports, last_import, freshness)
 
 
+def latest_ports(rows: list[dict]) -> list[dict]:
+    latest = {}
+    for row in rows:
+        key = (row["target"], row["protocol"], row["number"])
+        if key not in latest or (row["import_id"], row["id"]) > (
+            latest[key]["import_id"],
+            latest[key]["id"],
+        ):
+            latest[key] = row
+    return sorted(latest.values(), key=lambda row: (row["target"], row["protocol"], row["number"]))
+
+
 def summary(view: ViewData) -> dict[str, int]:
-    ports = {
-        (row["target"], row["protocol"], row["number"])
-        for row in view.data["ports"]
-        if row["state"] == "open"
-    }
-    services = {
-        (row["target"], row["protocol"], row["number"], row["service"])
-        for row in view.data["ports"]
-        if row["service"]
-    }
+    ports = latest_ports(view.data["ports"])
     resources = {(row["target"], row["resource_key"]) for row in view.data["resources"]}
     return {
         "Targets": len(view.known_targets)
         if view.target is None
         else int(view.target in view.known_targets),
-        "Open ports": len(ports),
-        "Identified services": len(services),
+        "Open ports": sum(row["state"] == "open" for row in ports),
+        "Identified services": sum(bool(row["service"]) for row in ports),
         "Web resources": len(resources),
         "Observations": len(view.findings),
         "Pending review": sum(row["review_state"] == "unreviewed" for row in view.findings),

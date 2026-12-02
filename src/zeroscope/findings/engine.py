@@ -167,7 +167,7 @@ def analyze(root: Path) -> int:
         raise ImportDataError(f"Cannot analyze stored data: {exc}") from exc
 
 
-def read_findings(root: Path) -> list[dict]:
+def read_findings(root: Path, *, include_inactive: bool = False) -> list[dict]:
     db = root / DATABASE
     if not db.exists():
         return []
@@ -179,7 +179,10 @@ def read_findings(root: Path) -> list[dict]:
                 return []
             if version not in (2, 3):
                 raise ImportDataError(f"Unsupported database schema version: {version}.")
-            rows = connection.execute("SELECT * FROM findings WHERE active = 1 ORDER BY rule, id")
+            query = "SELECT * FROM findings"
+            if not include_inactive:
+                query += " WHERE active = 1"
+            rows = connection.execute(query + " ORDER BY rule, id")
             return [dict(row) for row in rows]
     except sqlite3.Error as exc:
         raise ImportDataError(f"Cannot read findings: {exc}") from exc

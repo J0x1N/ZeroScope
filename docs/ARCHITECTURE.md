@@ -51,12 +51,16 @@ findings inactive. No network, external tools or imported content are executed.
 | `nse_text` | NSE script ID and output as unclassified text. |
 | `incomplete` | Missing service name or URL context. |
 | `duplicates` | Identical selected normalized fields in distinct source records. |
-| `contradictions` | Different explicitly present host states, port fields or HTTP statuses across imports for the same key. |
+| `contradictions` | Different explicitly present host states or port fields across imports for the same key; HTTP responses are excluded. |
 | `changes` | Different explicitly present host states, port fields or HTTP statuses in consecutive imports containing that key. |
 
 These are descriptive categories, not vulnerability classifications. Unknown values do not
 contradict known values; missing ports, resources or fields are not inferred to have changed.
 An observation can differ between imports because time passed, not because either is incorrect.
+Different HTTP statuses are response variants rather than contradictions, since request
+conditions are not recorded. On reanalysis, earlier HTTP contradiction findings become inactive,
+but their IDs, values, evidence and review states are retained and can be inspected with
+`findings --include-inactive` and `findings show ID`.
 URLs are compared literally, unknown URLs remain separate, and no DNS correlation is attempted.
 Multiple-web grouping is restricted to the same imported host address and import. IP addresses
 from the same Nmap host are shown separately. Header classification is deliberately
@@ -68,12 +72,19 @@ No report generation, network code, or external integrations are implemented.
 
 The dashboard and target detail consume a read-only, consistent SQLite snapshot of the same
 normalized records and findings as the rules. Counters use distinct target identifiers (IP
-addresses and URL hosts), open address/protocol/port combinations, named
-address/protocol/port/service combinations, and resource URLs; a resource without a URL is
+addresses and URL hosts), latest-recorded open address/protocol/port combinations, latest-recorded
+named services per address/protocol/port, and resource URLs; a resource without a URL is
 counted separately by source record. A target filter matches the exact normalized IP or URL
 host. Nmap's hostnames appear under their explicitly associated IP but are not used to merge
-other records. The same Nmap host's multiple IPs count separately. Counters preserve historical
-open observations even if a later record says closed.
+other records. The same Nmap host's multiple IPs count separately. Latest means highest import ID,
+then highest record ID within that import; a port omitted from later imports retains its last
+recorded state. This is historical data, not a current-state claim.
+
+Summary views use compact tables capped at 100 columns and escape untrusted values separately
+from application-generated line breaks. Web statuses, sizes, redirects and headers are grouped by
+resource; port differences are grouped instead of repeating change and contradiction findings.
+Grouped findings retain their individual IDs and review states. Summaries show filenames and
+import numbers; verbose target output and individual finding details expose full references.
 
 The dashboard compares the latest import ID to the checkpoint written atomically with the
 findings. It displays `Not analyzed`, `Up to date`, `Outdated`, or `Unknown` for a legacy

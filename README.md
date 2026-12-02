@@ -49,7 +49,9 @@ zeroscope findings review FINDING_ID --state reviewed --workspace /path/to/works
 zeroscope dashboard --workspace /path/to/workspace
 zeroscope dashboard --target 192.0.2.10 --workspace /path/to/workspace
 zeroscope target show 192.0.2.10 --workspace /path/to/workspace
+zeroscope target show 192.0.2.10 --verbose --workspace /path/to/workspace
 zeroscope findings --pending --sort category --workspace /path/to/workspace
+zeroscope findings --include-inactive --verbose --workspace /path/to/workspace
 ```
 
 The path is optional and defaults to the current directory. Initialization creates
@@ -87,19 +89,27 @@ eight characters. `--target` and `--service` match substrings; `--category` is e
 `--source` matches an import ID or a source-path/hash substring. Service filters apply only
 to observations with a reported service. `--pending` hides reviewed observations; `--sort`
 accepts `rule`, `target`, `category`, `review`, or `date`, and `--reverse` reverses the order.
-The list displays value excerpts and original source paths; use `findings show` for full values,
-source hashes and record references.
+The compact list groups related HTTP resource findings and comparison findings while preserving
+each finding ID and review state. It shows value excerpts, import numbers and source filenames.
+`findings --verbose` lists active findings separately. Use `findings show ID` for complete
+stored values, full source paths, hashes and record references. `--include-inactive` includes
+retained inactive findings, whose details remain accessible by ID.
 
 Categories are `observed`, `incomplete`, `contradictory`, `changed`, and `duplicate`. Different
 values across imports are not proof of a simultaneous conflict: imports can reflect different
-times. Changes compare consecutive imports that contain the same key; order means import ID,
-not scan time, and absent values are not interpreted as changes. URLs are grouped by their
+times. Different HTTP responses are displayed as variants, not contradictions; request conditions
+may differ. Legacy HTTP contradiction findings are retained as inactive after reanalysis, with
+their IDs, evidence and review states intact. Changes compare consecutive imports that contain
+the same key; order means import ID, not scan time, and absent values are not interpreted as
+changes. URLs are grouped by their
 literal recorded URL, and URL hosts are not correlated with IP addresses through DNS. Findings
 are descriptive and do not classify vulnerability severity or recommend attacks. See the
 [architecture](docs/ARCHITECTURE.md) for rule definitions and limitations.
 
 The dashboard counts distinct observed target identifiers, open endpoints, named services and
-web resources; these are historical observations, not live state. Target identifiers are
+web resources. Port state and service counters use the latest record per target, protocol and
+port by import order, breaking ties by record order within an import. These are historical
+observations, not live state. An omitted port is not assumed closed. Target identifiers are
 recorded IP addresses and URL hosts, not inferred DNS associations. Target selection is an
 exact address or URL host (case-insensitive for names); hostnames recorded by Nmap are shown
 under their associated IP, but are not automatically merged with URL hosts. Resources with no
@@ -107,6 +117,11 @@ URL are included in global resource counts but cannot be assigned to a target. F
 reflect the last analysis and may be stale. The last import and analysis freshness are always
 workspace-wide, even when a target is selected. Version-2 workspaces show unknown freshness
 until `analyze` runs. `NO_COLOR=1` disables terminal colors.
+
+The target view groups ports and web resources and highlights differences, incomplete data,
+versions, redirects and other/custom headers. `target show TARGET --verbose` includes every
+stored target record, finding ID, full source path and hash; original file bytes remain available
+with `evidence`. Displayed terminal control characters from imported data are escaped.
 
 ## Fictional demo
 

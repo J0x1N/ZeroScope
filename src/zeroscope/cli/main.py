@@ -24,7 +24,15 @@ from zeroscope.storage.database import (
 )
 from zeroscope.storage.views import read_view
 from zeroscope.ui.terminal import console, error_console, safe, show_banner
-from zeroscope.ui.views import show_dashboard, show_finding, show_target, sort_findings
+from zeroscope.ui.views import (
+    display_title,
+    finding_category,
+    show_dashboard,
+    show_findings,
+    show_target,
+    sort_findings,
+    values,
+)
 
 app = typer.Typer(
     help="Organize security assessment work locally.",
@@ -265,23 +273,36 @@ def dashboard(
 def target_show(
     target: Annotated[str, typer.Argument(help="Exact address or recorded URL host.")],
     workspace: WorkspaceOption = Path("."),
+    verbose: Annotated[
+        bool, typer.Option("--verbose", "-v", help="Show full history and evidence.")
+    ] = False,
 ) -> None:
     """Show stored information for one explicitly identified target."""
     try:
         view = read_view(workspace_root(workspace), target)
         if view.target not in view.known_targets:
             raise ImportDataError(f"Target not found: {target}")
+        show_banner()
+        show_target(console, view, verbose=verbose)
     except (WorkspaceError, ImportDataError) as exc:
         _show_error(exc)
-    show_banner()
-    show_target(console, view)
 
 
 def _sources(row: dict) -> list:
     try:
-        return json.loads(row["sources_json"])
+        refs = json.loads(row["sources_json"])
     except (json.JSONDecodeError, TypeError) as exc:
         raise ImportDataError("Invalid finding source data in database.") from exc
+    if not isinstance(refs, list) or not all(
+        isinstance(ref, list)
+        and len(ref) == 3
+        and isinstance(ref[0], int)
+        and isinstance(ref[1], str)
+        and isinstance(ref[2], int)
+        for ref in refs
+    ):
+        raise ImportDataError("Invalid finding source data in database.")
+    return refs
 
 
 def _resolve(rows: list[dict], identifier: str) -> dict:
@@ -312,19 +333,25 @@ def findings_list(
         FindingSort, typer.Option("--sort", help="Order observations by field.")
     ] = FindingSort.rule,
     reverse: Annotated[bool, typer.Option("--reverse", help="Reverse the sort order.")] = False,
+    verbose: Annotated[
+        bool, typer.Option("--verbose", "-v", help="List every finding separately.")
+    ] = False,
+    include_inactive: Annotated[
+        bool, typer.Option("--include-inactive", help="Include retained inactive findings.")
+    ] = False,
 ) -> None:
     """List active observations (run analyze after importing)."""
     if ctx.invoked_subcommand is not None:
         return
     try:
         root = workspace_root(workspace)
-        rows = read_findings(root)
+        rows = read_findings(root, include_inactive=include_inactive)
         if target:
             rows = [r for r in rows if target.casefold() in (r["target"] or "").casefold()]
         if service:
             rows = [r for r in rows if service.casefold() in (r["service"] or "").casefold()]
         if category:
-            rows = [r for r in rows if r["category"].casefold() == category.casefold()]
+            rows = [r for r in rows if finding_category(r).casefold() == category.casefold()]
         if pending:
             rows = [r for r in rows if r["review_state"] == "unreviewed"]
         if source:
@@ -350,15 +377,14 @@ def findings_list(
         metadata = evidence_metadata(root, ids) if ids else {}
         if set(metadata) != ids:
             raise ImportDataError("A referenced import is missing from the database.")
+        if rows:
+            show_banner()
+            show_findings(console, rows, metadata, verbose=verbose)
     except (WorkspaceError, ImportDataError) as exc:
         _show_error(exc)
     if not rows:
         console.print("No matching observations. Run 'zeroscope analyze' after importing.")
         return
-    show_banner()
-    for row in rows:
-        show_finding(console, row, _sources(row), metadata)
-    console.print("IDs are abbreviated; use at least 8 characters with 'findings show'.")
 
 
 @findings_app.command("show")
@@ -369,11 +395,14 @@ def finding_show(
     """Show an observation and its original values and evidence references."""
     try:
         root = workspace_root(workspace)
-        row = _resolve(read_findings(root), identifier)
+        row = _resolve(read_findings(root, include_inactive=True), identifier)
         refs = _sources(row)
         metadata = evidence_metadata(root, {ref[0] for ref in refs})
         if len(metadata) != len({ref[0] for ref in refs}):
             raise ImportDataError("A referenced import is missing from the database.")
+        records = values(row)
+        category = finding_category(row)
+        title = display_title(row)
     except (WorkspaceError, ImportDataError) as exc:
         _show_error(exc)
     for label, value in (
@@ -381,14 +410,31 @@ def finding_show(
         ("Rule", row["rule"]),
         ("Target", row["target"] or "(unknown)"),
         ("Service", row["service"] or "(not applicable)"),
-        ("Category", row["category"]),
-        ("Title", row["title"]),
+        ("Category", category),
+        ("Title", title),
         ("Description", row["description"]),
         ("Created", row["created_at"]),
         ("Review", row["review_state"]),
-        ("Original values", row["values_json"]),
+        ("Status", "active" if row["active"] else "inactive (retained)"),
     ):
-        console.print(Text.assemble((label + ": ", "bold"), safe(value)))
+        console.print(
+            Text.assemble((label + ": ", "bold"), safe(value)), width=min(console.width, 100)
+        )
+    if category != row["category"]:
+        console.print(
+            "Stored legacy category: contradictory (HTTP request conditions unknown).",
+            width=min(console.width, 100),
+        )
+    console.print(Text("Original values:", style="bold"))
+    for record in records:
+        console.print(
+            Text(safe(f"  Import #{record.get('import_id')}:")), width=min(console.width, 100)
+        )
+        for key, value in record.items():
+            console.print(
+                Text.assemble(("    " + safe(key) + ": ", "cyan"), safe(value)),
+                width=min(console.width, 100),
+            )
     console.print(Text("Evidence references:", style="bold"))
     for import_id, table, record_id in refs:
         item = metadata[import_id]
@@ -399,7 +445,8 @@ def finding_show(
                     f"SHA-256 {item['sha256']}, source {item['source_path']}, "
                     f"imported {item['imported_at']}"
                 )
-            )
+            ),
+            width=min(console.width, 100),
         )
 
 

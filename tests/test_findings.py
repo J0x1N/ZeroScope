@@ -319,7 +319,7 @@ def test_terminal_control_sequences_are_rendered_safely(tmp_path):
     shown = command(tmp_path, "findings", "show", identifier)
     assert shown.exit_code == 0, shown.output
     assert "\x1b" not in shown.output and "\x9b" not in shown.output
-    assert "\\u001b" in shown.output
+    assert "\\x1b" in shown.output
     assert safe("\x1b\u202e\x9b") == "\\x1b\\u202e\\x9b"
 
 

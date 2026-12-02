@@ -24,6 +24,8 @@ Rule tests cover classification, comparisons and traceability. Database version-
 and version-2 workspaces are migrated to version 3 on `analyze`; keep backups of sensitive
 workspaces before using new versions. Dashboard tests exercise empty workspaces, stale
 checkpoints, review filters, narrow and plain output, malformed state, and terminal controls.
+Compact-view tests additionally cover grouping, historical port states, retained legacy
+findings, unchanged evidence, and 80/120/200-column output.
 The [README](../README.md#fictional-demo) describes an entirely offline fictional demo.
 
 Workspaces and their contents may contain sensitive information. Do not commit them, databases,

@@ -332,6 +332,8 @@ def comparison_groups(data: Snapshot) -> Iterable[tuple]:
 def contradictions(data: Snapshot) -> Iterable[Finding]:
     """Report differing explicitly present values across imports."""
     for kind, key, rows, _, signatures, fields in comparison_groups(data):
+        if kind == "resources":
+            continue
         if any(
             len(
                 {

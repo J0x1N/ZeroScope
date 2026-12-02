@@ -1,160 +1,500 @@
-"""Accessible Rich presentation for workspace and target views."""
+"""Compact, source-aware presentation of stored observations."""
 
+import json
+from collections import defaultdict
+from collections.abc import Iterable
+
+from rich import box
 from rich.console import Console
-from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from zeroscope.storage.views import ViewData, summary
+from zeroscope.core.observations import ImportDataError
+from zeroscope.findings.rules import STANDARD_HEADERS
+from zeroscope.storage.views import ViewData, latest_ports, summary
 from zeroscope.ui.terminal import safe
 
+MAX_WIDTH = 100
 
-def section(console: Console, title: str, lines: list[str], style: str = "") -> None:
-    content = Text(title + "\n", style="bold cyan")
-    content.append(
-        "\n".join(safe(line) for line in lines) if lines else "None recorded.", style=style
-    )
-    console.print(Panel(content, border_style="cyan"))
+
+def source_name(path: str) -> str:
+    return path.replace("\\", "/").rsplit("/", 1)[-1]
+
+
+def values(row: dict) -> list[dict]:
+    try:
+        result = json.loads(row["values_json"])
+    except (ValueError, TypeError) as exc:
+        raise ImportDataError("Invalid finding values in database.") from exc
+    if not isinstance(result, list) or not all(isinstance(item, dict) for item in result):
+        raise ImportDataError("Invalid finding values in database.")
+    return result
+
+
+def finding_category(row: dict) -> str:
+    records = values(row)
+    if (
+        row["rule"] == "contradictions"
+        and records
+        and all(item.get("table") == "web_resources" for item in records)
+    ):
+        return "observed"
+    return row["category"]
+
+
+def display_title(row: dict) -> str:
+    records = values(row)
+    if (
+        row["rule"] in ("changes", "contradictions")
+        and records
+        and all(item.get("table") == "web_resources" for item in records)
+    ):
+        return "HTTP response variants"
+    return row["title"]
+
+
+def _width(console: Console) -> int:
+    return min(console.width, MAX_WIDTH)
+
+
+def heading(console: Console, title: str) -> None:
+    console.print(Text(title, style="bold cyan"), width=_width(console))
+
+
+def table(console: Console, title: str, columns: tuple[str, ...], rows: list[tuple]) -> None:
+    heading(console, title)
+    if not rows:
+        console.print("None recorded.", width=_width(console))
+        return
+    if console.width < 55:
+        for row in rows:
+            for label, item in zip(columns, row):
+                content = Text(label + ": ", style="cyan")
+                content.append_text(item if isinstance(item, Text) else Text(safe(item)))
+                console.print(content, width=_width(console))
+            console.print(width=_width(console))
+        return
+    result = Table(box=box.SIMPLE, show_edge=False, pad_edge=False, padding=(0, 1))
+    for label in columns:
+        result.add_column(label, overflow="fold", header_style="bold cyan")
+    for row in rows:
+        result.add_row(*(item if isinstance(item, Text) else Text(safe(item)) for item in row))
+    console.print(result, width=_width(console))
+
+
+def _imports(rows: Iterable[dict]) -> str:
+    return ", ".join(f"#{number}" for number in sorted({r["import_id"] for r in rows}))
+
+
+def _distinct(rows: list[dict], field: str) -> str:
+    grouped: dict[str, list[dict]] = defaultdict(list)
+    for row in rows:
+        value = row.get(field)
+        if value is not None and value != "":
+            grouped[str(value)].append(row)
+    return "; ".join(f"{value} ({_imports(items)})" for value, items in grouped.items()) or "-"
 
 
 def show_dashboard(console: Console, view: ViewData) -> None:
     counts = summary(view)
-    if console.width < 55:
-        last_import = view.last_import["imported_at"] if view.last_import else "None"
-        rows = [
-            f"Workspace: {view.root.name or view.root}",
-            f"Scope: {view.target if view.target is not None else 'All targets'}",
-            *(f"{label}: {count}" for label, count in counts.items()),
-            f"Last import (workspace): {last_import}",
-            f"Analysis (workspace): {view.freshness}",
-        ]
-        section(console, "Dashboard", rows)
-        console.print(
-            Text("Counts describe recorded observations, not current live state.", style="dim")
-        )
-        return
-    grid = Table.grid(padding=(0, 2), expand=False)
-    grid.add_column(style="cyan")
-    grid.add_column(overflow="fold")
-    grid.add_row("Workspace", Text(safe(view.root.name or view.root)))
-    grid.add_row("Scope", Text(safe(view.target if view.target is not None else "All targets")))
-    for label, count in counts.items():
-        grid.add_row(label, str(count))
-    grid.add_row(
-        "Last import (workspace)",
-        Text(safe(view.last_import["imported_at"] if view.last_import else "None")),
-    )
-    style = "yellow" if view.freshness != "Up to date" else "green"
-    grid.add_row("Analysis (workspace)", Text(safe(view.freshness), style=style))
-    console.print(Panel(grid, title=Text("Dashboard", style="bold cyan"), border_style="cyan"))
+    rows = [
+        ("Workspace", view.root.name or str(view.root)),
+        ("Scope", view.target if view.target is not None else "All targets"),
+        *((label, str(count)) for label, count in counts.items()),
+        (
+            "Last import (workspace)",
+            view.last_import["imported_at"] if view.last_import else "None",
+        ),
+        ("Analysis (workspace)", view.freshness),
+    ]
+    table(console, "Dashboard", ("Metric", "Value"), rows)
     console.print(
-        Text("Counts describe recorded observations, not current live state.", style="dim")
+        Text("Ports: latest recorded state by import order; not live state.", style="dim"),
+        width=_width(console),
     )
 
 
-def _finding_line(row: dict) -> str:
-    return (
-        f"{row['id'][:12]} | {row['category']} | {row['title']} | "
-        f"{row['review_state']} | values: {row['values_json']}"
-    )
+def _resource_groups(view: ViewData) -> dict[str, list[dict]]:
+    groups: dict[str, list[dict]] = defaultdict(list)
+    for row in view.data["resources"]:
+        groups[row["resource_key"]].append(row)
+    return dict(groups)
 
 
-def show_target(console: Console, view: ViewData) -> None:
-    section(
-        console,
-        "Target",
-        [
-            f"Identifier: {view.target}",
-            "Matching: exact recorded address or URL host",
-            f"Analysis (workspace): {view.freshness}",
-        ],
+def _port_differences(rows: list[dict]) -> list[tuple]:
+    groups: dict[tuple, dict[int, list[dict]]] = defaultdict(lambda: defaultdict(list))
+    for row in rows:
+        groups[(row["protocol"], row["number"])][row["import_id"]].append(row)
+    result = []
+    for (protocol, number), imports in sorted(groups.items()):
+        ids = sorted(imports)
+        for before, after in zip(ids, ids[1:]):
+            changes = []
+            for field in ("state", "service", "product", "version"):
+                old = {str(r[field]) for r in imports[before] if r[field] not in (None, "")}
+                new = {str(r[field]) for r in imports[after] if r[field] not in (None, "")}
+                if old and new and old != new:
+                    changes.append(f"{field}: {', '.join(sorted(old))} -> {', '.join(sorted(new))}")
+            if changes:
+                result.append(
+                    (f"{protocol}/{number}", "; ".join(changes), f"#{before} -> #{after}")
+                )
+    return result
+
+
+def _highlight_rows(view: ViewData) -> list[tuple]:
+    rows = [
+        ("Port difference", f"{port}: {change}", source)
+        for port, change, source in _port_differences(view.data["ports"])
+    ]
+    missing = [
+        row for row in latest_ports(view.data["ports"]) if row["service"] and not row["version"]
+    ]
+    for row in missing:
+        rows.append(
+            (
+                "Incomplete",
+                f"{row['protocol']}/{row['number']}: version not reported",
+                f"#{row['import_id']}",
+            )
+        )
+    for row in latest_ports(view.data["ports"]):
+        if not row["service"]:
+            rows.append(
+                (
+                    "Incomplete",
+                    f"{row['protocol']}/{row['number']}: service not reported",
+                    f"#{row['import_id']}",
+                )
+            )
+    versions = [row for row in latest_ports(view.data["ports"]) if row["version"]]
+    if versions:
+        rows.append(
+            (
+                "Versions",
+                f"{len(versions)} latest port records include versions; see inventory",
+                _imports(versions),
+            )
+        )
+    resources = _resource_groups(view)
+    redirected = [row for row in view.data["resources"] if row["redirect"]]
+    if redirected:
+        rows.append(
+            (
+                "Redirects",
+                f"{len({r['resource_key'] for r in redirected})} resources; see inventory",
+                _imports(redirected),
+            )
+        )
+    custom = [row for row in view.data["headers"] if row["name"].lower() not in STANDARD_HEADERS]
+    if custom:
+        rows.append(
+            ("Other/custom headers", f"{len(custom)} recorded; see headers", _imports(custom))
+        )
+    variants = [
+        row
+        for group in resources.values()
+        if len({r["status"] for r in group}) > 1
+        for row in group
+    ]
+    if variants:
+        rows.append(
+            (
+                "HTTP response variants",
+                "Request conditions unknown; see web resources",
+                _imports(variants),
+            )
+        )
+    return rows
+
+
+def show_target(console: Console, view: ViewData, *, verbose: bool = False) -> None:
+    console.print(
+        Text(safe(f"Target: {view.target} | Analysis (workspace): {view.freshness}")),
+        width=_width(console),
     )
     hosts = view.data["hosts"]
     names = view.data["hostnames"]
-    section(
+    general = []
+    if hosts:
+        latest = max(hosts, key=lambda row: (row["import_id"], row["id"]))
+        general.append(("Latest host state", f"{latest['state']} (#{latest['import_id']})"))
+    for name in sorted({row["name"] for row in names}):
+        general.append(("Hostname", f"{name} ({_imports(r for r in names if r['name'] == name)})"))
+    table(console, "General", ("Field", "Observed"), general)
+
+    ports = latest_ports(view.data["ports"])
+    table(
         console,
-        "IP and hostnames",
+        "Ports and services (latest recorded; historical)",
+        ("Port", "State", "Service / product / version", "Import"),
         [
-            f"Address: {row['target']} | state: {row['state']} | import #{row['import_id']}"
-            for row in hosts
-        ]
-        + [f"Hostname: {row['name']} | import #{row['import_id']}" for row in names],
-    )
-    section(
-        console,
-        "Ports and services",
-        [
-            f"{r['protocol']}/{r['number']} | {r['state']} | service: {r['service'] or '-'} | "
-            f"product: {r['product'] or '-'} | version: {r['version'] or '-'} | "
-            f"import #{r['import_id']}"
-            for r in view.data["ports"]
+            (
+                f"{r['protocol']}/{r['number']}",
+                r["state"],
+                " / ".join(
+                    str(r[key]) if r[key] else "-" for key in ("service", "product", "version")
+                ),
+                f"#{r['import_id']}",
+            )
+            for r in ports
         ],
     )
-    section(
+    resources = _resource_groups(view)
+    table(
         console,
-        "Web resources",
+        "Web resources (observed values)",
+        ("URL", "HTTP / size / redirect"),
         [
-            f"{r['url'] or r['path'] or '(unknown)'} | HTTP {r['status']} | "
-            f"size: {r['size'] if r['size'] is not None else '-'} | "
-            f"redirect: {r['redirect'] or '-'} | import #{r['import_id']}"
-            for r in view.data["resources"]
+            (
+                rows[0]["url"] or rows[0]["path"] or "(unknown)",
+                f"HTTP: {_distinct(rows, 'status')}; size: {_distinct(rows, 'size')}; "
+                f"redirect: {_distinct(rows, 'redirect')}",
+            )
+            for rows in resources.values()
         ],
     )
-    section(
-        console,
-        "HTTP headers",
-        [
-            f"{r['url'] or '(unknown)'} | {r['name']}: {r['value']} | import #{r['import_id']}"
-            for r in view.data["headers"]
-        ],
-    )
-    section(
-        console,
-        "Observations",
-        [
-            _finding_line(r)
-            for r in view.findings
-            if r["category"] not in ("incomplete", "contradictory")
-        ],
-    )
-    section(
-        console,
-        "Incomplete and contradictory",
-        [
-            _finding_line(r)
-            for r in view.findings
-            if r["category"] in ("incomplete", "contradictory")
-        ],
-        style="yellow",
-    )
-    section(
+    header_groups: dict[str, list[dict]] = defaultdict(list)
+    for row in view.data["headers"]:
+        header_groups[row["resource_key"]].append(row)
+    header_rows = []
+    for rows in header_groups.values():
+        grouped: dict[tuple[str, str], list[dict]] = defaultdict(list)
+        for row in rows:
+            grouped[(row["name"], row["value"])].append(row)
+        header_rows.append(
+            (
+                rows[0]["url"] or rows[0]["path"] or "(unknown)",
+                "; ".join(
+                    f"{name}: {value} ({_imports(items)})"
+                    for (name, value), items in grouped.items()
+                ),
+            )
+        )
+    table(console, "HTTP headers (grouped by resource)", ("URL", "Headers"), header_rows)
+    table(console, "Highlights", ("Type", "Observed", "Imports"), _highlight_rows(view))
+    table(
         console,
         "Evidence and imports",
+        ("Import", "Source"),
+        [(f"#{r['id']}", source_name(r["source_path"])) for r in view.imports],
+    )
+    console.print(
+        Text("Differences are descriptive; HTTP request conditions may differ.", style="dim"),
+        width=_width(console),
+    )
+    if verbose:
+        show_target_details(console, view)
+
+
+def _record_text(record: dict) -> str:
+    fields = (
+        "protocol",
+        "number",
+        "state",
+        "service",
+        "product",
+        "version",
+        "name",
+        "output",
+        "url",
+        "path",
+        "status",
+        "size",
+        "redirect",
+        "content_type",
+        "value",
+    )
+    parts = [f"{key}={record[key]}" for key in fields if record.get(key) not in (None, "")]
+    return "; ".join(parts) or "(no displayed values)"
+
+
+def _record_brief(record: dict) -> str:
+    if record.get("table") == "scripts":
+        return f"{record.get('name', '')}: {record.get('output', '')}"
+    if record.get("protocol") and record.get("number") is not None:
+        parts = [
+            f"{record['protocol']}/{record['number']}",
+            *(
+                str(record[key])
+                for key in ("state", "service", "product", "version")
+                if record.get(key)
+            ),
+        ]
+        return " ".join(parts)
+    if record.get("table") == "http_headers":
+        return f"{record.get('name', '')}: {record.get('value', '')}"
+    if record.get("table") == "web_resources":
+        return f"HTTP {record.get('status', '-')} {record.get('url') or record.get('path') or ''}"
+    return str(record.get("name") or record.get("state") or record.get("url") or "(none)")
+
+
+def show_target_details(console: Console, view: ViewData) -> None:
+    rows = []
+    for kind in ("hosts", "ports", "hostnames", "scripts", "resources", "headers"):
+        for record in view.data[kind]:
+            rows.append(
+                (f"{kind} #{record['id']}", _record_text(record), f"#{record['import_id']}")
+            )
+    table(console, "All recorded values", ("Type", "Values", "Import"), rows)
+    table(
+        console,
+        "All findings",
+        ("ID", "Category / title", "Review"),
         [
-            f"#{r['id']} | {r['kind']} | {r['source_path']} | SHA-256 {r['sha256']} | "
-            f"{r['imported_at']}"
-            for r in view.imports
+            (row["id"][:12], f"{finding_category(row)} | {display_title(row)}", row["review_state"])
+            for row in view.findings
         ],
     )
-
-
-def show_finding(console: Console, row: dict, references: list, metadata: dict[int, dict]) -> None:
-    values = row["values_json"]
-    excerpt = values if len(values) <= 200 else values[:200] + "..."
-    body = Text()
-    body.append(safe(f"ID: {row['id'][:12]}\nTitle: {row['title']}\n"))
-    body.append(safe(f"Target: {row['target'] or '(unknown)'} | Review: {row['review_state']}\n"))
-    body.append("Category: ")
-    body.append(
-        safe(row["category"]),
-        style="yellow" if row["category"] in ("incomplete", "contradictory") else "",
+    table(
+        console,
+        "Full evidence references",
+        ("Import", "Source / SHA-256"),
+        [(f"#{r['id']}", f"{r['source_path']} | SHA-256 {r['sha256']}") for r in view.imports],
     )
-    body.append(safe(f"\nValues (excerpt): {excerpt}\n"))
-    ids = sorted({ref[0] for ref in references})
-    for import_id in ids:
-        body.append(safe(f"Source #{import_id}: {metadata[import_id]['source_path']}\n"))
-    title = Text("Observation", style="bold cyan")
-    console.print(Panel(body, title=title, border_style="cyan"))
+
+
+def _comparison_key(row: dict) -> tuple | None:
+    if row["rule"] not in ("changes", "contradictions"):
+        return None
+    records = values(row)
+    if not records:
+        return None
+    item = records[0]
+    return (
+        item.get("table"),
+        item.get("target"),
+        item.get("protocol"),
+        item.get("number"),
+        item.get("url"),
+    )
+
+
+def _group_key(row: dict) -> tuple | None:
+    if row["rule"] in ("web_paths", "http_status", "redirects", "changes", "contradictions"):
+        records = values(row)
+        if records and all(record.get("table") == "web_resources" for record in records):
+            first = records[0]
+            return ("resource", first.get("target"), first.get("resource_key"))
+    return _comparison_key(row)
+
+
+def group_findings(rows: list[dict], verbose: bool) -> list[list[dict]]:
+    groups: list[list[dict]] = []
+    positions: dict[tuple, int] = {}
+    for row in rows:
+        key = None if verbose else _group_key(row)
+        if key is not None and key in positions:
+            groups[positions[key]].append(row)
+        else:
+            if key is not None:
+                positions[key] = len(groups)
+            groups.append([row])
+    return groups
+
+
+def _comparison_summary(group: list[dict]) -> str:
+    records = list(
+        {(r["import_id"], r["table"], r["id"]): r for row in group for r in values(row)}.values()
+    )
+    if not records:
+        return "(none)"
+    if records[0]["table"] == "ports":
+        differences = _port_differences(records)
+        if differences:
+            return "; ".join(f"{port}: {change} ({source})" for port, change, source in differences)
+    if records[0]["table"] == "web_resources":
+        return f"HTTP: {_distinct(records, 'status')} (request conditions unknown)"
+    return f"state: {_distinct(records, 'state')}"
+
+
+def _web_summary(group: list[dict]) -> str:
+    records = list(
+        {(r["import_id"], r["table"], r["id"]): r for row in group for r in values(row)}.values()
+    )
+    if not records:
+        return "(none)"
+    first = records[0]
+    url = first.get("url") or first.get("path") or "(unknown)"
+    suffix = " (request conditions unknown)" if len({r.get("status") for r in records}) > 1 else ""
+    return (
+        f"{url}; HTTP: {_distinct(records, 'status')}; size: {_distinct(records, 'size')}; "
+        f"redirect: {_distinct(records, 'redirect')}{suffix}"
+    )
+
+
+def show_findings(
+    console: Console, rows: list[dict], metadata: dict[int, dict], *, verbose: bool = False
+) -> None:
+    groups = group_findings(rows, verbose)
+    output = []
+    used = set()
+    for group in groups:
+        references = [json.loads(row["sources_json"]) for row in group]
+        ids = sorted({ref[0] for refs in references for ref in refs})
+        used.update(ids)
+        label = Text()
+        for index, row in enumerate(group):
+            if index:
+                label.append("\n")
+            label.append(
+                safe(
+                    f"ID: {row['id'][:12]} ({row['review_state']}"
+                    f"{', inactive' if not row['active'] else ''})"
+                )
+            )
+            if len(group) > 1:
+                label.append("\n")
+                label.append(safe(f"  {finding_category(row)}"))
+        key = _group_key(group[0])
+        is_resource = key is not None and key[0] == "resource"
+        if len(group) > 1 and is_resource:
+            title = "Web resource observations"
+        elif len(group) > 1:
+            title = "Observed differences"
+        else:
+            title = display_title(group[0])
+        category = (
+            ("observed" if is_resource else "difference")
+            if len(group) > 1
+            else finding_category(group[0])
+        )
+        first = group[0]
+        records = values(first)
+        latest = (
+            max(records, key=lambda record: (record.get("import_id", 0), record.get("id", 0)))
+            if records
+            else None
+        )
+        raw = (
+            _web_summary(group)
+            if is_resource and len(group) > 1
+            else _comparison_summary(group)
+            if _comparison_key(first) is not None
+            else _record_brief(latest)
+            if latest
+            else "(none)"
+        )
+        excerpt = raw if verbose or len(raw) <= 65 else raw[:62] + "..."
+        info = (
+            f"{first['target'] or '(unknown)'} | {category} | {title}: {excerpt}"
+            f" ({', '.join(f'#{number}' for number in ids)})"
+        )
+        output.append((label, info))
+    table(console, "Observations", ("ID / review", "Target / category / observed values"), output)
+    heading(console, "Sources")
+    for number in sorted(used):
+        console.print(
+            Text(safe(f"Source #{number}: {source_name(metadata[number]['source_path'])}")),
+            width=_width(console),
+        )
+    console.print(
+        Text(
+            "Use 'findings show ID' for full values and evidence; --verbose lists every ID.",
+            style="dim",
+        ),
+        width=_width(console),
+    )
 
 
 def sort_findings(rows: list[dict], order: str, reverse: bool) -> list[dict]:
@@ -167,6 +507,11 @@ def sort_findings(rows: list[dict], order: str, reverse: bool) -> list[dict]:
     }
     return sorted(
         rows,
-        key=lambda row: (str(row[fields[order]] or "").casefold(), row["id"]),
+        key=lambda row: (
+            str(
+                finding_category(row) if order == "category" else row[fields[order]] or ""
+            ).casefold(),
+            row["id"],
+        ),
         reverse=reverse,
     )
