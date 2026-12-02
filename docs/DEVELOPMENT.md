@@ -21,7 +21,10 @@ code. CI runs these checks on Linux, Windows, and macOS.
 The example inputs in `tests/fixtures/` are fictional. Tests cover parsers, source hashes,
 duplicate identity, transactional rollback, evidence restoration, and invalid inputs.
 Rule tests cover classification, comparisons and traceability. Database version-1 workspaces
-are migrated on `analyze`; keep backups of sensitive workspaces before using new versions.
+and version-2 workspaces are migrated to version 3 on `analyze`; keep backups of sensitive
+workspaces before using new versions. Dashboard tests exercise empty workspaces, stale
+checkpoints, review filters, narrow and plain output, malformed state, and terminal controls.
+The [README](../README.md#fictional-demo) describes an entirely offline fictional demo.
 
 Workspaces and their contents may contain sensitive information. Do not commit them, databases,
 credentials, or lab output; inspect staged changes even with `.gitignore` in place.

@@ -262,7 +262,7 @@ def test_analysis_migrates_idempotently_and_preserves_review_and_evidence(tmp_pa
             == "reviewed"
         )
         assert connection.execute("SELECT original FROM imports").fetchone()[0] == original
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 3
     assert command(tmp_path, "services").exit_code == 0
     assert command(tmp_path, "imports").exit_code == 0
 

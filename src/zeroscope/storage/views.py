@@ -1,0 +1,120 @@
+"""Read consistent, local snapshots for terminal views."""
+
+import sqlite3
+from contextlib import closing
+from dataclasses import dataclass
+from ipaddress import ip_address
+from pathlib import Path
+
+from zeroscope.core.observations import ImportDataError
+from zeroscope.findings.engine import snapshot
+from zeroscope.findings.rules import Snapshot
+from zeroscope.storage.database import DATABASE
+
+
+@dataclass
+class ViewData:
+    root: Path
+    target: str | None
+    known_targets: set[str]
+    data: Snapshot
+    findings: list[dict]
+    imports: list[dict]
+    last_import: dict | None
+    freshness: str
+
+
+def target_key(value: str) -> str:
+    try:
+        return str(ip_address(value))
+    except ValueError:
+        return value.casefold()
+
+
+def read_view(root: Path, target: str | None = None) -> ViewData:
+    selected = target_key(target) if target is not None else None
+    db = root / DATABASE
+    empty = {
+        name: [] for name in ("hosts", "ports", "hostnames", "scripts", "resources", "headers")
+    }
+    if not db.exists():
+        return ViewData(root, selected, set(), empty, [], [], None, "No imports")
+    try:
+        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN")
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version not in (1, 2, 3):
+                raise ImportDataError(f"Unsupported database schema version: {version}.")
+            data = snapshot(conn)
+            imports = [
+                dict(row)
+                for row in conn.execute(
+                    "SELECT id, kind, source_path, sha256, imported_at FROM imports ORDER BY id"
+                )
+            ]
+            last_import = imports[-1] if imports else None
+            findings = (
+                [dict(row) for row in conn.execute("SELECT * FROM findings WHERE active = 1")]
+                if version >= 2
+                else []
+            )
+            if not imports:
+                freshness = "No imports"
+            elif version == 1:
+                freshness = "Not analyzed"
+            elif version == 2:
+                freshness = "Unknown (legacy analysis; run analyze)"
+            else:
+                state = conn.execute(
+                    "SELECT last_import_id FROM analysis_state WHERE id = 1"
+                ).fetchone()
+                if state is None:
+                    raise ImportDataError("Analysis state is missing from the database.")
+                freshness = (
+                    "Up to date" if state[0] == last_import["id"] else "Outdated (run analyze)"
+                )
+    except sqlite3.Error as exc:
+        raise ImportDataError(f"Cannot read workspace view: {exc}") from exc
+    known = {
+        target_key(row["target"])
+        for kind in ("hosts", "resources")
+        for row in data[kind]
+        if row["target"]
+    }
+    if selected is not None:
+        data = {
+            kind: [row for row in rows if row["target"] and target_key(row["target"]) == selected]
+            for kind, rows in data.items()
+        }
+        findings = [
+            row for row in findings if row["target"] and target_key(row["target"]) == selected
+        ]
+        relevant = {row["import_id"] for rows in data.values() for row in rows}
+        imports = [row for row in imports if row["id"] in relevant]
+    return ViewData(root, selected, known, data, findings, imports, last_import, freshness)
+
+
+def summary(view: ViewData) -> dict[str, int]:
+    ports = {
+        (row["target"], row["protocol"], row["number"])
+        for row in view.data["ports"]
+        if row["state"] == "open"
+    }
+    services = {
+        (row["target"], row["protocol"], row["number"], row["service"])
+        for row in view.data["ports"]
+        if row["service"]
+    }
+    resources = {(row["target"], row["resource_key"]) for row in view.data["resources"]}
+    return {
+        "Targets": len(view.known_targets)
+        if view.target is None
+        else int(view.target in view.known_targets),
+        "Open ports": len(ports),
+        "Identified services": len(services),
+        "Web resources": len(resources),
+        "Observations": len(view.findings),
+        "Pending review": sum(row["review_state"] == "unreviewed" for row in view.findings),
+        "Reviewed": sum(row["review_state"] == "reviewed" for row in view.findings),
+    }

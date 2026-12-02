@@ -5,7 +5,7 @@
 ZeroScope is a local-first foundation for organizing security assessment work. The current
 release imports previously collected local Nmap XML, Gobuster text, and HTTP responses into
 workspace-local SQLite storage and organizes those records using deterministic descriptive rules.
-It performs no network connections, scanning, enumeration,
+Rich dashboards present the locally stored results. It performs no network connections, scanning, enumeration,
 exploitation, vulnerability detection, credential attacks, or AI/API integration.
 
 > **OSCP+ compliance is not confirmed.** An official response from OffSec is pending. Do not
@@ -46,6 +46,10 @@ zeroscope findings --workspace /path/to/workspace --target 192.0.2.10 --category
 zeroscope findings --workspace /path/to/workspace --service https --source 1
 zeroscope findings show FINDING_ID --workspace /path/to/workspace
 zeroscope findings review FINDING_ID --state reviewed --workspace /path/to/workspace
+zeroscope dashboard --workspace /path/to/workspace
+zeroscope dashboard --target 192.0.2.10 --workspace /path/to/workspace
+zeroscope target show 192.0.2.10 --workspace /path/to/workspace
+zeroscope findings --pending --sort category --workspace /path/to/workspace
 ```
 
 The path is optional and defaults to the current directory. Initialization creates
@@ -73,15 +77,18 @@ without overwriting. HTTP headers, bodies and NSE text are also available in the
 SHA-256 detects changes to stored bytes but is not a signature or protection against an attacker
 modifying both the bytes and hash.
 
-`analyze` processes stored records only, without modifying original evidence. It upgrades a
-version-1 database transactionally and recomputes active observations idempotently; run it
+`analyze` processes stored records only, without modifying original evidence. It upgrades
+version-1 and version-2 databases transactionally and recomputes active observations idempotently; run it
 again after each import. Finding IDs are stable for the same rule and grouping key. Review
 status defaults to `unreviewed`; use `reviewed` or `unreviewed` with `findings review`. If
 the values or sources of a reviewed observation change, it becomes unreviewed again. The
 `findings` list displays ID prefixes; `show` and `review` accept a unique prefix of at least
 eight characters. `--target` and `--service` match substrings; `--category` is exact;
 `--source` matches an import ID or a source-path/hash substring. Service filters apply only
-to observations with a reported service.
+to observations with a reported service. `--pending` hides reviewed observations; `--sort`
+accepts `rule`, `target`, `category`, `review`, or `date`, and `--reverse` reverses the order.
+The list displays value excerpts and original source paths; use `findings show` for full values,
+source hashes and record references.
 
 Categories are `observed`, `incomplete`, `contradictory`, `changed`, and `duplicate`. Different
 values across imports are not proof of a simultaneous conflict: imports can reflect different
@@ -90,6 +97,37 @@ not scan time, and absent values are not interpreted as changes. URLs are groupe
 literal recorded URL, and URL hosts are not correlated with IP addresses through DNS. Findings
 are descriptive and do not classify vulnerability severity or recommend attacks. See the
 [architecture](docs/ARCHITECTURE.md) for rule definitions and limitations.
+
+The dashboard counts distinct observed target identifiers, open endpoints, named services and
+web resources; these are historical observations, not live state. Target identifiers are
+recorded IP addresses and URL hosts, not inferred DNS associations. Target selection is an
+exact address or URL host (case-insensitive for names); hostnames recorded by Nmap are shown
+under their associated IP, but are not automatically merged with URL hosts. Resources with no
+URL are included in global resource counts but cannot be assigned to a target. Findings counts
+reflect the last analysis and may be stale. The last import and analysis freshness are always
+workspace-wide, even when a target is selected. Version-2 workspaces show unknown freshness
+until `analyze` runs. `NO_COLOR=1` disables terminal colors.
+
+## Fictional demo
+
+The files in [`examples/demo/`](examples/demo/) contain only fictional documentation addresses
+and `.test` names. From the project root, create a **new** local workspace:
+
+```sh
+zeroscope init ./demo-workspace
+zeroscope import nmap examples/demo/nmap-initial.xml -w ./demo-workspace
+zeroscope import nmap examples/demo/nmap-followup.xml -w ./demo-workspace
+zeroscope import gobuster examples/demo/gobuster.txt --base-url http://192.0.2.10 -w ./demo-workspace
+zeroscope import curl examples/demo/curl.http --url http://192.0.2.10/admin -w ./demo-workspace
+zeroscope import curl examples/demo/second.http --url http://192.0.2.20:8080 -w ./demo-workspace
+zeroscope analyze -w ./demo-workspace
+zeroscope dashboard -w ./demo-workspace
+zeroscope target show 192.0.2.10 -w ./demo-workspace
+zeroscope findings --pending --sort category -w ./demo-workspace
+```
+
+URLs are identifiers only; ZeroScope does not contact them. Use a fresh workspace for repeated
+demonstrations because identical imports are rejected.
 
 Workspaces may contain sensitive material. Keep them private and outside version control.
 The supplied `.gitignore` is a safeguard, not a guarantee: review all changes before sharing.

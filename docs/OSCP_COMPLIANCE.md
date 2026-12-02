@@ -4,7 +4,8 @@
 ZeroScope is not represented as approved or permitted for use during an exam.
 
 The present phase operates locally and imports, stores and displays data already collected by
-the user. Deterministic rules organize and compare imported facts and do not assign
+the user. The dashboard and target views only present that local data. Deterministic rules
+organize and compare imported facts and do not assign
 vulnerability severity or provide attack guidance. It does not scan networks, execute
 enumeration tools, exploit targets, detect
 vulnerabilities automatically, search CVEs, recommend exploits, attack credentials, integrate

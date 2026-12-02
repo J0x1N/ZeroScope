@@ -1,6 +1,7 @@
 """The ZeroScope command-line entry point."""
 
 import json
+from enum import StrEnum
 from importlib.metadata import version
 from pathlib import Path
 from typing import Annotated
@@ -21,7 +22,9 @@ from zeroscope.storage.database import (
     save_import,
     workspace_root,
 )
+from zeroscope.storage.views import read_view
 from zeroscope.ui.terminal import console, error_console, safe, show_banner
+from zeroscope.ui.views import show_dashboard, show_finding, show_target, sort_findings
 
 app = typer.Typer(
     help="Organize security assessment work locally.",
@@ -34,11 +37,21 @@ findings_app = typer.Typer(
     help="View and manually review deterministic observations.", invoke_without_command=True
 )
 app.add_typer(findings_app, name="findings")
+target_app = typer.Typer(help="Inspect one explicitly recorded target.")
+app.add_typer(target_app, name="target")
 
 WorkspaceOption = Annotated[
     Path,
     typer.Option("--workspace", "-w", help="Workspace directory (default: current directory)."),
 ]
+
+
+class FindingSort(StrEnum):
+    rule = "rule"
+    target = "target"
+    category = "category"
+    review = "review"
+    date = "date"
 
 
 def version_callback(value: bool) -> None:
@@ -234,6 +247,36 @@ def analyze(workspace: WorkspaceOption = Path(".")) -> None:
     console.print(f"Analysis complete: {count} active observations.")
 
 
+@app.command()
+def dashboard(
+    workspace: WorkspaceOption = Path("."),
+    target: Annotated[str | None, typer.Option(help="Exact address or recorded URL host.")] = None,
+) -> None:
+    """Display a local workspace overview."""
+    try:
+        view = read_view(workspace_root(workspace), target)
+    except (WorkspaceError, ImportDataError) as exc:
+        _show_error(exc)
+    show_banner()
+    show_dashboard(console, view)
+
+
+@target_app.command("show")
+def target_show(
+    target: Annotated[str, typer.Argument(help="Exact address or recorded URL host.")],
+    workspace: WorkspaceOption = Path("."),
+) -> None:
+    """Show stored information for one explicitly identified target."""
+    try:
+        view = read_view(workspace_root(workspace), target)
+        if view.target not in view.known_targets:
+            raise ImportDataError(f"Target not found: {target}")
+    except (WorkspaceError, ImportDataError) as exc:
+        _show_error(exc)
+    show_banner()
+    show_target(console, view)
+
+
 def _sources(row: dict) -> list:
     try:
         return json.loads(row["sources_json"])
@@ -262,6 +305,13 @@ def findings_list(
     source: Annotated[
         str | None, typer.Option(help="Import ID, source path or hash substring.")
     ] = None,
+    pending: Annotated[
+        bool, typer.Option("--pending", help="Show only unreviewed observations.")
+    ] = False,
+    sort: Annotated[
+        FindingSort, typer.Option("--sort", help="Order observations by field.")
+    ] = FindingSort.rule,
+    reverse: Annotated[bool, typer.Option("--reverse", help="Reverse the sort order.")] = False,
 ) -> None:
     """List active observations (run analyze after importing)."""
     if ctx.invoked_subcommand is not None:
@@ -275,6 +325,8 @@ def findings_list(
             rows = [r for r in rows if service.casefold() in (r["service"] or "").casefold()]
         if category:
             rows = [r for r in rows if r["category"].casefold() == category.casefold()]
+        if pending:
+            rows = [r for r in rows if r["review_state"] == "unreviewed"]
         if source:
             ids = {ref[0] for row in rows for ref in _sources(row)}
             metadata = evidence_metadata(root, ids) if ids else {}
@@ -293,28 +345,19 @@ def findings_list(
                     for ref in _sources(row)
                 )
             ]
+        rows = sort_findings(rows, sort.value, reverse)
+        ids = {ref[0] for row in rows for ref in _sources(row)}
+        metadata = evidence_metadata(root, ids) if ids else {}
+        if set(metadata) != ids:
+            raise ImportDataError("A referenced import is missing from the database.")
     except (WorkspaceError, ImportDataError) as exc:
         _show_error(exc)
     if not rows:
         console.print("No matching observations. Run 'zeroscope analyze' after importing.")
         return
-    table = Table(title="Observations", show_lines=True)
-    for column in ("ID", "Target", "Category", "Title", "Review"):
-        table.add_column(column, overflow="fold")
+    show_banner()
     for row in rows:
-        table.add_row(
-            *(
-                Text(safe(value or ""))
-                for value in (
-                    row["id"][:12],
-                    row["target"],
-                    row["category"],
-                    row["title"],
-                    row["review_state"],
-                )
-            )
-        )
-    console.print(table)
+        show_finding(console, row, _sources(row), metadata)
     console.print("IDs are abbreviated; use at least 8 characters with 'findings show'.")
 
 

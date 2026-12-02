@@ -106,8 +106,14 @@ def analyze(root: Path) -> int:
             if version == 1:
                 for statement in MIGRATION:
                     connection.execute(statement)
-                connection.execute("PRAGMA user_version = 2")
-            elif version != 2:
+            if version in (1, 2):
+                connection.execute(
+                    "CREATE TABLE analysis_state ("
+                    "id INTEGER PRIMARY KEY CHECK(id = 1), "
+                    "last_import_id INTEGER NOT NULL, analyzed_at TEXT NOT NULL)"
+                )
+                connection.execute("PRAGMA user_version = 3")
+            elif version != 3:
                 raise ImportDataError(f"Unsupported database schema version: {version}.")
             data = snapshot(connection)
             findings = [finding for rule in RULES for finding in rule(data)]
@@ -147,6 +153,15 @@ def analyze(root: Path) -> int:
                         now,
                     ),
                 )
+            last_import_id = connection.execute(
+                "SELECT COALESCE(MAX(id), 0) FROM imports"
+            ).fetchone()[0]
+            connection.execute(
+                "INSERT INTO analysis_state(id, last_import_id, analyzed_at) VALUES (1, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET last_import_id=excluded.last_import_id, "
+                "analyzed_at=excluded.analyzed_at",
+                (last_import_id, now),
+            )
             return len(findings)
     except sqlite3.Error as exc:
         raise ImportDataError(f"Cannot analyze stored data: {exc}") from exc
@@ -162,7 +177,7 @@ def read_findings(root: Path) -> list[dict]:
             version = connection.execute("PRAGMA user_version").fetchone()[0]
             if version == 1:
                 return []
-            if version != 2:
+            if version not in (2, 3):
                 raise ImportDataError(f"Unsupported database schema version: {version}.")
             rows = connection.execute("SELECT * FROM findings WHERE active = 1 ORDER BY rule, id")
             return [dict(row) for row in rows]
@@ -194,7 +209,7 @@ def review(root: Path, finding_id: str, state: str) -> None:
         raise ImportDataError("Finding not found; run analyze first.")
     try:
         with closing(sqlite3.connect(db)) as conn, conn:
-            if conn.execute("PRAGMA user_version").fetchone()[0] != 2:
+            if conn.execute("PRAGMA user_version").fetchone()[0] not in (2, 3):
                 raise ImportDataError("Finding not found; run analyze first.")
             cursor = conn.execute(
                 "UPDATE findings SET review_state = ? WHERE id = ? AND active = 1",

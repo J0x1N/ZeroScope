@@ -15,9 +15,11 @@ with a SHA-256, source path, timestamp, importer and context. Each observation r
 import; hosts and ports provide parent relationships. HTTP headers and bodies and NSE output
 are stored without vulnerability interpretation. Each import is atomic and duplicate identity
 is importer, exact content hash and URL context. Conflicts are kept as separate observations.
-The database is created lazily. On first analysis, a transaction upgrades schema version 1
-to version 2 by adding a findings table; imports and original evidence are not rewritten.
-Existing import and listing commands support both versions.
+The database is created lazily. On analysis, a transaction upgrades schema version 1 or 2
+to version 3, adding findings when necessary and a single analysis checkpoint containing
+the latest covered import ID and analysis timestamp. Imports and original evidence are not
+rewritten. Existing commands accept versions 1, 2 and 3. Older ZeroScope versions do not
+support version-3 databases; back up a workspace before upgrading.
 
 The 50 MiB input limit bounds input size. Nmap XML uses defusedxml with entities and external
 references forbidden. Parsers reject unsupported or incomplete input rather than pretending
@@ -61,5 +63,23 @@ from the same Nmap host are shown separately. Header classification is deliberat
 non-exhaustive. No findings logic infers CVEs, severity, exploits or recommendations.
 
 No report generation, network code, or external integrations are implemented.
+
+### Terminal views and freshness
+
+The dashboard and target detail consume a read-only, consistent SQLite snapshot of the same
+normalized records and findings as the rules. Counters use distinct target identifiers (IP
+addresses and URL hosts), open address/protocol/port combinations, named
+address/protocol/port/service combinations, and resource URLs; a resource without a URL is
+counted separately by source record. A target filter matches the exact normalized IP or URL
+host. Nmap's hostnames appear under their explicitly associated IP but are not used to merge
+other records. The same Nmap host's multiple IPs count separately. Counters preserve historical
+open observations even if a later record says closed.
+
+The dashboard compares the latest import ID to the checkpoint written atomically with the
+findings. It displays `Not analyzed`, `Up to date`, `Outdated`, or `Unknown` for a legacy
+version-2 analysis; the comparison and last-import date always cover the whole workspace.
+Review changes do not alter freshness. Target-scoped findings can be stale after an import.
+Views escape control and formatting characters and use Rich's terminal/color detection; no
+untrusted input is rendered as markup.
 
 This architecture makes no claim of OSCP+ compliance: confirmation from OffSec is pending.

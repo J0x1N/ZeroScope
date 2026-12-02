@@ -17,9 +17,14 @@
 - Compare explicit values across imports, flag missing and duplicate information, and support
   manual review without assessing vulnerabilities.
 
+## Phase 4: local terminal presentation
+
+- Workspace dashboard, target detail, review filters and deterministic sorting.
+- Fictional offline demonstration data and analysis freshness indication.
+
 ## Later phases
 
-Any advanced presentation, reporting, or other capabilities require explicit authorization
+Any reporting or other capabilities require explicit authorization
 and a separate design. Do not infer their availability from the package layout. Their scope
 must account for the response from OffSec and the applicable rules at the time of use.
 

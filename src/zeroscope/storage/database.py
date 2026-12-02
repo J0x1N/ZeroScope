@@ -93,7 +93,7 @@ def save_import(
                 for statement in SCHEMA:
                     connection.execute(statement)
                 connection.execute("PRAGMA user_version = 1")
-            elif schema_version not in (1, 2):
+            elif schema_version not in (1, 2, 3):
                 raise ImportDataError(f"Unsupported database schema version: {schema_version}.")
             duplicate = connection.execute(
                 "SELECT id FROM imports WHERE kind = ? AND sha256 = ? AND context = ?",
@@ -203,7 +203,7 @@ def list_rows(root: Path, kind: str) -> list[tuple]:
         return []
     try:
         with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as connection:
-            if connection.execute("PRAGMA user_version").fetchone()[0] not in (1, 2):
+            if connection.execute("PRAGMA user_version").fetchone()[0] not in (1, 2, 3):
                 raise ImportDataError("Unsupported or uninitialized database schema.")
             return connection.execute(QUERIES[kind]).fetchall()
     except sqlite3.Error as exc:
@@ -216,7 +216,7 @@ def original_evidence(root: Path, import_id: int) -> bytes:
         raise ImportDataError("No imports have been recorded.")
     try:
         with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as connection:
-            if connection.execute("PRAGMA user_version").fetchone()[0] not in (1, 2):
+            if connection.execute("PRAGMA user_version").fetchone()[0] not in (1, 2, 3):
                 raise ImportDataError("Unsupported or uninitialized database schema.")
             row = connection.execute(
                 "SELECT original, sha256 FROM imports WHERE id = ?", (import_id,)

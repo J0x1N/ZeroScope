@@ -23,6 +23,6 @@ def safe(value: object) -> str:
 
 
 def show_banner() -> None:
-    title = Text("ZEROSCOPE", style="bold cyan")
+    title = Text("ZEROSCOPE", style="bold green")
     title.append("\nDiscover. Enumerate. Understand.", style="dim")
-    console.print(Panel(title, border_style="cyan", expand=False))
+    console.print(Panel(title, border_style="green", expand=False))
