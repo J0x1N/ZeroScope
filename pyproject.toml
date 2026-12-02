@@ -9,6 +9,7 @@ description = "A local-first foundation for organizing security assessment work.
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    "defusedxml>=0.7.1,<1",
     "pydantic>=2.7,<3",
     "rich>=13.7,<15",
     "typer>=0.12,<1",

@@ -5,11 +5,16 @@
 - Project packaging, local development tooling, CI, and documentation.
 - Local workspace initialization, status, help, and version.
 
+## Phase 2: local import and storage
+
+- Import Nmap XML, Gobuster directory output, and saved HTTP responses.
+- Store source bytes, hashes, provenance and observations in local SQLite.
+- Display targets, services, resources and import history; restore original evidence.
+
 ## Later phases
 
-Future import, organization, classification, local persistence, and reporting capabilities
-require explicit authorization and a separate design. Do not infer their availability from
-the package layout. Their scope must account for the response from OffSec and the applicable
-rules at the time of use.
+Any further classification, reporting, or other capabilities require explicit authorization
+and a separate design. Do not infer their availability from the package layout. Their scope
+must account for the response from OffSec and the applicable rules at the time of use.
 
 OSCP+ compliance remains unconfirmed pending an official response from OffSec.

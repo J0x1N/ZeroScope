@@ -1,5 +1,4 @@
 import json
-import socket
 from importlib.metadata import version
 
 import pytest
@@ -8,17 +7,6 @@ from typer.testing import CliRunner
 from zeroscope.cli.main import app
 
 runner = CliRunner()
-
-
-@pytest.fixture(autouse=True)
-def forbid_network(monkeypatch):
-    def blocked(*args, **kwargs):
-        raise AssertionError("ZeroScope attempted a network operation")
-
-    monkeypatch.setattr(socket, "create_connection", blocked)
-    monkeypatch.setattr(socket, "getaddrinfo", blocked)
-    monkeypatch.setattr(socket.socket, "connect", blocked)
-    monkeypatch.setattr(socket.socket, "connect_ex", blocked)
 
 
 def test_help_and_version():

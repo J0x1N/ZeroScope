@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE nmaprun>
+<nmaprun scanner="nmap">
+  <host>
+    <status state="up"/>
+    <address addr="192.0.2.10" addrtype="ipv4"/>
+    <address addr="2001:db8::10" addrtype="ipv6"/>
+    <hostnames><hostname name="example.test" type="user"/></hostnames>
+    <ports>
+      <port protocol="tcp" portid="443">
+        <state state="open"/>
+        <service name="https" product="ExampleServer" version="1.2"/>
+        <script id="example-script" output="Fictional script output"/>
+      </port>
+    </ports>
+    <hostscript><script id="host-note" output="Fictional host note"/></hostscript>
+  </host>
+  <runstats><finished exit="success"/></runstats>
+</nmaprun>

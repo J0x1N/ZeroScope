@@ -18,6 +18,9 @@ The test suite blocks common Python socket connection and DNS entry points while
 the CLI. This is a regression check, not a proof about arbitrary native libraries or future
 code. CI runs these checks on Linux, Windows, and macOS.
 
+The example inputs in `tests/fixtures/` are fictional. Tests cover parsers, source hashes,
+duplicate identity, transactional rollback, evidence restoration, and invalid inputs.
+
 Workspaces and their contents may contain sensitive information. Do not commit them, databases,
 credentials, or lab output; inspect staged changes even with `.gitignore` in place.
 OSCP+ compliance remains pending official confirmation from OffSec.
