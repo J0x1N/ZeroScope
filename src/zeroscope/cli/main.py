@@ -1,5 +1,6 @@
 """The ZeroScope command-line entry point."""
 
+import json
 from importlib.metadata import version
 from pathlib import Path
 from typing import Annotated
@@ -10,6 +11,8 @@ from rich.text import Text
 
 from zeroscope.core.observations import ImportDataError
 from zeroscope.core.workspace import WorkspaceError, init_workspace, inspect_workspace
+from zeroscope.findings.engine import analyze as analyze_findings
+from zeroscope.findings.engine import evidence_metadata, read_findings, review
 from zeroscope.parsers import curl, gobuster, nmap
 from zeroscope.storage.database import (
     list_rows,
@@ -18,7 +21,7 @@ from zeroscope.storage.database import (
     save_import,
     workspace_root,
 )
-from zeroscope.ui.terminal import console, error_console, show_banner
+from zeroscope.ui.terminal import console, error_console, safe, show_banner
 
 app = typer.Typer(
     help="Organize security assessment work locally.",
@@ -27,6 +30,10 @@ app = typer.Typer(
 )
 import_app = typer.Typer(help="Import local files; no external tools are executed.")
 app.add_typer(import_app, name="import")
+findings_app = typer.Typer(
+    help="View and manually review deterministic observations.", invoke_without_command=True
+)
+app.add_typer(findings_app, name="findings")
 
 WorkspaceOption = Annotated[
     Path,
@@ -66,10 +73,10 @@ def init(
     try:
         root = init_workspace(path)
     except WorkspaceError as exc:
-        error_console.print(Text.assemble(("Error: ", "bold red"), str(exc)))
+        error_console.print(Text.assemble(("Error: ", "bold red"), safe(exc)))
         raise typer.Exit(code=1) from exc
     show_banner()
-    console.print(Text.assemble(("Workspace initialized: ", "green"), str(root)))
+    console.print(Text.assemble(("Workspace initialized: ", "green"), safe(root)))
     console.print("Directories: results, evidence, reports")
 
 
@@ -84,13 +91,13 @@ def status(
     try:
         root, metadata, missing = inspect_workspace(path)
     except WorkspaceError as exc:
-        error_console.print(Text.assemble(("Error: ", "bold red"), str(exc)))
+        error_console.print(Text.assemble(("Error: ", "bold red"), safe(exc)))
         raise typer.Exit(code=1) from exc
     show_banner()
     table = Table(show_header=False, box=None, padding=(0, 2))
     table.add_column(style="bold")
     table.add_column(overflow="fold")
-    table.add_row("Workspace", Text(str(root)))
+    table.add_row("Workspace", Text(safe(root)))
     table.add_row("Created", metadata.created_at.isoformat())
     table.add_row("Format", str(metadata.format_version))
     table.add_row("Directories", "Missing: " + ", ".join(missing) if missing else "Ready")
@@ -100,7 +107,7 @@ def status(
 
 
 def _show_error(exc: Exception) -> None:
-    error_console.print(Text.assemble(("Error: ", "bold red"), str(exc)))
+    error_console.print(Text.assemble(("Error: ", "bold red"), safe(exc)))
     raise typer.Exit(code=1) from exc
 
 
@@ -163,7 +170,7 @@ def _list(kind: str, workspace: Path, columns: tuple[str, ...]) -> None:
     for column in columns:
         table.add_column(column, overflow="fold")
     for row in rows:
-        table.add_row(*(Text(str(value)) for value in row))
+        table.add_row(*(Text(safe(value)) for value in row))
     console.print(table)
 
 
@@ -214,4 +221,156 @@ def evidence(
             raise ImportDataError(f"Cannot write evidence: {exc}") from exc
     except (WorkspaceError, ImportDataError) as exc:
         _show_error(exc)
-    console.print(Text.assemble(("Evidence restored: ", "green"), str(output)))
+    console.print(Text.assemble(("Evidence restored: ", "green"), safe(output)))
+
+
+@app.command()
+def analyze(workspace: WorkspaceOption = Path(".")) -> None:
+    """Run deterministic rules over previously imported local data."""
+    try:
+        count = analyze_findings(workspace_root(workspace))
+    except (WorkspaceError, ImportDataError) as exc:
+        _show_error(exc)
+    console.print(f"Analysis complete: {count} active observations.")
+
+
+def _sources(row: dict) -> list:
+    try:
+        return json.loads(row["sources_json"])
+    except (json.JSONDecodeError, TypeError) as exc:
+        raise ImportDataError("Invalid finding source data in database.") from exc
+
+
+def _resolve(rows: list[dict], identifier: str) -> dict:
+    if len(identifier) < 8:
+        raise ImportDataError("Provide at least 8 characters of the finding ID.")
+    matches = [row for row in rows if row["id"].startswith(identifier)]
+    if len(matches) != 1:
+        raise ImportDataError("Finding ID not found or ambiguous.")
+    return matches[0]
+
+
+@findings_app.callback()
+def findings_list(
+    ctx: typer.Context,
+    workspace: WorkspaceOption = Path("."),
+    target: Annotated[str | None, typer.Option(help="Filter by target substring.")] = None,
+    service: Annotated[
+        str | None, typer.Option(help="Filter by reported service substring.")
+    ] = None,
+    category: Annotated[str | None, typer.Option(help="Filter by exact category.")] = None,
+    source: Annotated[
+        str | None, typer.Option(help="Import ID, source path or hash substring.")
+    ] = None,
+) -> None:
+    """List active observations (run analyze after importing)."""
+    if ctx.invoked_subcommand is not None:
+        return
+    try:
+        root = workspace_root(workspace)
+        rows = read_findings(root)
+        if target:
+            rows = [r for r in rows if target.casefold() in (r["target"] or "").casefold()]
+        if service:
+            rows = [r for r in rows if service.casefold() in (r["service"] or "").casefold()]
+        if category:
+            rows = [r for r in rows if r["category"].casefold() == category.casefold()]
+        if source:
+            ids = {ref[0] for row in rows for ref in _sources(row)}
+            metadata = evidence_metadata(root, ids) if ids else {}
+            rows = [
+                row
+                for row in rows
+                if any(
+                    source == str(ref[0])
+                    or (
+                        ref[0] in metadata
+                        and (
+                            source.casefold() in metadata[ref[0]]["source_path"].casefold()
+                            or source.casefold() in metadata[ref[0]]["sha256"].casefold()
+                        )
+                    )
+                    for ref in _sources(row)
+                )
+            ]
+    except (WorkspaceError, ImportDataError) as exc:
+        _show_error(exc)
+    if not rows:
+        console.print("No matching observations. Run 'zeroscope analyze' after importing.")
+        return
+    table = Table(title="Observations", show_lines=True)
+    for column in ("ID", "Target", "Category", "Title", "Review"):
+        table.add_column(column, overflow="fold")
+    for row in rows:
+        table.add_row(
+            *(
+                Text(safe(value or ""))
+                for value in (
+                    row["id"][:12],
+                    row["target"],
+                    row["category"],
+                    row["title"],
+                    row["review_state"],
+                )
+            )
+        )
+    console.print(table)
+    console.print("IDs are abbreviated; use at least 8 characters with 'findings show'.")
+
+
+@findings_app.command("show")
+def finding_show(
+    identifier: Annotated[str, typer.Argument(help="Finding ID or unique prefix (8+ characters).")],
+    workspace: WorkspaceOption = Path("."),
+) -> None:
+    """Show an observation and its original values and evidence references."""
+    try:
+        root = workspace_root(workspace)
+        row = _resolve(read_findings(root), identifier)
+        refs = _sources(row)
+        metadata = evidence_metadata(root, {ref[0] for ref in refs})
+        if len(metadata) != len({ref[0] for ref in refs}):
+            raise ImportDataError("A referenced import is missing from the database.")
+    except (WorkspaceError, ImportDataError) as exc:
+        _show_error(exc)
+    for label, value in (
+        ("ID", row["id"]),
+        ("Rule", row["rule"]),
+        ("Target", row["target"] or "(unknown)"),
+        ("Service", row["service"] or "(not applicable)"),
+        ("Category", row["category"]),
+        ("Title", row["title"]),
+        ("Description", row["description"]),
+        ("Created", row["created_at"]),
+        ("Review", row["review_state"]),
+        ("Original values", row["values_json"]),
+    ):
+        console.print(Text.assemble((label + ": ", "bold"), safe(value)))
+    console.print(Text("Evidence references:", style="bold"))
+    for import_id, table, record_id in refs:
+        item = metadata[import_id]
+        console.print(
+            Text(
+                safe(
+                    f"Import #{import_id} ({item['kind']}), {table} #{record_id}, "
+                    f"SHA-256 {item['sha256']}, source {item['source_path']}, "
+                    f"imported {item['imported_at']}"
+                )
+            )
+        )
+
+
+@findings_app.command("review")
+def finding_review(
+    identifier: Annotated[str, typer.Argument(help="Finding ID or unique prefix.")],
+    state: Annotated[str, typer.Option("--state", help="reviewed or unreviewed")],
+    workspace: WorkspaceOption = Path("."),
+) -> None:
+    """Set a manual review state."""
+    try:
+        root = workspace_root(workspace)
+        row = _resolve(read_findings(root), identifier)
+        review(root, row["id"], state)
+    except (WorkspaceError, ImportDataError) as exc:
+        _show_error(exc)
+    console.print("Review state updated.")

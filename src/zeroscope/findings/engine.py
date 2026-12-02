@@ -1,0 +1,206 @@
+"""Load stored records and persist deterministic findings transactionally."""
+
+import sqlite3
+from contextlib import closing
+from datetime import UTC, datetime
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from zeroscope.core.observations import ImportDataError
+from zeroscope.findings.model import canonical
+from zeroscope.findings.rules import RULES, Snapshot
+from zeroscope.storage.database import DATABASE
+
+MIGRATION = (
+    """CREATE TABLE findings (
+        id TEXT PRIMARY KEY, rule TEXT NOT NULL, target TEXT, service TEXT,
+        category TEXT NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL,
+        values_json TEXT NOT NULL, sources_json TEXT NOT NULL, created_at TEXT NOT NULL,
+        review_state TEXT NOT NULL DEFAULT 'unreviewed'
+            CHECK(review_state IN ('unreviewed', 'reviewed')),
+        active INTEGER NOT NULL DEFAULT 1
+    )""",
+)
+
+
+def _target(url: str | None) -> str | None:
+    if not url:
+        return None
+    try:
+        return urlsplit(url).hostname
+    except ValueError:
+        return None
+
+
+def _rows(connection: sqlite3.Connection, query: str, table: str) -> list[dict]:
+    records = []
+    for row in connection.execute(query):
+        record = dict(row)
+        record["table"] = table
+        records.append(record)
+    return records
+
+
+def snapshot(connection: sqlite3.Connection) -> Snapshot:
+    """Read only normalized imported records, retaining record and import identifiers."""
+    data: Snapshot = {
+        "hosts": _rows(
+            connection,
+            "SELECT h.id, h.import_id, a.address AS target, h.state FROM hosts h"
+            " JOIN addresses a ON a.host_id = h.id ORDER BY h.id, a.id",
+            "hosts",
+        ),
+        "ports": _rows(
+            connection,
+            "SELECT p.id, p.import_id, a.address AS target, p.protocol, p.number, p.state,"
+            " p.service, p.product, p.version FROM ports p"
+            " JOIN addresses a ON a.host_id = p.host_id ORDER BY p.id, a.id",
+            "ports",
+        ),
+        "hostnames": _rows(
+            connection,
+            "SELECT n.id, n.import_id, a.address AS target, n.name FROM hostnames n"
+            " JOIN addresses a ON a.host_id = n.host_id ORDER BY n.id, a.id",
+            "hostnames",
+        ),
+        "scripts": _rows(
+            connection,
+            "SELECT s.id, s.import_id, a.address AS target, p.protocol, p.number, p.service,"
+            " s.name, s.output FROM scripts s JOIN addresses a ON a.host_id = s.host_id"
+            " LEFT JOIN ports p ON p.id = s.port_id ORDER BY s.id, a.id",
+            "scripts",
+        ),
+        "resources": _rows(
+            connection,
+            "SELECT id, import_id, url, path, status, size, redirect, content_type"
+            " FROM web_resources ORDER BY id",
+            "web_resources",
+        ),
+        "headers": _rows(
+            connection,
+            "SELECT h.id, h.import_id, h.resource_id, r.url, r.path, h.name, h.value"
+            " FROM http_headers h JOIN web_resources r ON r.id = h.resource_id ORDER BY h.id",
+            "http_headers",
+        ),
+    }
+    for kind in ("resources", "headers"):
+        for record in data[kind]:
+            record["target"] = _target(record["url"])
+            resource_id = record["id"] if kind == "resources" else record["resource_id"]
+            record["resource_key"] = (
+                record["url"] if record["url"] else f"unknown:{record['import_id']}:{resource_id}"
+            )
+    return data
+
+
+def analyze(root: Path) -> int:
+    db = root / DATABASE
+    if not db.exists():
+        raise ImportDataError("No imports have been recorded.")
+    try:
+        with closing(sqlite3.connect(db)) as connection, connection:
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA foreign_keys = ON")
+            connection.execute("BEGIN IMMEDIATE")
+            version = connection.execute("PRAGMA user_version").fetchone()[0]
+            if version == 1:
+                for statement in MIGRATION:
+                    connection.execute(statement)
+                connection.execute("PRAGMA user_version = 2")
+            elif version != 2:
+                raise ImportDataError(f"Unsupported database schema version: {version}.")
+            data = snapshot(connection)
+            findings = [finding for rule in RULES for finding in rule(data)]
+            if len({item.id for item in findings}) != len(findings):
+                raise ImportDataError("Rules produced duplicate finding identities.")
+            connection.execute("UPDATE findings SET active = 0")
+            now = datetime.now(UTC).isoformat()
+            for item in findings:
+                values = canonical(item.values)
+                sources = canonical(
+                    sorted({(r["import_id"], r["table"], r["id"]) for r in item.values})
+                )
+                connection.execute(
+                    """INSERT INTO findings
+                    (id, rule, target, service, category, title, description, values_json,
+                     sources_json, created_at, active)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                    ON CONFLICT(id) DO UPDATE SET
+                    target=excluded.target, service=excluded.service,
+                    category=excluded.category, title=excluded.title,
+                    description=excluded.description,
+                    review_state=CASE WHEN findings.values_json != excluded.values_json
+                        OR findings.sources_json != excluded.sources_json THEN 'unreviewed'
+                        ELSE findings.review_state END,
+                    values_json=excluded.values_json, sources_json=excluded.sources_json, active=1
+                    """,
+                    (
+                        item.id,
+                        item.rule,
+                        item.target,
+                        item.service,
+                        item.category,
+                        item.title,
+                        item.description,
+                        values,
+                        sources,
+                        now,
+                    ),
+                )
+            return len(findings)
+    except sqlite3.Error as exc:
+        raise ImportDataError(f"Cannot analyze stored data: {exc}") from exc
+
+
+def read_findings(root: Path) -> list[dict]:
+    db = root / DATABASE
+    if not db.exists():
+        return []
+    try:
+        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as connection:
+            connection.row_factory = sqlite3.Row
+            version = connection.execute("PRAGMA user_version").fetchone()[0]
+            if version == 1:
+                return []
+            if version != 2:
+                raise ImportDataError(f"Unsupported database schema version: {version}.")
+            rows = connection.execute("SELECT * FROM findings WHERE active = 1 ORDER BY rule, id")
+            return [dict(row) for row in rows]
+    except sqlite3.Error as exc:
+        raise ImportDataError(f"Cannot read findings: {exc}") from exc
+
+
+def evidence_metadata(root: Path, import_ids: set[int]) -> dict[int, dict]:
+    try:
+        with closing(sqlite3.connect((root / DATABASE).as_uri() + "?mode=ro", uri=True)) as conn:
+            conn.row_factory = sqlite3.Row
+            return {
+                row["id"]: dict(row)
+                for import_id in sorted(import_ids)
+                for row in conn.execute(
+                    "SELECT id, kind, source_path, sha256, imported_at FROM imports WHERE id = ?",
+                    (import_id,),
+                )
+            }
+    except sqlite3.Error as exc:
+        raise ImportDataError(f"Cannot read evidence metadata: {exc}") from exc
+
+
+def review(root: Path, finding_id: str, state: str) -> None:
+    if state not in ("reviewed", "unreviewed"):
+        raise ImportDataError("Review status must be 'reviewed' or 'unreviewed'.")
+    db = root / DATABASE
+    if not db.exists():
+        raise ImportDataError("Finding not found; run analyze first.")
+    try:
+        with closing(sqlite3.connect(db)) as conn, conn:
+            if conn.execute("PRAGMA user_version").fetchone()[0] != 2:
+                raise ImportDataError("Finding not found; run analyze first.")
+            cursor = conn.execute(
+                "UPDATE findings SET review_state = ? WHERE id = ? AND active = 1",
+                (state, finding_id),
+            )
+            if cursor.rowcount != 1:
+                raise ImportDataError("Finding not found.")
+    except sqlite3.Error as exc:
+        raise ImportDataError(f"Cannot update review state: {exc}") from exc

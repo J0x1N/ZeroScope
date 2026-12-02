@@ -4,9 +4,11 @@
 ZeroScope is not represented as approved or permitted for use during an exam.
 
 The present phase operates locally and imports, stores and displays data already collected by
-the user. It does not scan networks, execute enumeration tools, exploit targets, detect
+the user. Deterministic rules organize and compare imported facts and do not assign
+vulnerability severity or provide attack guidance. It does not scan networks, execute
+enumeration tools, exploit targets, detect
 vulnerabilities automatically, search CVEs, recommend exploits, attack credentials, integrate
-AI or external APIs, or make network connections. NSE output is stored as unclassified text.
+AI or external APIs, or make network connections. NSE output remains unclassified text.
 These technical limitations alone do not establish exam compliance.
 
 Before any exam use, consult the current official exam rules and obtain the necessary

@@ -4,7 +4,8 @@
 
 ZeroScope is a local-first foundation for organizing security assessment work. The current
 release imports previously collected local Nmap XML, Gobuster text, and HTTP responses into
-workspace-local SQLite storage. It performs no network connections, scanning, enumeration,
+workspace-local SQLite storage and organizes those records using deterministic descriptive rules.
+It performs no network connections, scanning, enumeration,
 exploitation, vulnerability detection, credential attacks, or AI/API integration.
 
 > **OSCP+ compliance is not confirmed.** An official response from OffSec is pending. Do not
@@ -40,6 +41,11 @@ zeroscope services --workspace /path/to/workspace
 zeroscope resources --workspace /path/to/workspace
 zeroscope imports --workspace /path/to/workspace
 zeroscope evidence 1 --output /path/to/restored-file --workspace /path/to/workspace
+zeroscope analyze --workspace /path/to/workspace
+zeroscope findings --workspace /path/to/workspace --target 192.0.2.10 --category observed
+zeroscope findings --workspace /path/to/workspace --service https --source 1
+zeroscope findings show FINDING_ID --workspace /path/to/workspace
+zeroscope findings review FINDING_ID --state reviewed --workspace /path/to/workspace
 ```
 
 The path is optional and defaults to the current directory. Initialization creates
@@ -66,6 +72,24 @@ preserved, not merged. `evidence` verifies the stored hash and restores bytes to
 without overwriting. HTTP headers, bodies and NSE text are also available in the SQLite database.
 SHA-256 detects changes to stored bytes but is not a signature or protection against an attacker
 modifying both the bytes and hash.
+
+`analyze` processes stored records only, without modifying original evidence. It upgrades a
+version-1 database transactionally and recomputes active observations idempotently; run it
+again after each import. Finding IDs are stable for the same rule and grouping key. Review
+status defaults to `unreviewed`; use `reviewed` or `unreviewed` with `findings review`. If
+the values or sources of a reviewed observation change, it becomes unreviewed again. The
+`findings` list displays ID prefixes; `show` and `review` accept a unique prefix of at least
+eight characters. `--target` and `--service` match substrings; `--category` is exact;
+`--source` matches an import ID or a source-path/hash substring. Service filters apply only
+to observations with a reported service.
+
+Categories are `observed`, `incomplete`, `contradictory`, `changed`, and `duplicate`. Different
+values across imports are not proof of a simultaneous conflict: imports can reflect different
+times. Changes compare consecutive imports that contain the same key; order means import ID,
+not scan time, and absent values are not interpreted as changes. URLs are grouped by their
+literal recorded URL, and URL hosts are not correlated with IP addresses through DNS. Findings
+are descriptive and do not classify vulnerability severity or recommend attacks. See the
+[architecture](docs/ARCHITECTURE.md) for rule definitions and limitations.
 
 Workspaces may contain sensitive material. Keep them private and outside version control.
 The supplied `.gitignore` is a safeguard, not a guarantee: review all changes before sharing.

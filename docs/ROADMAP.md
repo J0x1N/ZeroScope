@@ -11,9 +11,15 @@
 - Store source bytes, hashes, provenance and observations in local SQLite.
 - Display targets, services, resources and import history; restore original evidence.
 
+## Phase 3: deterministic processing
+
+- Process stored records into descriptive, traceable observations using independent rules.
+- Compare explicit values across imports, flag missing and duplicate information, and support
+  manual review without assessing vulnerabilities.
+
 ## Later phases
 
-Any further classification, reporting, or other capabilities require explicit authorization
+Any advanced presentation, reporting, or other capabilities require explicit authorization
 and a separate design. Do not infer their availability from the package layout. Their scope
 must account for the response from OffSec and the applicable rules at the time of use.
 
