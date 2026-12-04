@@ -1,6 +1,8 @@
 """The ZeroScope command-line entry point."""
 
 import json
+import uuid
+from datetime import UTC, datetime
 from enum import StrEnum
 from importlib.metadata import version
 from pathlib import Path
@@ -12,10 +14,11 @@ from rich.text import Text
 
 from zeroscope.core.observations import ImportDataError
 from zeroscope.core.workspace import WorkspaceError, init_workspace, inspect_workspace
+from zeroscope.execution import nmap as nmap_execution
 from zeroscope.findings.engine import analyze as analyze_findings
 from zeroscope.findings.engine import evidence_metadata, read_findings, review
 from zeroscope.parsers import curl, gobuster, nmap
-from zeroscope.reporting.audit import AuditedGroup, read_events
+from zeroscope.reporting.audit import AuditedGroup, read_events, record_event, source_snapshot
 from zeroscope.reporting.package import export_package
 from zeroscope.reporting.reports import export_obsidian, report, write_managed
 from zeroscope.storage.database import (
@@ -140,6 +143,113 @@ def status(
 def _show_error(exc: Exception) -> None:
     error_console.print(Text.assemble(("Error: ", "bold red"), safe(exc)))
     raise typer.Exit(code=1) from exc
+
+
+@app.command()
+def doctor(workspace: WorkspaceOption = Path(".")) -> None:
+    """Check the Nmap dependency and record its local version query."""
+    binary = nmap_execution.executable()
+    if not binary:
+        error_console.print("Nmap is not available on PATH.")
+        raise typer.Exit(code=1)
+    console.print(Text.assemble(("Nmap executable: ", "bold"), safe(binary)))
+    try:
+        root = workspace_root(workspace)
+        result = nmap_execution.run_operation(root, "version")
+        tool_version = nmap_execution.detected_version(result)
+    except (WorkspaceError, ImportDataError, nmap_execution.ExecutionError) as exc:
+        _show_error(exc)
+    console.print(Text(safe(tool_version)))
+
+
+@app.command()
+def scan(
+    target: Annotated[str, typer.Argument(help="One explicitly authorized IPv4 or IPv6 address.")],
+    workspace: WorkspaceOption = Path("."),
+    profile: Annotated[str, typer.Option("--profile", help="Closed scan profile.")] = "tcp-basic",
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Preview without executing Nmap.")
+    ] = False,
+    create_workspace: Annotated[
+        bool, typer.Option("--create-workspace", help="Initialize a missing workspace.")
+    ] = False,
+) -> None:
+    """Inventory a single authorized IP using a fixed Nmap TCP profile."""
+    try:
+        selected = nmap_execution.plan(target, profile)
+    except nmap_execution.ExecutionError as exc:
+        _show_error(exc)
+    console.print(Text(safe(f"Authorized scope: {selected.target} (one IP address)")))
+    console.print(Text(safe(f"Profile: {selected.profile}; TCP ports: {nmap_execution.PORTS}")))
+    console.print("Planned dependency check: nmap --version")
+    console.print(Text(safe("Planned command: nmap " + " ".join(selected.arguments))))
+    console.print("Service names are port-based guesses; no NSE or version probes are run.")
+    if dry_run:
+        console.print("Dry run: no tool executed and no network traffic generated.")
+        return
+    if not typer.confirm("Do you explicitly authorize this scan of the displayed address?"):
+        console.print("Scan cancelled.")
+        return
+    try:
+        root = workspace.expanduser().resolve()
+        if create_workspace and not (root / ".zeroscope" / "workspace.json").exists():
+            event_id = uuid.uuid4().hex
+            record_event(
+                root,
+                {
+                    "event_id": event_id,
+                    "status": "started",
+                    "command": "zeroscope",
+                    "operation": "create-workspace",
+                    "workspace": str(root),
+                    "target": selected.target,
+                    "started_at": datetime.now(UTC).isoformat(),
+                },
+                source_snapshot(),
+            )
+            try:
+                root = init_workspace(root)
+            except BaseException:
+                record_event(root, {"event_id": event_id, "status": "failed"})
+                raise
+            record_event(root, {"event_id": event_id, "status": "completed"})
+        root = workspace_root(root)
+        version_result = nmap_execution.run_operation(root, "version")
+        tool_version = nmap_execution.detected_version(version_result)
+        result = nmap_execution.run_operation(
+            root,
+            selected.profile,
+            target=selected.target,
+            tool_version=tool_version,
+            authorized=True,
+        )
+        import_id = nmap_execution.import_result(root, selected, result)
+    except (WorkspaceError, ImportDataError, nmap_execution.ExecutionError, OSError) as exc:
+        _show_error(exc)
+    console.print(
+        Text(safe(f"Import #{import_id} saved; SHA-256 {nmap_execution.digest(result.stdout)}"))
+    )
+    observations = nmap.parse(result.stdout)
+    ports = [port for host in observations.hosts for port in host.ports]
+    console.print(
+        f"Recorded {len(ports)} TCP port observations; "
+        f"{sum(port.state == 'open' for port in ports)} reported open."
+    )
+    for port in ports:
+        console.print(
+            Text(
+                safe(
+                    f"{port.protocol}/{port.number}: {port.state}; "
+                    f"port-based service label: {port.service or 'unknown'}"
+                )
+            )
+        )
+    for item in result.files:
+        console.print(Text(safe(f"{item['type']}: {item['path']} SHA-256 {item['sha256']}")))
+    console.print(
+        "Run 'zeroscope target show' for stored records and 'zeroscope analyze' "
+        "to update observations."
+    )
 
 
 @audit_app.callback()

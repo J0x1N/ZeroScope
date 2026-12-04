@@ -15,13 +15,15 @@ captured streams are not recorded, and a captured file fingerprint does not prov
 For exam use, retain a stable release and its complete source and do not modify it during use.
 The student must review the applicable rules and assemble the required complete documentation.
 
-The present phase operates locally and imports, stores and displays data already collected by
-the user. The dashboard and target views only present that local data. Deterministic rules
+The current phase can run a confirmed TCP connect inventory against one explicitly authorized
+IP using a fixed Nmap profile. It also imports, stores and displays locally collected data.
+The dashboard and target views only present that local data. Deterministic rules
 organize and compare imported facts and do not assign
-vulnerability severity or provide attack guidance. It does not scan networks, execute
-enumeration tools, exploit targets, detect
+vulnerability severity or provide attack guidance. It does not scan subnets, execute
+other enumeration tools, exploit targets, detect
 vulnerabilities automatically, search CVEs, recommend exploits, attack credentials, integrate
-AI or external APIs, or make network connections. NSE output remains unclassified text.
+AI or external APIs. It does not enable NSE or active service-version probes in the Nmap profile;
+service names are port-based labels. Previously imported NSE output remains unclassified text.
 Compact highlights are descriptive and do not recommend attacks.
 These technical limitations alone do not establish exam compliance.
 

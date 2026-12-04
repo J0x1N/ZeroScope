@@ -5,8 +5,9 @@
 ZeroScope is a local-first foundation for organizing security assessment work. The current
 release imports previously collected local Nmap XML, Gobuster text, and HTTP responses into
 workspace-local SQLite storage and organizes those records using deterministic descriptive rules.
-Rich dashboards present the locally stored results. It performs no network connections, scanning, enumeration,
-exploitation, vulnerability detection, credential attacks, or AI/API integration.
+Rich dashboards present the locally stored results. An explicitly confirmed, fixed Nmap profile
+can inventory TCP ports on one authorized IP. ZeroScope does not perform exploitation, automated
+vulnerability detection, credential attacks, or AI/API integration.
 
 > **OSCP+ compliance is not confirmed.** The user reports an OffSec response dated 3 December
 > 2026 allowing custom tools and recognition automation under stated conditions, while forbidding
@@ -27,7 +28,7 @@ python -m pip install -e ".[dev]"
 For a stable Kali installation, install `pipx` using the system package manager, then run
 `pipx ensurepath` and, from the project root, `pipx install .`. Open a new shell if needed:
 `zeroscope --version` should then work from any directory. Installing dependencies may require
-network access; the installed ZeroScope application itself remains offline. A regular pipx
+network access; import, reporting and audit operations remain offline. A regular pipx
 installation is separate from the editable development installation above.
 
 On Windows PowerShell, use `py -3.13 -m venv .venv` (or another installed Python 3.11+)
@@ -67,7 +68,33 @@ zeroscope report export --format obsidian --vault /path/to/vault -w /path/to/wor
 zeroscope audit -w /path/to/workspace
 zeroscope audit export --output ./audit-redacted.zip -w /path/to/workspace
 zeroscope audit export --private --output ./audit-private.zip -w /path/to/workspace
+zeroscope doctor -w /path/to/workspace
+zeroscope scan 192.0.2.10 --dry-run -w /path/to/workspace
+zeroscope scan 192.0.2.10 --profile tcp-basic -w /path/to/workspace
+zeroscope scan 192.0.2.10 --create-workspace -w /path/to/new-workspace
 ```
+
+`scan` accepts one literal IPv4 or IPv6 address, not names, CIDR ranges, address lists or
+zone identifiers. It displays the scope and command and asks for confirmation before starting
+Nmap. The `tcp-basic` profile runs `nmap -n -Pn --disable-arp-ping -sT -p
+21,22,25,53,80,110,139,143,443,445,3306,3389,5432,5900,8080,8443 -oX - TARGET` (plus `-6`
+for IPv6). It uses TCP connect scanning and no NSE, UDP, OS detection or active version probing.
+Multicast, unspecified and IPv4 limited-broadcast addresses are rejected. ZeroScope cannot infer
+whether an address is a directed broadcast on the operator's network; verify the target and scope.
+Nmap service names in this profile are port-based labels, not verified services or versions.
+`--dry-run` does not execute Nmap, create a workspace or generate network traffic. It records
+the ZeroScope invocation when an existing workspace is supplied. `doctor` queries the local
+Nmap version and requires an existing workspace so that query can be audited. A scan has a
+300-second timeout; Nmap's version query has a 10-second timeout. Nmap must be on PATH.
+
+The engine writes a private audit start event before each Nmap process, then records exact
+arguments, return code, output and evidence hashes. Original stdout and stderr bytes are stored
+in the workspace `evidence/` directory, including partial output from timeouts and interruptions
+when available. Successful in-scope XML is imported into SQLite using the existing parser.
+Incomplete, failed, out-of-scope or unexpected NSE results are retained as evidence but not
+imported. Private audit archives include and verify the external output files. A recording
+failure after Nmap has started is reported and may leave an incomplete event. Re-run `analyze`
+to refresh observations after a successful import.
 
 The path is optional and defaults to the current directory. Initialization creates
 `.zeroscope/workspace.json` and the `results/`, `evidence/`, and `reports/` directories.

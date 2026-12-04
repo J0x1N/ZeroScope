@@ -20,9 +20,10 @@ by Git. This avoids reusing an OS temporary directory owned by a different isola
 identity. The script does not change ACLs; if cleanup fails, inspect the named directory and
 its owner before removing it.
 
-The test suite blocks common Python socket connection and DNS entry points while exercising
-the CLI. This is a regression check, not a proof about arbitrary native libraries or future
-code. CI runs these checks on Linux, Windows, and macOS.
+The test suite blocks common Python socket connection and DNS entry points and process creation
+while exercising the CLI. Execution tests explicitly replace process creation with test doubles.
+This is a regression check, not a proof about arbitrary native libraries or future code. CI runs
+these checks on Linux, Windows, and macOS.
 
 The example inputs in `tests/fixtures/` are fictional. Tests cover parsers, source hashes,
 duplicate identity, transactional rollback, evidence restoration, and invalid inputs.

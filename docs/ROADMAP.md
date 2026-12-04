@@ -36,6 +36,13 @@
 - Limitations: external/native output and unassociated commands cannot always be recorded;
   redaction requires manual review. Kali and pipx installation remain to be validated there.
 
+## Phases 6.1 and 6.2: controlled execution and basic inventory
+
+- Audited Nmap execution with one explicitly confirmed IP and a closed TCP connect profile.
+- Dry-run, local dependency check, timeout handling and import of in-scope XML output.
+- No NSE or active version probes; service labels are inferred from port numbers. No real network
+  scan has been validated as part of this implementation; validate in an authorized lab.
+
 ## Later phases
 
 Further capabilities require explicit authorization and must account for the applicable rules.

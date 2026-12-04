@@ -32,7 +32,7 @@ Detailed evidence references include the source path and import SHA-256. Display
 control and formatting characters are escaped; they are not evaluated as Rich markup.
 Reanalysis updates active findings atomically, retains their original creation date and review
 state if values and sources are unchanged, resets review if they change, and marks obsolete
-findings inactive. No network, external tools or imported content are executed.
+findings inactive. Imported content is never executed.
 
 ### Rule definitions
 
@@ -74,8 +74,22 @@ Private ZIPs include recorded source and evidence; redacted ZIPs omit both. ZIP 
 timestamps and sorted paths. SHA-256 manifests permit integrity verification, not authentication.
 Captured source files are not proof of the bytecode already loaded. A start event is written
 before workspace operations; startup failure prevents execution, and completion failure warns.
-Incomplete starts remain visible. Redaction cannot guarantee removal of all secrets. There is no
-network code or external integration.
+Incomplete starts remain visible. Redaction cannot guarantee removal of all secrets.
+
+### Controlled execution
+
+`execution.nmap` exposes only the local version query and the fixed `tcp-basic` profile. A scan
+requires one validated literal IP and explicit CLI confirmation. The argument vector is constructed
+internally and passed without a shell. `-n -Pn --disable-arp-ping -sT` disables DNS and Nmap's
+host-discovery probes; the operating system may still use ARP/ND to reach the target. The fixed TCP
+ports are documented in the README. No NSE or version detection is enabled: Nmap's port-based
+service labels are guesses. Before either external process, a private start event and source
+snapshot are stored; stdout and stderr are saved as original bytes and hashed. The tool event
+records arguments, timing, version, status and return code. Timeout and interruption kill the
+child and retain available output. An audit start failure prevents process launch; a later failure
+is surfaced. Successful XML is parsed with the existing importer only after target, protocol,
+port and absence-of-NSE checks. Private audit ZIPs verify and include external output files.
+`doctor` needs a workspace to audit its local version query. There are no other external executors.
 
 ### Interface for future execution modules
 

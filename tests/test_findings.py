@@ -303,7 +303,10 @@ def test_filters_review_reset_and_legacy_import_after_migration(tmp_path):
     assert filtered.exit_code == 0, filtered.output
     assert "Identified service" in filtered.output
     assert identifier[:12] in filtered.output
-    assert "No matching" in command(tmp_path, "findings", "--source", "999").output
+    assert (
+        "No matching"
+        in command(tmp_path, "findings", "--source", "source-that-does-not-exist").output
+    )
 
 
 def test_terminal_control_sequences_are_rendered_safely(tmp_path):

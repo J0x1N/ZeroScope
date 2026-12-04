@@ -41,6 +41,22 @@ def export_package(root: Path, output: Path, private: bool = False) -> None:
         )
         if private:
             files[f"evidence/{row['id']}.bin"] = data
+    if private:
+        evidence_root = (root / "evidence").resolve()
+        for event in events:
+            if event.get("tool") != "nmap":
+                continue
+            for entry in event.get("generated_files", []):
+                path = Path(entry["path"])
+                if path.is_symlink() or path.resolve().parent != evidence_root:
+                    raise ImportDataError("External tool evidence path is unsafe.")
+                try:
+                    data = path.read_bytes()
+                except OSError as exc:
+                    raise ImportDataError("External tool evidence is missing.") from exc
+                if digest(data) != entry.get("sha256"):
+                    raise ImportDataError("External tool evidence failed integrity verification.")
+                files[f"evidence/external/{path.name}"] = data
     add("evidence/manifest.json", json.dumps(manifest, indent=2, sort_keys=True) + "\n")
     if private:
         exported_events = events

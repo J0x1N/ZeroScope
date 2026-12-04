@@ -1,4 +1,5 @@
 import socket
+import subprocess
 
 import pytest
 
@@ -12,3 +13,4 @@ def forbid_network(monkeypatch):
     monkeypatch.setattr(socket, "getaddrinfo", blocked)
     monkeypatch.setattr(socket.socket, "connect", blocked)
     monkeypatch.setattr(socket.socket, "connect_ex", blocked)
+    monkeypatch.setattr(subprocess, "Popen", blocked)
