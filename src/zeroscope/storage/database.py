@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from zeroscope.core.observations import ImportDataError, Observations
+from zeroscope.core.provenance import service_provenance
 from zeroscope.core.workspace import WorkspaceError, inspect_workspace
 
 DATABASE = Path(".zeroscope") / "zeroscope.sqlite3"
@@ -101,6 +102,17 @@ def save_import(
             ).fetchone()
             if duplicate:
                 raise ImportDataError(f"Duplicate import (existing import #{duplicate[0]}).")
+            if kind == "nmap":
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS nmap_service_metadata ("
+                    "port_id INTEGER PRIMARY KEY REFERENCES ports(id), "
+                    "method TEXT, confidence INTEGER)"
+                )
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS nmap_import_metadata ("
+                    "import_id INTEGER PRIMARY KEY REFERENCES imports(id), "
+                    "reported_version TEXT, reported_arguments TEXT)"
+                )
             cursor = connection.execute(
                 "INSERT INTO imports(kind, source_path, sha256, context, imported_at, original)"
                 " VALUES (?, ?, ?, ?, ?, ?)",
@@ -108,6 +120,16 @@ def save_import(
             )
             import_id = cursor.lastrowid
             assert import_id is not None
+            if kind == "nmap" and (
+                observations.source_tool_version is not None
+                or observations.source_arguments is not None
+            ):
+                connection.execute(
+                    "INSERT INTO nmap_import_metadata(import_id, reported_version,"
+                    " reported_arguments)"
+                    " VALUES (?, ?, ?)",
+                    (import_id, observations.source_tool_version, observations.source_arguments),
+                )
             for host in observations.hosts:
                 host_id = connection.execute(
                     "INSERT INTO hosts(import_id, state) VALUES (?, ?)", (import_id, host.state)
@@ -140,6 +162,12 @@ def save_import(
                             port.version,
                         ),
                     ).lastrowid
+                    if kind == "nmap":
+                        connection.execute(
+                            "INSERT INTO nmap_service_metadata(port_id, method, confidence)"
+                            " VALUES (?, ?, ?)",
+                            (port_id, port.service_method, port.service_confidence),
+                        )
                     connection.executemany(
                         "INSERT INTO scripts(import_id, host_id, port_id, name, output)"
                         " VALUES (?, ?, ?, ?, ?)",
@@ -185,7 +213,9 @@ QUERIES = {
         " trim(COALESCE(p.service, '') || ' ' || COALESCE(p.product, '') || ' '"
         " || COALESCE(p.version, '')) || CASE WHEN i.context LIKE 'zeroscope:port-label:%'"
         " AND p.service IS NOT NULL AND p.service != '' THEN ' (port-based label)' ELSE '' END,"
-        " p.import_id FROM ports p JOIN imports i ON i.id = p.import_id ORDER BY p.import_id, p.id"
+        " p.import_id, p.id, p.service, p.product, p.version"
+        " FROM ports p JOIN imports i ON i.id = p.import_id"
+        " ORDER BY p.import_id, p.id"
     ),
     "resources": (
         "SELECT COALESCE(url, path, '(unknown)'), status, COALESCE(size, ''),"
@@ -206,7 +236,49 @@ def list_rows(root: Path, kind: str) -> list[tuple]:
         with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as connection:
             if connection.execute("PRAGMA user_version").fetchone()[0] not in (1, 2, 3):
                 raise ImportDataError("Unsupported or uninitialized database schema.")
-            return connection.execute(QUERIES[kind]).fetchall()
+            rows = connection.execute(QUERIES[kind]).fetchall()
+            if kind != "services":
+                return rows
+            has_metadata = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table'"
+                " AND name = 'nmap_service_metadata'"
+            ).fetchone()
+            metadata = (
+                {
+                    row[0]: (row[1], row[2])
+                    for row in connection.execute(
+                        "SELECT port_id, method, confidence FROM nmap_service_metadata"
+                    )
+                }
+                if has_metadata
+                else {}
+            )
+            result = []
+            for (
+                address,
+                port,
+                state,
+                description,
+                import_id,
+                port_id,
+                service,
+                product,
+                service_version,
+            ) in rows:
+                method, confidence = metadata.get(port_id, (None, None))
+                if port_id in metadata and description and "(port-based label)" not in description:
+                    provenance = service_provenance(
+                        {
+                            "service_method": method,
+                            "service_confidence": confidence,
+                            "service": service,
+                            "product": product,
+                            "version": service_version,
+                        }
+                    )
+                    description += f" ({provenance})"
+                result.append((address, port, state, description, import_id))
+            return result
     except sqlite3.Error as exc:
         raise ImportDataError(f"Cannot read database: {exc}") from exc
 
@@ -230,3 +302,36 @@ def original_evidence(root: Path, import_id: int) -> bytes:
     if not isinstance(data, bytes) or hashlib.sha256(data).hexdigest() != expected:
         raise ImportDataError(f"Evidence hash mismatch for import #{import_id}.")
     return data
+
+
+def import_details(root: Path, import_id: int) -> dict:
+    """Return private import provenance; older workspaces may lack Nmap metadata."""
+    db = root / DATABASE
+    if not db.exists():
+        raise ImportDataError("No imports have been recorded.")
+    try:
+        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as connection:
+            connection.row_factory = sqlite3.Row
+            if connection.execute("PRAGMA user_version").fetchone()[0] not in (1, 2, 3):
+                raise ImportDataError("Unsupported or uninitialized database schema.")
+            row = connection.execute(
+                "SELECT id, kind, source_path, sha256, imported_at FROM imports WHERE id = ?",
+                (import_id,),
+            ).fetchone()
+            if row is None:
+                raise ImportDataError(f"Import #{import_id} not found.")
+            result = dict(row)
+            result.update(reported_version=None, reported_arguments=None)
+            if connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'nmap_import_metadata'"
+            ).fetchone():
+                metadata = connection.execute(
+                    "SELECT reported_version, reported_arguments FROM nmap_import_metadata"
+                    " WHERE import_id = ?",
+                    (import_id,),
+                ).fetchone()
+                if metadata:
+                    result.update(dict(metadata))
+            return result
+    except sqlite3.Error as exc:
+        raise ImportDataError(f"Cannot read import provenance: {exc}") from exc

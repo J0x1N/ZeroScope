@@ -97,6 +97,24 @@ is surfaced. Successful XML is parsed with the existing importer only after targ
 port and absence-of-NSE checks. Private audit ZIPs verify and include external output files.
 `doctor` needs a workspace to audit its local version query. There are no other external executors.
 
+### Imported service provenance
+
+New Nmap imports retain the XML's optional `service` method (`table` or `probed`) and confidence
+in an optional `nmap_service_metadata` table, keyed by port record. The optional
+`nmap_import_metadata` table stores the Nmap version and command text reported in the XML.
+Both tables are created transactionally on Nmap import without changing SQLite `user_version`;
+readers accept older version-1/2/3 workspaces without these tables. Existing evidence and rows
+are not rewritten or automatically backfilled. A `probed` value is an assertion from the input,
+not verification by ZeroScope or attribution to a specific probe/script. Confidence is Nmap's
+0–10 scale, not a probability. Missing or unsupported methods remain unknown and missing products
+or versions remain incomplete. Exact argument vectors and process outputs are available only for
+executions recorded by ZeroScope; imported XML's command text is not guaranteed to preserve argv.
+
+`import-info ID` displays the private, XML-reported version and command after verifying the stored
+evidence hash. It may expose sensitive command text in the terminal and private audit trail. The
+original evidence remains authoritative; component-level probe and NSE-script provenance is not
+recoverable from the XML alone. No version-detection profile has been enabled.
+
 ### Interface for future execution modules
 
 `zeroscope.reporting.audit.record_event(root, event, snapshot=None)` appends a private JSON event;

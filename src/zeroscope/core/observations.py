@@ -12,6 +12,8 @@ class Port:
     product: str | None = None
     version: str | None = None
     scripts: list[tuple[str, str]] = field(default_factory=list)
+    service_method: str | None = None
+    service_confidence: int | None = None
 
 
 @dataclass
@@ -39,6 +41,8 @@ class WebResource:
 class Observations:
     hosts: list[Host] = field(default_factory=list)
     resources: list[WebResource] = field(default_factory=list)
+    source_tool_version: str | None = None
+    source_arguments: str | None = None
 
 
 class ImportDataError(ValueError):

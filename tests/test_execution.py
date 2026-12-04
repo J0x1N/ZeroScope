@@ -373,3 +373,13 @@ def test_unexpected_version_and_nse_are_not_imported(tmp_path):
     )
     with pytest.raises(nmap.ExecutionError, match="Unexpected NSE"):
         nmap.import_result(root, nmap.plan("192.0.2.10"), result)
+    result = nmap.Result(
+        XML.replace(b'name="ssh"', b'name="ssh" method="probed"'),
+        b"",
+        0,
+        "completed",
+        "fake",
+        (),
+    )
+    with pytest.raises(nmap.ExecutionError, match="Unexpected probe-derived"):
+        nmap.import_result(root, nmap.plan("192.0.2.10"), result)

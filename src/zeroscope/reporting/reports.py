@@ -8,6 +8,7 @@ from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 from zeroscope.core.observations import ImportDataError
+from zeroscope.core.provenance import service_provenance
 from zeroscope.storage.database import original_evidence
 from zeroscope.storage.views import read_view
 
@@ -90,13 +91,10 @@ def report(root: Path, target: str | None = None, language: str = "es") -> str:
             r["protocol"],
             r["number"],
             r["state"],
-            (
-                f"{r['service']} ({'etiqueta por puerto' if es else 'port-based label'})"
-                if r.get("port_based_label") and r["service"]
-                else r["service"]
-            ),
+            r["service"],
             r["product"],
             r["version"],
+            service_provenance(r, language),
             r["import_id"],
         ]
         for r in view.data["ports"]
@@ -128,7 +126,17 @@ def report(root: Path, target: str | None = None, language: str = "es") -> str:
         (
             "Puertos, servicios y versiones" if es else "Ports, services and versions",
             _table(
-                ["Target", "Protocol", "Port", "State", "Service", "Product", "Version", "Import"],
+                [
+                    "Target",
+                    "Protocol",
+                    "Port",
+                    "State",
+                    "Service",
+                    "Product",
+                    "Version",
+                    "Identification",
+                    "Import",
+                ],
                 ports,
             ),
         ),

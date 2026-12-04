@@ -10,6 +10,7 @@ from rich.table import Table
 from rich.text import Text
 
 from zeroscope.core.observations import ImportDataError
+from zeroscope.core.provenance import service_provenance
 from zeroscope.findings.rules import STANDARD_HEADERS
 from zeroscope.storage.views import ViewData, latest_ports, summary
 from zeroscope.ui.terminal import safe
@@ -238,7 +239,11 @@ def show_target(console: Console, view: ViewData, *, verbose: bool = False) -> N
                 " / ".join(
                     str(r[key]) if r[key] else "-" for key in ("service", "product", "version")
                 )
-                + (" (port-based label)" if r.get("port_based_label") and r["service"] else ""),
+                + (
+                    f" ({service_provenance(r)})"
+                    if r["service"] or r.get("service_method") or r["product"] or r["version"]
+                    else ""
+                ),
                 f"#{r['import_id']}",
             )
             for r in ports

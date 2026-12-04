@@ -312,6 +312,8 @@ def import_result(root: Path, selected: Plan, result: Result) -> int:
                 raise ExecutionError("Nmap XML contains a port outside the selected profile.")
             if any(port.product or port.version for port in host.ports):
                 raise ExecutionError("Unexpected product or version data in Nmap output.")
+            if any(port.service_method == "probed" for port in host.ports):
+                raise ExecutionError("Unexpected probe-derived service in Nmap output.")
         source = Path(next(item["path"] for item in result.files if item["type"] == "stdout"))
         import_id = save_import(
             root,

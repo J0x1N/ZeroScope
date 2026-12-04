@@ -23,6 +23,7 @@ from zeroscope.reporting.audit import AuditedGroup, read_events, record_event, s
 from zeroscope.reporting.package import export_package
 from zeroscope.reporting.reports import export_obsidian, report, write_managed
 from zeroscope.storage.database import (
+    import_details,
     list_rows,
     original_evidence,
     read_source,
@@ -435,6 +436,32 @@ def resources(workspace: WorkspaceOption = Path(".")) -> None:
 def imports_command(workspace: WorkspaceOption = Path(".")) -> None:
     """List import history and source hashes."""
     _list("imports", workspace, ("ID", "Type", "Imported (UTC)", "Source", "SHA-256", "Context"))
+
+
+@app.command("import-info")
+def import_info(
+    import_id: Annotated[int, typer.Argument(min=1, help="Import ID.")],
+    workspace: WorkspaceOption = Path("."),
+) -> None:
+    """Inspect private, source-reported import provenance and evidence integrity."""
+    try:
+        root = workspace_root(workspace)
+        details = import_details(root, import_id)
+        original_evidence(root, import_id)
+    except (WorkspaceError, ImportDataError) as exc:
+        _show_error(exc)
+    for label, value in (
+        ("Import", details["id"]),
+        ("Type", details["kind"]),
+        ("Imported UTC", details["imported_at"]),
+        ("Source", details["source_path"]),
+        ("SHA-256", details["sha256"]),
+        ("Evidence integrity", "verified"),
+        ("Nmap version reported in XML", details["reported_version"] or "unknown"),
+        ("Nmap command reported in XML", details["reported_arguments"] or "unknown"),
+    ):
+        console.print(Text.assemble((label + ": ", "bold"), safe(value)))
+    console.print("Component-level probe or NSE provenance is not established by this metadata.")
 
 
 @app.command()

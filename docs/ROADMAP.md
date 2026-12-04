@@ -50,6 +50,14 @@
 - Investigate `-sV` and its implicit NSE version scripts; leave version detection disabled
   pending review. Real Nmap scans have not been performed as part of this phase.
 
+## Phase 6.2.2: service provenance and review
+
+- Record optional Nmap-reported service method and confidence on new XML imports, plus reported
+  version and command text; expose private import details and preserve existing evidence.
+- Active version identification remains disabled: the implicit `version` script set and probes
+  are installation-dependent and include components with additional classifications. A future
+  profile requires a reviewed, reproducible component set and explicit authorization.
+
 ## Later phases
 
 Further capabilities require explicit authorization and must account for the applicable rules.

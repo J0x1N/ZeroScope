@@ -84,9 +84,29 @@ def snapshot(connection: sqlite3.Connection) -> Snapshot:
             "http_headers",
         ),
     }
+    has_metadata = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'nmap_service_metadata'"
+    ).fetchone()
+    metadata = (
+        {
+            row["port_id"]: dict(row)
+            for row in connection.execute(
+                "SELECT port_id, method, confidence FROM nmap_service_metadata"
+            )
+        }
+        if has_metadata
+        else {}
+    )
     for record in data["ports"]:
         if record.pop("import_context").startswith("zeroscope:port-label:"):
             record["port_based_label"] = True
+        provenance = metadata.get(record["id"])
+        if provenance:
+            record["service_method"] = provenance["method"] or "unknown"
+            if provenance["confidence"] is not None:
+                record["service_confidence"] = provenance["confidence"]
+            if provenance["method"] == "table":
+                record["port_based_label"] = True
     for kind in ("resources", "headers"):
         for record in data[kind]:
             record["target"] = _target(record["url"])

@@ -38,14 +38,29 @@ names in the current profiles are port-database labels, not confirmed service id
 
 [Nmap's NSE documentation](https://nmap.org/book/nse-vscan.html) states that `-sV` also selects
 applicable NSE `version` scripts automatically, even without `-sC`; these can exchange additional
-protocol messages. [Nmap's script documentation](https://nmap.org/book/nse-usage.html) says the
-`version` category is not classified `safe` or `intrusive`, and its output is blended with version
+protocol messages. [Nmap's script documentation](https://nmap.org/book/nse-usage.html) describes
+`version` as exempt from the usual `safe`/`intrusive` categorization rule; individual scripts may
+have additional categories. Its output is blended with version
 detection rather than reliably identifying every script in ordinary results. Effects and scripts
 depend on the installed Nmap version, its data and the target. For example, Nmap documents that
 version probes can cause some printers to print data and excludes TCP 9100 from version detection
 by default. These are reasons to review the installed probes and scripts before enabling the option.
 `--version-light` changes probe intensity; it should not be treated as a switch that disables the
 NSE `version` category.
+
+Concrete upstream examples show why the category alone is insufficient to restrict behavior:
+[wdb-version](https://nmap.org/nsedoc/scripts/wdb-version.html) is categorized both `version`
+and `vuln`, while [iec61850-mms](https://nmap.org/nsedoc/scripts/iec61850-mms.html) is categorized
+both `version` and `intrusive`. These examples do not establish which scripts would run for a
+particular TCP target: selection depends on the installed version, target and script rules. They
+do show that `-sV` alone does not provide the requested reviewed component allowlist. The exact
+installed script database, scripts, libraries and probe data would need identification and review;
+their contents may differ from upstream. ZeroScope therefore does not enable active identification.
+
+For externally collected Nmap XML, `table` and `probed` are values reported by the source, not a
+guarantee that the data is correct. The stored confidence is Nmap's scale, not a probability, and
+the XML does not establish which specific probes or scripts produced a given result. Importing
+such XML does not execute its scripts. Do not infer vulnerabilities from versions or labels.
 
 The [OffSec exam guide](https://help.offsec.com/hc/en-us/articles/360040165632-OSCP-Exam-Guide)
 permits Nmap and its scripting engine while prohibiting automated exploitation tools, mass

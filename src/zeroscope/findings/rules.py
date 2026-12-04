@@ -60,15 +60,30 @@ def identified_services(data: Snapshot) -> Iterable[Finding]:
         (r for r in data["ports"] if r["service"]), ("target", "protocol", "number", "service")
     ).items():
         labels = any(row.get("port_based_label") for row in rows)
+        probed = any(row.get("service_method") == "probed" for row in rows)
+        unknown = any(row.get("service_method") == "unknown" for row in rows)
+        mixed = probed and not all(row.get("service_method") == "probed" for row in rows)
         yield make(
             "identified_services",
             key,
             rows,
             "observed",
-            "Reported service including port-based labels" if labels else "Identified service",
+            (
+                "Reported service including port-based labels"
+                if labels
+                else "Reported service; mixed or unknown methods"
+                if mixed or unknown
+                else "Nmap probe-reported service"
+                if probed
+                else "Identified service"
+            ),
             (
                 "Service names include port-based labels and may not identify the actual service."
                 if labels
+                else "Source identification methods differ or were not reported; inspect evidence."
+                if mixed or unknown
+                else "Nmap reports identification by probes; verify the original evidence."
+                if probed
                 else "Reported service, product and version; port state is retained."
             ),
             key[3],

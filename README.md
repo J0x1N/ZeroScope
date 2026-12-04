@@ -49,6 +49,7 @@ zeroscope targets --workspace /path/to/workspace
 zeroscope services --workspace /path/to/workspace
 zeroscope resources --workspace /path/to/workspace
 zeroscope imports --workspace /path/to/workspace
+zeroscope import-info 1 --workspace /path/to/workspace
 zeroscope evidence 1 --output /path/to/restored-file --workspace /path/to/workspace
 zeroscope analyze --workspace /path/to/workspace
 zeroscope findings --workspace /path/to/workspace --target 192.0.2.10 --category observed
@@ -100,6 +101,20 @@ Nmap service names in these profiles are port-based labels, not verified service
 Newly executed scans mark that provenance in stored views, findings and reports. Older imports
 without provenance markers cannot be classified retrospectively; inspect their original evidence
 and Nmap options before treating a service name as verified.
+
+New imports also retain Nmap XML's `service` method (`table` or `probed`) and confidence when
+present. Views and reports describe `probed` as a claim reported by the imported XML, not an
+independent verification; missing products or versions remain incomplete. The 0–10 confidence
+is Nmap's reported scale, not a probability. `import-info ID` verifies the original evidence hash
+and shows Nmap version and command text reported in the XML. That text is not necessarily a
+recoverable exact argument vector and may contain sensitive data. Previously imported evidence is
+unchanged; imports without recorded metadata remain of unknown origin. The XML does not reliably
+identify which individual probe or NSE script supplied a result.
+
+There is **no active service/version identification profile** in this release. `-sV` remains
+disabled because it automatically selects installed NSE `version` scripts, whose behavior and
+provenance cannot be restricted or verified solely by the `-sV` option. See the
+[OSCP+ review](docs/OSCP_COMPLIANCE.md#nmap-version-detection-review).
 `--dry-run` does not execute Nmap, create a workspace or generate network traffic. It records
 the ZeroScope invocation when an existing workspace is supplied. `doctor` queries the local
 Nmap version and requires an existing workspace so that query can be audited. A scan has a

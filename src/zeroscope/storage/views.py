@@ -81,7 +81,9 @@ def read_view(root: Path, target: str | None = None) -> ViewData:
         item["id"] for item in imports if item["context"].startswith("zeroscope:port-label:")
     }
     for row in data["ports"]:
-        row["port_based_label"] = row["import_id"] in label_imports
+        row["port_based_label"] = (
+            row.get("port_based_label", False) or row["import_id"] in label_imports
+        )
     known = {
         target_key(row["target"])
         for kind in ("hosts", "resources")

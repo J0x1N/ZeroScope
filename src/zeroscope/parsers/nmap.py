@@ -19,7 +19,9 @@ def parse(data: bytes) -> Observations:
     finished = root.find("./runstats/finished")
     if finished is None or finished.get("exit") != "success":
         raise ImportDataError("Nmap XML does not contain a successful completed run.")
-    observations = Observations()
+    observations = Observations(
+        source_tool_version=root.get("version"), source_arguments=root.get("args")
+    )
     for element in root.findall("host"):
         state = element.find("status")
         if state is None or not state.get("state"):
@@ -55,6 +57,20 @@ def parse(data: bytes) -> Observations:
             if not port_state:
                 raise ImportDataError("Nmap port state is missing.")
             service = item.find("service")
+            method = service.get("method") if service is not None else None
+            if method not in ("table", "probed"):
+                method = None
+            confidence_text = service.get("conf") if service is not None else None
+            confidence = None
+            if (
+                confidence_text
+                and len(confidence_text) <= 2
+                and confidence_text.isascii()
+                and confidence_text.isdigit()
+            ):
+                number_value = int(confidence_text)
+                if 0 <= number_value <= 10:
+                    confidence = number_value
             host.ports.append(
                 Port(
                     protocol=protocol,
@@ -64,6 +80,8 @@ def parse(data: bytes) -> Observations:
                     product=service.get("product") if service is not None else None,
                     version=service.get("version") if service is not None else None,
                     scripts=_scripts(item.findall("script")),
+                    service_method=method,
+                    service_confidence=confidence,
                 )
             )
         observations.hosts.append(host)

@@ -301,7 +301,7 @@ def test_filters_review_reset_and_legacy_import_after_migration(tmp_path):
         "2",
     )
     assert filtered.exit_code == 0, filtered.output
-    assert "Identified service" in filtered.output
+    assert "Reported service" in filtered.output
     assert identifier[:12] in filtered.output
     assert (
         "No matching"
