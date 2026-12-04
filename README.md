@@ -71,21 +71,39 @@ zeroscope audit export --private --output ./audit-private.zip -w /path/to/worksp
 zeroscope doctor -w /path/to/workspace
 zeroscope scan 192.0.2.10 --dry-run -w /path/to/workspace
 zeroscope scan 192.0.2.10 --profile tcp-basic -w /path/to/workspace
+zeroscope scan 192.0.2.10 --profile tcp-common -w /path/to/workspace
+zeroscope scan 192.0.2.10 --profile tcp-full -w /path/to/workspace
 zeroscope scan 192.0.2.10 --create-workspace -w /path/to/new-workspace
 ```
 
 `scan` accepts one literal IPv4 or IPv6 address, not names, CIDR ranges, address lists or
 zone identifiers. It displays the scope and command and asks for confirmation before starting
-Nmap. The `tcp-basic` profile runs `nmap -n -Pn --disable-arp-ping -sT -p
-21,22,25,53,80,110,139,143,443,445,3306,3389,5432,5900,8080,8443 -oX - TARGET` (plus `-6`
-for IPv6). It uses TCP connect scanning and no NSE, UDP, OS detection or active version probing.
+Nmap. The fixed profiles all use `-n -Pn --disable-arp-ping -sT` and XML output (plus `-6` for
+IPv6); they use TCP connect scanning without NSE, UDP, OS detection or active version probing:
+
+| Profile | Fixed port selection | Timeout |
+| --- | --- | --- |
+| `tcp-basic` | `-p 21,22,25,53,80,110,139,143,443,445,3306,3389,5432,5900,8080,8443` | 300 s |
+| `tcp-common` | `--top-ports 1000` | 1,800 s |
+| `tcp-full` | `-p 1-65535` | 7,200 s |
+
+`tcp-common` uses the installed Nmap `nmap-services` frequency data; its exact list can vary with
+that data and is recorded in Nmap's XML `scaninfo`. ZeroScope checks that the XML describes 1,000
+distinct TCP ports and that each reported port belongs to that list. The data file itself is not
+archived, so the scan is not guaranteed to be reproducible with a different Nmap installation.
+For `tcp-full`, the XML scaninfo must cover all 65,535 TCP ports before it can be imported.
+Larger profiles generate more connections and can reach their timeouts on slow networks. Elapsed
+time and completion status are shown without estimating percentages.
 Multicast, unspecified and IPv4 limited-broadcast addresses are rejected. ZeroScope cannot infer
 whether an address is a directed broadcast on the operator's network; verify the target and scope.
-Nmap service names in this profile are port-based labels, not verified services or versions.
+Nmap service names in these profiles are port-based labels, not verified services or versions.
+Newly executed scans mark that provenance in stored views, findings and reports. Older imports
+without provenance markers cannot be classified retrospectively; inspect their original evidence
+and Nmap options before treating a service name as verified.
 `--dry-run` does not execute Nmap, create a workspace or generate network traffic. It records
 the ZeroScope invocation when an existing workspace is supplied. `doctor` queries the local
 Nmap version and requires an existing workspace so that query can be audited. A scan has a
-300-second timeout; Nmap's version query has a 10-second timeout. Nmap must be on PATH.
+profile-specific timeout shown above; Nmap's version query has a 10-second timeout. Nmap must be on PATH.
 
 The engine writes a private audit start event before each Nmap process, then records exact
 arguments, return code, output and evidence hashes. Original stdout and stderr bytes are stored

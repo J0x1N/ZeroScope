@@ -53,8 +53,9 @@ def snapshot(connection: sqlite3.Connection) -> Snapshot:
         "ports": _rows(
             connection,
             "SELECT p.id, p.import_id, a.address AS target, p.protocol, p.number, p.state,"
-            " p.service, p.product, p.version FROM ports p"
-            " JOIN addresses a ON a.host_id = p.host_id ORDER BY p.id, a.id",
+            " p.service, p.product, p.version, i.context AS import_context FROM ports p"
+            " JOIN addresses a ON a.host_id = p.host_id"
+            " JOIN imports i ON i.id = p.import_id ORDER BY p.id, a.id",
             "ports",
         ),
         "hostnames": _rows(
@@ -83,6 +84,9 @@ def snapshot(connection: sqlite3.Connection) -> Snapshot:
             "http_headers",
         ),
     }
+    for record in data["ports"]:
+        if record.pop("import_context").startswith("zeroscope:port-label:"):
+            record["port_based_label"] = True
     for kind in ("resources", "headers"):
         for record in data[kind]:
             record["target"] = _target(record["url"])

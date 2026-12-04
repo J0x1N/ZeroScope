@@ -78,11 +78,17 @@ Incomplete starts remain visible. Redaction cannot guarantee removal of all secr
 
 ### Controlled execution
 
-`execution.nmap` exposes only the local version query and the fixed `tcp-basic` profile. A scan
+`execution.nmap` exposes only the local version query and the closed `tcp-basic`, `tcp-common`,
+and `tcp-full` profiles. A scan
 requires one validated literal IP and explicit CLI confirmation. The argument vector is constructed
 internally and passed without a shell. `-n -Pn --disable-arp-ping -sT` disables DNS and Nmap's
 host-discovery probes; the operating system may still use ARP/ND to reach the target. The fixed TCP
-ports are documented in the README. No NSE or version detection is enabled: Nmap's port-based
+port selections and timeouts are documented in the README. `tcp-common` uses Nmap's installed
+frequency data; the XML scaninfo is validated as 1,000 distinct ports and checked against each
+reported port. The data file is not archived, and the actual selection can vary between installs.
+`tcp-full` scaninfo must cover all TCP ports from 1 through 65535.
+Elapsed time is displayed periodically without an estimated completion percentage. No NSE or
+version detection is enabled: Nmap's port-based
 service labels are guesses. Before either external process, a private start event and source
 snapshot are stored; stdout and stderr are saved as original bytes and hashed. The tool event
 records arguments, timing, version, status and return code. Timeout and interruption kill the

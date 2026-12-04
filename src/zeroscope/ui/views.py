@@ -100,7 +100,10 @@ def show_dashboard(console: Console, view: ViewData) -> None:
     rows = [
         ("Workspace", view.root.name or str(view.root)),
         ("Scope", view.target if view.target is not None else "All targets"),
-        *((label, str(count)) for label, count in counts.items()),
+        *(
+            ("Reported service names" if label == "Identified services" else label, str(count))
+            for label, count in counts.items()
+        ),
         (
             "Last import (workspace)",
             view.last_import["imported_at"] if view.last_import else "None",
@@ -234,11 +237,16 @@ def show_target(console: Console, view: ViewData, *, verbose: bool = False) -> N
                 r["state"],
                 " / ".join(
                     str(r[key]) if r[key] else "-" for key in ("service", "product", "version")
-                ),
+                )
+                + (" (port-based label)" if r.get("port_based_label") and r["service"] else ""),
                 f"#{r['import_id']}",
             )
             for r in ports
         ],
+    )
+    console.print(
+        Text("For unmarked service names, inspect the source to determine identification method."),
+        width=_width(console),
     )
     resources = _resource_groups(view)
     table(

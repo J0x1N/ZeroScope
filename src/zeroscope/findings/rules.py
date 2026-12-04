@@ -59,13 +59,18 @@ def identified_services(data: Snapshot) -> Iterable[Finding]:
     for key, rows in grouped(
         (r for r in data["ports"] if r["service"]), ("target", "protocol", "number", "service")
     ).items():
+        labels = any(row.get("port_based_label") for row in rows)
         yield make(
             "identified_services",
             key,
             rows,
             "observed",
-            "Identified service",
-            "Reported service, product and version; port state is retained.",
+            "Reported service including port-based labels" if labels else "Identified service",
+            (
+                "Service names include port-based labels and may not identify the actual service."
+                if labels
+                else "Reported service, product and version; port state is retained."
+            ),
             key[3],
         )
 
@@ -101,13 +106,18 @@ def multiple_web(data: Snapshot) -> Iterable[Finding]:
         ("target", "import_id"),
     ).items():
         if len({(r["protocol"], r["number"]) for r in rows}) > 1:
+            labels = any(row.get("port_based_label") for row in rows)
             yield make(
                 "multiple_web",
                 key,
                 rows,
                 "observed",
-                "Multiple reported web services",
-                "Distinct open ports report recognized web service names.",
+                "Multiple web port labels" if labels else "Multiple reported web services",
+                (
+                    "Distinct open ports have web-like labels; actual services are not verified."
+                    if labels
+                    else "Distinct open ports report recognized web service names."
+                ),
                 ", ".join(sorted({r["service"] for r in rows})),
             )
 

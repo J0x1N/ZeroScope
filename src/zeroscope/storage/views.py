@@ -50,7 +50,8 @@ def read_view(root: Path, target: str | None = None) -> ViewData:
             imports = [
                 dict(row)
                 for row in conn.execute(
-                    "SELECT id, kind, source_path, sha256, imported_at FROM imports ORDER BY id"
+                    "SELECT id, kind, source_path, sha256, imported_at, context"
+                    " FROM imports ORDER BY id"
                 )
             ]
             last_import = imports[-1] if imports else None
@@ -76,6 +77,11 @@ def read_view(root: Path, target: str | None = None) -> ViewData:
                 )
     except sqlite3.Error as exc:
         raise ImportDataError(f"Cannot read workspace view: {exc}") from exc
+    label_imports = {
+        item["id"] for item in imports if item["context"].startswith("zeroscope:port-label:")
+    }
+    for row in data["ports"]:
+        row["port_based_label"] = row["import_id"] in label_imports
     known = {
         target_key(row["target"])
         for kind in ("hosts", "resources")

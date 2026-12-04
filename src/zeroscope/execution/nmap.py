@@ -5,11 +5,17 @@ import json
 import os
 import shutil
 import subprocess
+import threading
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from xml.etree.ElementTree import ParseError
+
+from defusedxml import ElementTree
+from defusedxml.common import DefusedXmlException
 
 from zeroscope.core.observations import ImportDataError
 from zeroscope.core.workspace import WorkspaceError
@@ -20,6 +26,12 @@ from zeroscope.storage.database import MAX_INPUT_SIZE, save_import, workspace_ro
 PORTS = "21,22,25,53,80,110,139,143,443,445,3306,3389,5432,5900,8080,8443"
 PROFILE = "tcp-basic"
 TIMEOUT = 300
+PROFILES = {
+    PROFILE: (("-p", PORTS), TIMEOUT, "16 selected TCP ports"),
+    "tcp-common": (("--top-ports", "1000"), 1800, "Nmap's 1,000 most common TCP ports"),
+    "tcp-full": (("-p", "1-65535"), 7200, "all 65,535 TCP ports (1-65535)"),
+}
+PROGRESS_INTERVAL = 5.0
 
 
 class ExecutionError(Exception):
@@ -45,7 +57,7 @@ class Result:
 
 def plan(target: str, profile: str = PROFILE) -> Plan:
     """Accept only one literal IP; no hostnames, networks, zones or option syntax."""
-    if profile != PROFILE:
+    if profile not in PROFILES:
         raise ExecutionError("Unsupported scan profile.")
     if not isinstance(target, str) or "%" in target:
         raise ExecutionError("Target must be one IPv4 or IPv6 address without a zone.")
@@ -64,7 +76,17 @@ def plan(target: str, profile: str = PROFILE) -> Plan:
     return Plan(
         normalized,
         profile,
-        (*ipv6, "-n", "-Pn", "--disable-arp-ping", "-sT", "-p", PORTS, "-oX", "-", normalized),
+        (
+            *ipv6,
+            "-n",
+            "-Pn",
+            "--disable-arp-ping",
+            "-sT",
+            *PROFILES[profile][0],
+            "-oX",
+            "-",
+            normalized,
+        ),
     )
 
 
@@ -97,6 +119,7 @@ def run_operation(
     target: str | None = None,
     tool_version: str | None = None,
     authorized: bool = False,
+    progress: Callable[[float], None] | None = None,
 ) -> Result:
     """Execute only a predefined version or TCP inventory operation, with private audit."""
     try:
@@ -111,9 +134,9 @@ def run_operation(
     if operation == "version" and target is None:
         arguments = ("--version",)
         timeout = 10
-    elif operation == PROFILE and target is not None and authorized is True:
+    elif operation in PROFILES and target is not None and authorized is True:
         arguments = plan(target, operation).arguments
-        timeout = TIMEOUT
+        timeout = PROFILES[operation][1]
     else:
         raise ExecutionError("Unsupported operation, target or missing explicit authorization.")
     command = [binary, *arguments]
@@ -134,7 +157,7 @@ def run_operation(
                 "workspace": str(root),
                 "operation": operation,
                 "timeout_seconds": timeout,
-                "authorization": "confirmed" if operation == PROFILE else None,
+                "authorization": "confirmed" if operation in PROFILES else None,
             },
             source_snapshot(),
         )
@@ -145,6 +168,8 @@ def run_operation(
     started = time.monotonic()
     failure = None
     process = None
+    stop_progress = threading.Event()
+    progress_thread = None
     try:
         process = subprocess.Popen(
             command,
@@ -153,6 +178,17 @@ def run_operation(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
+        if progress is not None:
+
+            def notify_progress():
+                while not stop_progress.wait(PROGRESS_INTERVAL):
+                    try:
+                        progress(time.monotonic() - started)
+                    except Exception:
+                        return
+
+            progress_thread = threading.Thread(target=notify_progress, daemon=True)
+            progress_thread.start()
         stdout, stderr = process.communicate(timeout=timeout)
         stdout, stderr, code = _bytes(stdout), _bytes(stderr), process.returncode
         if code != 0:
@@ -172,6 +208,10 @@ def run_operation(
             stdout, stderr = _stop(process)
             code = process.returncode
         status, failure = "failed", f"Cannot start Nmap: {exc}"
+    finally:
+        stop_progress.set()
+        if progress_thread is not None:
+            progress_thread.join()
     files = []
     try:
         for label, data in (("stdout", stdout), ("stderr", stderr)):
@@ -200,7 +240,10 @@ def run_operation(
     except Exception as exc:
         raise ExecutionError(f"Nmap finished, but audit/evidence recording failed: {exc}") from exc
     if failure:
-        raise ExecutionError(failure)
+        references = "; ".join(
+            f"{item['type']}: {item['path']} SHA-256 {item['sha256']}" for item in files
+        )
+        raise ExecutionError(f"{failure} Evidence: {references}")
     return Result(stdout, stderr, code, status, event_id, tuple(files))
 
 
@@ -208,6 +251,40 @@ def detected_version(result: Result) -> str:
     if result.return_code != 0 or not result.stdout:
         raise ExecutionError("Unable to determine Nmap version; see audit evidence.")
     return result.stdout.decode("utf-8", errors="replace").splitlines()[0]
+
+
+def _recorded_ports(xml: bytes, expected_count: int) -> set[int]:
+    """Validate the scaninfo recorded by Nmap for the selected TCP profile."""
+    try:
+        root = ElementTree.fromstring(xml, forbid_entities=True, forbid_external=True)
+        rows = root.findall("scaninfo")
+        if len(rows) != 1 or rows[0].get("protocol") != "tcp" or rows[0].get("type") != "connect":
+            raise ValueError("missing TCP connect scaninfo")
+        if rows[0].get("numservices") != str(expected_count):
+            raise ValueError(f"expected {expected_count} ports")
+        ports: set[int] = set()
+        items = (rows[0].get("services") or "").split(",")
+        if len(items) > expected_count:
+            raise ValueError("too many port ranges")
+        for item in items:
+            bounds = item.split("-")
+            if len(bounds) not in (1, 2) or not all(
+                part.isascii() and part.isdigit() for part in bounds
+            ):
+                raise ValueError("invalid port list")
+            start, end = int(bounds[0]), int(bounds[-1])
+            if not 1 <= start <= end <= 65535 or end - start + 1 > expected_count:
+                raise ValueError("invalid port range")
+            if any(port in ports for port in range(start, end + 1)):
+                raise ValueError("overlapping port ranges")
+            ports.update(range(start, end + 1))
+            if len(ports) > expected_count:
+                raise ValueError("too many ports")
+        if len(ports) != expected_count:
+            raise ValueError("incorrect port count")
+        return ports
+    except (ParseError, DefusedXmlException, ValueError) as exc:
+        raise ExecutionError(f"Invalid profile scaninfo: {exc}") from exc
 
 
 def import_result(root: Path, selected: Plan, result: Result) -> int:
@@ -218,18 +295,32 @@ def import_result(root: Path, selected: Plan, result: Result) -> int:
         raise ExecutionError("Nmap XML is empty or exceeds the import limit.")
     try:
         observations = nmap.parse(result.stdout)
+        if selected.profile not in PROFILES:
+            raise ExecutionError("Unsupported scan profile.")
+        if selected.profile == "tcp-basic":
+            allowed = {int(port) for port in PORTS.split(",")}
+        elif selected.profile == "tcp-common":
+            allowed = _recorded_ports(result.stdout, 1000)
+        else:
+            allowed = _recorded_ports(result.stdout, 65535)
         for host in observations.hosts:
             if any(address != selected.target for _, address in host.addresses):
                 raise ExecutionError("Nmap XML contains an address outside the authorized target.")
             if host.scripts or any(port.scripts for port in host.ports):
                 raise ExecutionError("Unexpected NSE script data in Nmap output.")
-            allowed = {int(port) for port in PORTS.split(",")}
             if any(port.protocol != "tcp" or port.number not in allowed for port in host.ports):
                 raise ExecutionError("Nmap XML contains a port outside the selected profile.")
             if any(port.product or port.version for port in host.ports):
                 raise ExecutionError("Unexpected product or version data in Nmap output.")
         source = Path(next(item["path"] for item in result.files if item["type"] == "stdout"))
-        import_id = save_import(root, "nmap", source, result.stdout, "", observations)
+        import_id = save_import(
+            root,
+            "nmap",
+            source,
+            result.stdout,
+            f"zeroscope:port-label:{selected.profile}",
+            observations,
+        )
         record_event(
             root,
             {

@@ -1,5 +1,6 @@
 import os
 import subprocess
+import time
 import zipfile
 from pathlib import Path
 
@@ -153,6 +154,176 @@ def test_execution_requires_workspace_and_authorization(tmp_path, monkeypatch):
     with pytest.raises(nmap.ExecutionError, match="authorization"):
         nmap.run_operation(root, "tcp-basic", target="192.0.2.10")
     assert calls == []
+
+
+@pytest.mark.parametrize(
+    ("profile", "selection", "limit"),
+    [
+        ("tcp-basic", ("-p", nmap.PORTS), 300),
+        ("tcp-common", ("--top-ports", "1000"), 1800),
+        ("tcp-full", ("-p", "1-65535"), 7200),
+    ],
+)
+def test_closed_profile_plans(profile, selection, limit):
+    plan = nmap.plan("192.0.2.10", profile)
+    assert all(value in plan.arguments for value in selection)
+    assert plan.arguments[-1] == "192.0.2.10"
+    assert nmap.PROFILES[profile][1] == limit
+    assert "-sV" not in plan.arguments and "--script" not in plan.arguments
+
+
+@pytest.mark.parametrize("profile", ["tcp-common", "tcp-full"])
+def test_new_profile_execution_and_import(tmp_path, monkeypatch, profile):
+    root = init_workspace(tmp_path / "work")
+    xml = XML
+    if profile == "tcp-common":
+        xml = xml.replace(
+            b"<host>",
+            b'<scaninfo type="connect" protocol="tcp" numservices="1000" services="1-1000"/><host>',
+        )
+    else:
+        xml = xml.replace(
+            b"<host>",
+            b'<scaninfo type="connect" protocol="tcp" numservices="65535" '
+            b'services="1-65535"/><host>',
+        )
+    calls = fake_process(monkeypatch, scan_output=xml)
+    result = CliRunner().invoke(
+        app, ["scan", "192.0.2.10", "--profile", profile, "-w", str(root)], input="y\n"
+    )
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert profile in result.output and "Nmap status: completed" in result.output
+    assert "elapsed" in result.output and "Recorded 1 TCP" in result.output
+    assert "%" not in result.output
+    event = next(e for e in read_events(root) if e.get("operation") == profile)
+    assert event["arguments"] == calls[1][0][1:]
+    assert event["timeout_seconds"] == nmap.PROFILES[profile][1]
+    assert original_evidence(root, 1) == xml
+
+
+def test_port_label_provenance_in_views_and_findings(tmp_path, monkeypatch):
+    root = init_workspace(tmp_path / "work")
+    fake_process(monkeypatch)
+    runner = CliRunner()
+    assert runner.invoke(app, ["scan", "192.0.2.10", "-w", str(root)], input="y\n").exit_code == 0
+    services = runner.invoke(app, ["services", "-w", str(root)])
+    target = runner.invoke(app, ["target", "show", "192.0.2.10", "-w", str(root)])
+    dashboard = runner.invoke(app, ["dashboard", "-w", str(root)])
+    report = runner.invoke(app, ["report", "-w", str(root)])
+    assert "port-based label" in services.output
+    assert "port-based label" in target.output
+    assert "etiqueta por puerto" in report.output
+    assert "Reported service names" in dashboard.output
+    assert runner.invoke(app, ["analyze", "-w", str(root)]).exit_code == 0
+    findings = runner.invoke(app, ["findings", "-w", str(root), "--verbose"])
+    assert "port-based labels" in findings.output
+
+
+def test_web_findings_describe_port_labels():
+    from zeroscope.findings.rules import multiple_web
+
+    rows = [
+        {
+            "target": "192.0.2.10",
+            "import_id": 1,
+            "id": index,
+            "table": "ports",
+            "protocol": "tcp",
+            "number": number,
+            "state": "open",
+            "service": "http",
+            "port_based_label": True,
+        }
+        for index, number in enumerate((80, 8080), 1)
+    ]
+    result = list(multiple_web({"ports": rows}))
+    assert result[0].title == "Multiple web port labels"
+
+
+def test_common_import_checks_recorded_ports(tmp_path, monkeypatch):
+    root = init_workspace(tmp_path / "work")
+    xml = XML.replace(
+        b"<host>",
+        b'<scaninfo type="connect" protocol="tcp" numservices="1000" services="1000-1999"/><host>',
+    )
+    fake_process(monkeypatch, scan_output=xml)
+    result = CliRunner().invoke(
+        app, ["scan", "192.0.2.10", "--profile", "tcp-common", "-w", str(root)], input="y\n"
+    )
+    assert result.exit_code != 0 and "outside the selected profile" in result.output
+    assert not (root / ".zeroscope" / "zeroscope.sqlite3").exists()
+
+
+@pytest.mark.parametrize("services", ["1-999", "1-65535", "1-1000,1-1000"])
+def test_common_rejects_bad_scaninfo(tmp_path, monkeypatch, services):
+    root = init_workspace(tmp_path / "work")
+    scaninfo = (
+        f'<scaninfo type="connect" protocol="tcp" numservices="1000" services="{services}"/>'
+    ).encode()
+    fake_process(monkeypatch, scan_output=XML.replace(b"<host>", scaninfo + b"<host>"))
+    result = CliRunner().invoke(
+        app, ["scan", "192.0.2.10", "--profile", "tcp-common", "-w", str(root)], input="y\n"
+    )
+    assert result.exit_code != 0 and "Invalid profile scaninfo" in result.output
+    assert not (root / ".zeroscope" / "zeroscope.sqlite3").exists()
+
+
+def test_full_rejects_incomplete_scaninfo(tmp_path, monkeypatch):
+    root = init_workspace(tmp_path / "work")
+    scaninfo = b'<scaninfo type="connect" protocol="tcp" numservices="1000" services="1-1000"/>'
+    fake_process(monkeypatch, scan_output=XML.replace(b"<host>", scaninfo + b"<host>"))
+    result = CliRunner().invoke(
+        app, ["scan", "192.0.2.10", "--profile", "tcp-full", "-w", str(root)], input="y\n"
+    )
+    assert result.exit_code != 0 and "Invalid profile scaninfo" in result.output
+    assert not (root / ".zeroscope" / "zeroscope.sqlite3").exists()
+
+
+@pytest.mark.parametrize("profile", ["tcp-common", "tcp-full"])
+def test_new_profile_dry_run_does_not_execute(tmp_path, profile):
+    root = init_workspace(tmp_path / "work")
+    result = CliRunner().invoke(
+        app, ["scan", "192.0.2.10", "--profile", profile, "--dry-run", "-w", str(root)]
+    )
+    assert result.exit_code == 0 and "no tool executed" in result.output
+    assert not list((root / "evidence").iterdir())
+
+
+def test_periodic_elapsed_callback(tmp_path, monkeypatch):
+    root = init_workspace(tmp_path / "work")
+    calls = []
+
+    class Process:
+        returncode = 0
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def communicate(self, timeout=None):
+            time.sleep(0.03)
+            return XML, b""
+
+    monkeypatch.setattr(nmap, "executable", lambda: "nmap.exe" if os.name == "nt" else "/fake/nmap")
+    monkeypatch.setattr(subprocess, "Popen", Process)
+    monkeypatch.setattr(nmap, "PROGRESS_INTERVAL", 0.002)
+    nmap.run_operation(
+        root, "tcp-basic", target="192.0.2.10", authorized=True, progress=calls.append
+    )
+    assert calls and all(value >= 0 for value in calls)
+
+
+@pytest.mark.parametrize("profile", ["tcp-common", "tcp-full"])
+def test_new_profile_timeout_preserves_partial_evidence(tmp_path, monkeypatch, profile):
+    root = init_workspace(tmp_path / "work")
+    fake_process(monkeypatch, mode="timeout")
+    result = CliRunner().invoke(
+        app, ["scan", "192.0.2.10", "--profile", profile, "-w", str(root)], input="y\n"
+    )
+    assert result.exit_code != 0 and "timed out" in result.output
+    event = next(e for e in read_events(root) if e.get("operation") == profile)
+    assert event["status"] == "timeout" and event["stdout"] == "partial"
+    assert "SHA-256" in result.output
+    assert not (root / ".zeroscope" / "zeroscope.sqlite3").exists()
 
 
 def test_doctor_and_workspace_creation(tmp_path, monkeypatch):

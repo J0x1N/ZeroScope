@@ -34,7 +34,7 @@
 - Audit starts are persisted before workspace operations, with completion and interruption
   states, captured CLI errors, source change detection and installation type.
 - Limitations: external/native output and unassociated commands cannot always be recorded;
-  redaction requires manual review. Kali and pipx installation remain to be validated there.
+  redaction requires manual review. The phase-5 Kali and pipx setup was validated by the user.
 
 ## Phases 6.1 and 6.2: controlled execution and basic inventory
 
@@ -42,6 +42,13 @@
 - Dry-run, local dependency check, timeout handling and import of in-scope XML output.
 - No NSE or active version probes; service labels are inferred from port numbers. No real network
   scan has been validated as part of this implementation; validate in an authorized lab.
+
+## Phase 6.2.1: expanded TCP inventory
+
+- Add fixed `tcp-common` and `tcp-full` profiles, with profile-specific timeouts and elapsed-time
+  updates. Preserve single-IP confirmation, Nmap audit records and XML evidence.
+- Investigate `-sV` and its implicit NSE version scripts; leave version detection disabled
+  pending review. Real Nmap scans have not been performed as part of this phase.
 
 ## Later phases
 

@@ -183,8 +183,9 @@ QUERIES = {
         "SELECT COALESCE((SELECT group_concat(address, ', ') FROM addresses"
         " WHERE host_id = p.host_id), ''), p.protocol || '/' || p.number, p.state,"
         " trim(COALESCE(p.service, '') || ' ' || COALESCE(p.product, '') || ' '"
-        " || COALESCE(p.version, '')), p.import_id"
-        " FROM ports p ORDER BY p.import_id, p.id"
+        " || COALESCE(p.version, '')) || CASE WHEN i.context LIKE 'zeroscope:port-label:%'"
+        " AND p.service IS NOT NULL AND p.service != '' THEN ' (port-based label)' ELSE '' END,"
+        " p.import_id FROM ports p JOIN imports i ON i.id = p.import_id ORDER BY p.import_id, p.id"
     ),
     "resources": (
         "SELECT COALESCE(url, path, '(unknown)'), status, COALESCE(size, ''),"

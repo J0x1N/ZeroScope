@@ -90,7 +90,11 @@ def report(root: Path, target: str | None = None, language: str = "es") -> str:
             r["protocol"],
             r["number"],
             r["state"],
-            r["service"],
+            (
+                f"{r['service']} ({'etiqueta por puerto' if es else 'port-based label'})"
+                if r.get("port_based_label") and r["service"]
+                else r["service"]
+            ),
             r["product"],
             r["version"],
             r["import_id"],
@@ -149,6 +153,12 @@ def report(root: Path, target: str | None = None, language: str = "es") -> str:
     ]
     body = f"# {title}: {md(scope)}\n\n{summary}\n\n"
     body += ("Estado del análisis: " if es else "Analysis freshness: ") + md(view.freshness) + "\n"
+    body += (
+        "Los servicios sin marca requieren revisar la fuente para conocer su método "
+        "de identificación.\n"
+        if es
+        else "Inspect the source to determine the identification method of unmarked services.\n"
+    )
     for heading, content in sections:
         body += f"\n## {heading}\n\n{content}\n"
     body += (

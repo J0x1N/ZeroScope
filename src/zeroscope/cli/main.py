@@ -1,6 +1,7 @@
 """The ZeroScope command-line entry point."""
 
 import json
+import time
 import uuid
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -166,7 +167,9 @@ def doctor(workspace: WorkspaceOption = Path(".")) -> None:
 def scan(
     target: Annotated[str, typer.Argument(help="One explicitly authorized IPv4 or IPv6 address.")],
     workspace: WorkspaceOption = Path("."),
-    profile: Annotated[str, typer.Option("--profile", help="Closed scan profile.")] = "tcp-basic",
+    profile: Annotated[
+        str, typer.Option("--profile", help="tcp-basic, tcp-common, or tcp-full.")
+    ] = "tcp-basic",
     dry_run: Annotated[
         bool, typer.Option("--dry-run", help="Preview without executing Nmap.")
     ] = False,
@@ -180,7 +183,8 @@ def scan(
     except nmap_execution.ExecutionError as exc:
         _show_error(exc)
     console.print(Text(safe(f"Authorized scope: {selected.target} (one IP address)")))
-    console.print(Text(safe(f"Profile: {selected.profile}; TCP ports: {nmap_execution.PORTS}")))
+    _, timeout, description = nmap_execution.PROFILES[selected.profile]
+    console.print(Text(safe(f"Profile: {selected.profile}; {description}; timeout: {timeout}s")))
     console.print("Planned dependency check: nmap --version")
     console.print(Text(safe("Planned command: nmap " + " ".join(selected.arguments))))
     console.print("Service names are port-based guesses; no NSE or version probes are run.")
@@ -190,6 +194,7 @@ def scan(
     if not typer.confirm("Do you explicitly authorize this scan of the displayed address?"):
         console.print("Scan cancelled.")
         return
+    scan_started = None
     try:
         root = workspace.expanduser().resolve()
         if create_workspace and not (root / ".zeroscope" / "workspace.json").exists():
@@ -214,17 +219,30 @@ def scan(
                 raise
             record_event(root, {"event_id": event_id, "status": "completed"})
         root = workspace_root(root)
+        console.print("Running local Nmap version check...")
         version_result = nmap_execution.run_operation(root, "version")
         tool_version = nmap_execution.detected_version(version_result)
+        console.print(Text(safe(f"Running {selected.profile} with {tool_version}...")))
+        scan_started = time.monotonic()
         result = nmap_execution.run_operation(
             root,
             selected.profile,
             target=selected.target,
             tool_version=tool_version,
             authorized=True,
+            progress=lambda seconds: console.print(f"Nmap running; elapsed {seconds:.0f}s."),
         )
+        console.print(
+            f"Nmap status: {result.status}; elapsed {time.monotonic() - scan_started:.1f}s."
+        )
+        for item in result.files:
+            console.print(Text(safe(f"{item['type']}: {item['path']} SHA-256 {item['sha256']}")))
         import_id = nmap_execution.import_result(root, selected, result)
     except (WorkspaceError, ImportDataError, nmap_execution.ExecutionError, OSError) as exc:
+        if scan_started is not None:
+            console.print(
+                f"Scan stopped or failed; elapsed {time.monotonic() - scan_started:.1f}s."
+            )
         _show_error(exc)
     console.print(
         Text(safe(f"Import #{import_id} saved; SHA-256 {nmap_execution.digest(result.stdout)}"))
@@ -235,7 +253,7 @@ def scan(
         f"Recorded {len(ports)} TCP port observations; "
         f"{sum(port.state == 'open' for port in ports)} reported open."
     )
-    for port in ports:
+    for port in ports[:50]:
         console.print(
             Text(
                 safe(
@@ -244,8 +262,8 @@ def scan(
                 )
             )
         )
-    for item in result.files:
-        console.print(Text(safe(f"{item['type']}: {item['path']} SHA-256 {item['sha256']}")))
+    if len(ports) > 50:
+        console.print(f"{len(ports) - 50} additional observations are available in the workspace.")
     console.print(
         "Run 'zeroscope target show' for stored records and 'zeroscope analyze' "
         "to update observations."
