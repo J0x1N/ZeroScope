@@ -1,7 +1,19 @@
 # OSCP+ compliance
 
-**Compatibility with OSCP+ rules is pending official confirmation from OffSec.**
+**Compatibility with OSCP+ rules and specific approval of ZeroScope are not confirmed.**
 ZeroScope is not represented as approved or permitted for use during an exam.
+
+The user reports a response from OffSec on 3 December 2026 permitting custom tools and
+automatic enumeration under the exam restrictions, prohibiting automated exploitation, and
+requiring knowledge and disclosure of the full code, commands and output. This is not specific
+approval of ZeroScope.
+The use of AI assistance during prior development remains unresolved. Private audit archives
+can include recorded commands, output, captured source files and original evidence; they may
+contain secrets. A redacted archive omits source and original evidence and is not a complete
+record of output. Neither archive establishes compliance. Earlier commands and output outside
+captured streams are not recorded, and a captured file fingerprint does not prove bytecode.
+For exam use, retain a stable release and its complete source and do not modify it during use.
+The student must review the applicable rules and assemble the required complete documentation.
 
 The present phase operates locally and imports, stores and displays data already collected by
 the user. The dashboard and target views only present that local data. Deterministic rules

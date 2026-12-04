@@ -1,0 +1,263 @@
+"""Offline, descriptive reports based on existing workspace snapshots."""
+
+import hashlib
+import html
+import json
+import re
+from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
+
+from zeroscope.core.observations import ImportDataError
+from zeroscope.storage.database import original_evidence
+from zeroscope.storage.views import read_view
+
+BEGIN = "<!-- zeroscope:begin -->"
+END = "<!-- zeroscope:end -->"
+HEADERS = {"server", "content-type", "content-length", "location", "allow"}
+
+
+def redact(value: object) -> str:
+    """Best-effort redaction; unknown secret formats still require manual review."""
+    text = str(value if value is not None else "—")
+    text = re.sub(
+        r"(?i)\b(authorization|proxy-authorization|cookie|set-cookie)\s*[:=]\s*[^\r\n]*",
+        r"\1: [REDACTED]",
+        text,
+    )
+    text = re.sub(r"(?i)(https?://)[^/@\s]+@", r"\1[REDACTED]@", text)
+    text = re.sub(
+        r"(?i)\b(password|passwd|pwd|token|secret|api[_-]?key|session(?:id)?)"
+        r"([\"']?\s*[:=]\s*[\"']?)([^\s,;&\"']+)",
+        r"\1\2[REDACTED]",
+        text,
+    )
+    return re.sub(r"(?i)\b(bearer|basic)\s+[a-z0-9._~+/=-]+", r"\1 [REDACTED]", text)
+
+
+def md(value: object) -> str:
+    """Escape untrusted values so they cannot create Markdown or HTML structure."""
+    value = redact(value)
+    value = re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", value)
+    value = html.escape(value, quote=True)
+    return re.sub(r"([\\`*_{}\[\]()#+.!|>~-])", r"\\\1", value)
+
+
+def safe_url(value: object) -> str:
+    """Omit URL credentials, queries and fragments, which may contain secrets."""
+    if not value:
+        return "—"
+    try:
+        parts = urlsplit(str(value))
+        if not parts.scheme or not parts.hostname:
+            return "[ruta omitida]"
+        host = parts.hostname
+        if ":" in host:
+            host = f"[{host}]"
+        if parts.port:
+            host += f":{parts.port}"
+        return urlunsplit((parts.scheme, host, parts.path, "", ""))
+    except ValueError:
+        return "[URL omitida]"
+
+
+def _table(headers: list[str], rows: list[list[object]]) -> str:
+    lines = ["| " + " | ".join(headers) + " |", "| " + " | ".join("---" for _ in headers) + " |"]
+    lines.extend("| " + " | ".join(md(value) for value in row) + " |" for row in rows)
+    if not rows:
+        lines.append("| " + " | ".join("—" for _ in headers) + " |")
+    return "\n".join(lines)
+
+
+def report(root: Path, target: str | None = None, language: str = "es") -> str:
+    if language not in ("es", "en"):
+        raise ImportDataError("Language must be es or en.")
+    view = read_view(root, target)
+    if target is not None and view.target not in view.known_targets:
+        raise ImportDataError("Target not found in workspace.")
+    es = language == "es"
+    scope = target if target else root.name
+    title = "Informe descriptivo" if es else "Descriptive report"
+    summary = (
+        "Los datos son históricos y no prueban el estado actual. Las observaciones no son "
+        "vulnerabilidades confirmadas."
+        if es
+        else "These are historical records, not proof of current state. Observations are "
+        "not confirmed vulnerabilities."
+    )
+    ports = [
+        [
+            r["target"],
+            r["protocol"],
+            r["number"],
+            r["state"],
+            r["service"],
+            r["product"],
+            r["version"],
+            r["import_id"],
+        ]
+        for r in view.data["ports"]
+    ]
+    resources = [
+        [safe_url(r["url"]), r["status"], r["size"], safe_url(r["redirect"]), r["import_id"]]
+        for r in view.data["resources"]
+    ]
+    headers = [
+        [
+            safe_url(r["url"]),
+            r["name"],
+            safe_url(r["value"]) if r["name"].casefold() == "location" else r["value"],
+            r["import_id"],
+        ]
+        for r in view.data["headers"]
+        if r["name"].casefold() in HEADERS
+    ]
+    findings = [[r["id"], r["category"], r["title"], r["review_state"]] for r in view.findings]
+    imports = []
+    for item in view.imports:
+        try:
+            original_evidence(root, item["id"])
+            integrity = "OK"
+        except ImportDataError:
+            integrity = "ERROR"
+        imports.append([item["id"], item["kind"], item["imported_at"], item["sha256"], integrity])
+    sections = [
+        (
+            "Puertos, servicios y versiones" if es else "Ports, services and versions",
+            _table(
+                ["Target", "Protocol", "Port", "State", "Service", "Product", "Version", "Import"],
+                ports,
+            ),
+        ),
+        (
+            "Recursos web" if es else "Web resources",
+            _table(["URL", "Status", "Size", "Redirect", "Import"], resources),
+        ),
+        (
+            "Cabeceras HTTP seleccionadas" if es else "Selected HTTP headers",
+            _table(["URL", "Header", "Value", "Import"], headers),
+        ),
+        (
+            "Observaciones, diferencias e información incompleta"
+            if es
+            else "Observations, differences and incomplete information",
+            _table(["ID", "Category", "Title", "Review"], findings),
+        ),
+        (
+            "Historial y evidencias" if es else "History and evidence",
+            _table(["Import", "Type", "UTC", "SHA-256", "Integrity"], imports),
+        ),
+    ]
+    body = f"# {title}: {md(scope)}\n\n{summary}\n\n"
+    body += ("Estado del análisis: " if es else "Analysis freshness: ") + md(view.freshness) + "\n"
+    for heading, content in sections:
+        body += f"\n## {heading}\n\n{content}\n"
+    body += (
+        "\n## Limitaciones\n\nNo se han comprobado el estado actual ni los datos ausentes. "
+        "Las consultas y fragmentos de las URL se omiten; las evidencias originales permanecen "
+        "en el workspace. Revise manualmente los datos antes de compartir.\n"
+        if es
+        else "\n## Limitations\n\nCurrent state and missing information have not been verified. "
+        "URL queries and fragments are omitted; original evidence remains in the workspace. "
+        "Review data manually before sharing.\n"
+    )
+    return body
+
+
+def write_managed(path: Path, content: str) -> None:
+    """Update only our marked block; refuse to take ownership of existing files."""
+    block = f"{BEGIN}\n{content.rstrip()}\n{END}"
+    if path.is_symlink():
+        raise ImportDataError(f"Refusing symbolic link: {path}")
+    if path.exists():
+        existing = path.read_text(encoding="utf-8")
+        if (
+            existing.count(BEGIN) != 1
+            or existing.count(END) != 1
+            or existing.index(BEGIN) > existing.index(END)
+        ):
+            raise ImportDataError(f"Refusing to overwrite an unmanaged file: {path}")
+        start = existing.index(BEGIN)
+        end = existing.index(END) + len(END)
+        content = existing[:start] + block + existing[end:]
+    else:
+        content = block + "\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8", newline="\n")
+
+
+def export_obsidian(root: Path, vault: Path, target: str | None, language: str) -> Path:
+    vault = vault.expanduser().resolve(strict=True)
+    if not vault.is_dir():
+        raise ImportDataError("Vault must be an existing directory.")
+    identity = hashlib.sha256(str(root).encode()).hexdigest()[:12]
+    base = vault / "ZeroScope" / "Workspaces" / identity
+    view = read_view(root)
+    if target is not None and read_view(root, target).target not in view.known_targets:
+        raise ImportDataError("Target not found in workspace.")
+
+    def filename(value: str) -> str:
+        return hashlib.sha256(value.encode("utf-8")).hexdigest() + ".md"
+
+    targets = sorted(view.known_targets)
+    findings = sorted(view.findings, key=lambda row: row["id"])
+    documents = {}
+    overview = report(root, language=language)
+    overview += "\n## Targets\n\n" + "".join(
+        f"- [{md(item)}](Targets/{filename(item)})\n" for item in targets
+    )
+    overview += "\n[Evidence](Evidence/manifest.md)\n"
+    documents[base / "Overview.md"] = overview
+    for item in targets:
+        scoped = read_view(root, item)
+        links = "".join(
+            f"- [{md(row['title'])}](../Findings/{filename(row['id'])})\n"
+            for row in sorted(scoped.findings, key=lambda row: row["id"])
+        )
+        documents[base / "Targets" / filename(item)] = (
+            report(root, item, language) + "\n[Overview](../Overview.md) · "
+            "[Evidence](../Evidence/manifest.md)\n\n## Observations\n\n" + links
+        )
+    for row in findings:
+        try:
+            refs = json.loads(row["sources_json"])
+            ids = sorted({int(ref[0]) for ref in refs})
+        except (ValueError, TypeError, IndexError, json.JSONDecodeError) as exc:
+            raise ImportDataError("Invalid finding sources.") from exc
+        text = f"# {md(row['title'])}\n\nID: {md(row['id'])}\n\n"
+        text += f"{md(row['description'])}\n\n[Evidence](../Evidence/manifest.md)"
+        text += "\n\n" + ", ".join(f"Import #{number}" for number in ids) + "\n"
+        if row["target"] and row["target"].casefold() in view.known_targets:
+            text += f"\n[Target](../Targets/{filename(row['target'].casefold())})\n"
+        documents[base / "Findings" / filename(row["id"])] = text
+    evidence = "# Evidence\n\n[Overview](../Overview.md)\n\n"
+    evidence += _table(
+        ["Import", "Type", "UTC", "SHA-256"],
+        [[r["id"], r["kind"], r["imported_at"], r["sha256"]] for r in view.imports],
+    )
+    evidence += "\n\n## Observations\n\n" + "".join(
+        f"- [{md(row['title'])}](../Findings/{filename(row['id'])})\n" for row in findings
+    )
+    evidence += "\n## Targets\n\n" + "".join(
+        f"- [{md(item)}](../Targets/{filename(item)})\n" for item in targets
+    )
+    evidence += "\n\nOriginal evidence remains in the workspace database.\n"
+    documents[base / "Evidence" / "manifest.md"] = evidence
+    # Preflight all destinations before touching any existing note.
+    for path in documents:
+        if not path.resolve().is_relative_to(vault) or path.is_symlink():
+            raise ImportDataError("Export path leaves the vault or is a symbolic link.")
+        if path.exists():
+            existing = path.read_text(encoding="utf-8")
+            if (
+                existing.count(BEGIN) != 1
+                or existing.count(END) != 1
+                or existing.index(BEGIN) > existing.index(END)
+            ):
+                raise ImportDataError(f"Refusing to overwrite an unmanaged file: {path}")
+    for path, content in documents.items():
+        write_managed(path, content)
+    return base / (
+        "Targets" / Path(filename(read_view(root, target).target))
+        if target
+        else Path("Overview.md")
+    )

@@ -7,7 +7,7 @@ presentation (`ui`). Automated tests live in `tests/`.
 
 The current CLI delegates workspace operations to `core` and presentation to `ui`. A Pydantic
 model validates the versioned local JSON workspace marker. Initialization creates only the
-marker and three directories; status reads them without modifying them.
+marker and three directories; workspace commands additionally write a private audit record.
 
 The three independent parsers read bytes supplied by the CLI and produce normalized observations.
 `storage` records the observations and original bytes in a workspace-local SQLite database,
@@ -66,7 +66,27 @@ Multiple-web grouping is restricted to the same imported host address and import
 from the same Nmap host are shown separately. Header classification is deliberately
 non-exhaustive. No findings logic infers CVEs, severity, exploits or recommendations.
 
-No report generation, network code, or external integrations are implemented.
+The reporting module renders workspace snapshots as escaped, best-effort redacted Markdown and
+verifies original evidence hashes. Managed Obsidian exports delimit generated text, preserve
+outside notes and link target, finding and evidence documents. The CLI records workspace command
+events and captured package sources in `.zeroscope/audit`; audit export is excluded from recording.
+Private ZIPs include recorded source and evidence; redacted ZIPs omit both. ZIP entries use fixed
+timestamps and sorted paths. SHA-256 manifests permit integrity verification, not authentication.
+Captured source files are not proof of the bytecode already loaded. A start event is written
+before workspace operations; startup failure prevents execution, and completion failure warns.
+Incomplete starts remain visible. Redaction cannot guarantee removal of all secrets. There is no
+network code or external integration.
+
+### Interface for future execution modules
+
+`zeroscope.reporting.audit.record_event(root, event, snapshot=None)` appends a private JSON event;
+`source_snapshot()` and `fingerprint(snapshot)` provide the source files and their SHA-256 identity.
+For future execution, append a `started` event with a unique `event_id`, timestamp, tool and version,
+exact arguments, target and workspace before performing the operation. Append a second event with
+the same ID and `completed` or `interrupted` status, duration, stdout, stderr, return code, generated
+file references and SHA-256 evidence hashes. `read_events(root)` merges both records, leaving an
+unmatched `started` event as incomplete. Initialize successfully before execution; report failures
+to append the final record. This interface stores private data and does not execute external tools.
 
 ### Terminal views and freshness
 
@@ -93,4 +113,4 @@ Review changes do not alter freshness. Target-scoped findings can be stale after
 Views escape control and formatting characters and use Rich's terminal/color detection; no
 untrusted input is rendered as markup.
 
-This architecture makes no claim of OSCP+ compliance: confirmation from OffSec is pending.
+This architecture makes no claim of OSCP+ compliance or specific approval from OffSec.

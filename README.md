@@ -8,8 +8,10 @@ workspace-local SQLite storage and organizes those records using deterministic d
 Rich dashboards present the locally stored results. It performs no network connections, scanning, enumeration,
 exploitation, vulnerability detection, credential attacks, or AI/API integration.
 
-> **OSCP+ compliance is not confirmed.** An official response from OffSec is pending. Do not
-> assume this tool is permitted in an exam; verify the current rules and obtain confirmation.
+> **OSCP+ compliance is not confirmed.** The user reports an OffSec response dated 3 December
+> 2026 allowing custom tools and recognition automation under stated conditions, while forbidding
+> automated exploitation. This is not a specific approval of ZeroScope; the use of AI assistance
+> in prior development remains unresolved. Check the applicable rules with OffSec.
 
 ## Requirements and installation
 
@@ -21,6 +23,12 @@ python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -e ".[dev]"
 ```
+
+For a stable Kali installation, install `pipx` using the system package manager, then run
+`pipx ensurepath` and, from the project root, `pipx install .`. Open a new shell if needed:
+`zeroscope --version` should then work from any directory. Installing dependencies may require
+network access; the installed ZeroScope application itself remains offline. A regular pipx
+installation is separate from the editable development installation above.
 
 On Windows PowerShell, use `py -3.13 -m venv .venv` (or another installed Python 3.11+)
 and activate it with `.\.venv\Scripts\Activate.ps1`. The executable can also be run directly
@@ -52,13 +60,20 @@ zeroscope target show 192.0.2.10 --workspace /path/to/workspace
 zeroscope target show 192.0.2.10 --verbose --workspace /path/to/workspace
 zeroscope findings --pending --sort category --workspace /path/to/workspace
 zeroscope findings --include-inactive --verbose --workspace /path/to/workspace
+zeroscope report -w /path/to/workspace
+zeroscope report --target 192.0.2.10 --language en -w /path/to/workspace
+zeroscope report export --format markdown --output ./report.md -w /path/to/workspace
+zeroscope report export --format obsidian --vault /path/to/vault -w /path/to/workspace
+zeroscope audit -w /path/to/workspace
+zeroscope audit export --output ./audit-redacted.zip -w /path/to/workspace
+zeroscope audit export --private --output ./audit-private.zip -w /path/to/workspace
 ```
 
 The path is optional and defaults to the current directory. Initialization creates
 `.zeroscope/workspace.json` and the `results/`, `evidence/`, and `reports/` directories.
 Existing files are not overwritten. A workspace already containing the marker is not
-reinitialized. Status is read-only and returns a nonzero exit code when the workspace is
-invalid or required directories are missing.
+reinitialized. Status returns a nonzero exit code when the workspace is invalid or required
+directories are missing. Commands in an existing workspace now write private audit records.
 
 Import commands read local files only. `--workspace` defaults to the current directory and
 `--url` for curl is optional; no URL is contacted. Nmap inputs must contain a successful
@@ -122,6 +137,36 @@ The target view groups ports and web resources and highlights differences, incom
 versions, redirects and other/custom headers. `target show TARGET --verbose` includes every
 stored target record, finding ID, full source path and hash; original file bytes remain available
 with `evidence`. Displayed terminal control characters from imported data are escaped.
+
+Reports list historical records,
+analysis freshness and evidence hash verification, and default to Spanish (`--language en` for
+English). Obsidian exports use `ZeroScope/Workspaces/<workspace-id>/Overview.md`, with linked
+`Targets/`, `Findings/` and `Evidence/` documents. Regeneration replaces only a
+marked block and preserves notes outside it; existing files without markers are refused.
+URL credentials, queries and fragments are omitted, and only selected HTTP headers are included.
+Best-effort redaction handles common credential patterns, but unknown formats and arbitrary
+content can contain secrets: manual review is required before sharing any output. Original
+evidence is never redacted in the workspace. Audit events and source snapshots are private:
+they can contain full commands, output, secrets and filesystem paths. Protect the workspace.
+
+Audit export writes a new deterministic ZIP. The default redacted archive omits original
+evidence and source files, applies best-effort redaction to events, and is not a complete
+record of commands and output. `--private` includes original evidence, unredacted events and
+the available captured source files. It is not safe to share without reviewing it. The export
+itself is deliberately excluded from the event log to make repeated exports reproducible.
+Commands predating this feature and output written outside redirected Python streams cannot be
+reconstructed. A start event is persisted before a workspace command begins; if that fails,
+the command does not start. If recording completion fails, ZeroScope warns on stderr and the
+start remains incomplete. A `started` entry can also indicate a forced termination. Commands
+without an identifiable existing workspace cannot be associated with an audit log. Audit export
+is excluded to avoid recursion.
+
+Each event records the ZeroScope version, installation type (`editable` or `installed` when
+detectable), source fingerprint and whether it differs from the preceding event. The private
+archive retains the captured Python package files and installed distribution metadata for each
+fingerprint. The fingerprint identifies captured files, not proof of loaded bytecode; an installed
+distribution may lack the original `pyproject.toml`. Use a fixed stable installation during the
+exam, preserve its full source distribution separately, and do not modify it during use.
 
 ## Fictional demo
 

@@ -14,6 +14,12 @@ python -m ruff check .
 python -m ruff format --check .
 ```
 
+On Windows, `./scripts/test-windows.ps1` runs pytest with a uniquely named temporary
+directory inside the project and removes that exact directory afterward. The name is ignored
+by Git. This avoids reusing an OS temporary directory owned by a different isolated Windows
+identity. The script does not change ACLs; if cleanup fails, inspect the named directory and
+its owner before removing it.
+
 The test suite blocks common Python socket connection and DNS entry points while exercising
 the CLI. This is a regression check, not a proof about arbitrary native libraries or future
 code. CI runs these checks on Linux, Windows, and macOS.
@@ -30,4 +36,5 @@ The [README](../README.md#fictional-demo) describes an entirely offline fictiona
 
 Workspaces and their contents may contain sensitive information. Do not commit them, databases,
 credentials, or lab output; inspect staged changes even with `.gitignore` in place.
-OSCP+ compliance remains pending official confirmation from OffSec.
+Reporting is incomplete: do not treat its output as a complete audit package. OSCP+ compliance
+and specific approval of ZeroScope remain unconfirmed.

@@ -27,10 +27,17 @@
 - Group historical inventory, web responses, headers and related findings without deleting evidence.
 - Present deterministic highlights and preserve access to full source details and prior IDs.
 
+## Phase 5: reporting and audit
+
+- Markdown and linked Obsidian exports, evidence checks, private audit events, captured source
+  snapshots and deterministic private or redacted documentation ZIPs.
+- Audit starts are persisted before workspace operations, with completion and interruption
+  states, captured CLI errors, source change detection and installation type.
+- Limitations: external/native output and unassociated commands cannot always be recorded;
+  redaction requires manual review. Kali and pipx installation remain to be validated there.
+
 ## Later phases
 
-Any reporting or other capabilities require explicit authorization
-and a separate design. Do not infer their availability from the package layout. Their scope
-must account for the response from OffSec and the applicable rules at the time of use.
+Further capabilities require explicit authorization and must account for the applicable rules.
 
-OSCP+ compliance remains unconfirmed pending an official response from OffSec.
+OSCP+ compliance and specific approval of ZeroScope remain unconfirmed.

@@ -15,6 +15,9 @@ from zeroscope.core.workspace import WorkspaceError, init_workspace, inspect_wor
 from zeroscope.findings.engine import analyze as analyze_findings
 from zeroscope.findings.engine import evidence_metadata, read_findings, review
 from zeroscope.parsers import curl, gobuster, nmap
+from zeroscope.reporting.audit import AuditedGroup, read_events
+from zeroscope.reporting.package import export_package
+from zeroscope.reporting.reports import export_obsidian, report, write_managed
 from zeroscope.storage.database import (
     list_rows,
     original_evidence,
@@ -38,6 +41,7 @@ app = typer.Typer(
     help="Organize security assessment work locally.",
     no_args_is_help=True,
     add_completion=False,
+    cls=AuditedGroup,
 )
 import_app = typer.Typer(help="Import local files; no external tools are executed.")
 app.add_typer(import_app, name="import")
@@ -47,6 +51,12 @@ findings_app = typer.Typer(
 app.add_typer(findings_app, name="findings")
 target_app = typer.Typer(help="Inspect one explicitly recorded target.")
 app.add_typer(target_app, name="target")
+report_app = typer.Typer(help="Generate descriptive local reports.", invoke_without_command=True)
+app.add_typer(report_app, name="report")
+audit_app = typer.Typer(
+    help="Inspect or export the private audit trail.", invoke_without_command=True
+)
+app.add_typer(audit_app, name="audit")
 
 WorkspaceOption = Annotated[
     Path,
@@ -130,6 +140,84 @@ def status(
 def _show_error(exc: Exception) -> None:
     error_console.print(Text.assemble(("Error: ", "bold red"), safe(exc)))
     raise typer.Exit(code=1) from exc
+
+
+@audit_app.callback()
+def audit_command(ctx: typer.Context, workspace: WorkspaceOption = Path(".")) -> None:
+    """Show a summary of recorded operations."""
+    if ctx.invoked_subcommand:
+        return
+    try:
+        events = read_events(workspace_root(workspace))
+    except (WorkspaceError, OSError, ValueError) as exc:
+        _show_error(exc)
+    console.print(f"Recorded operations: {len(events)}")
+    for event in events:
+        console.print(
+            Text(
+                safe(
+                    f"{event.get('started_at')} {event.get('command')} "
+                    f"status={event.get('status', 'legacy')} exit={event.get('return_code')}"
+                )
+            )
+        )
+
+
+@audit_app.command("export")
+def audit_export(
+    output: Annotated[Path, typer.Option("--output", "-o")],
+    private: Annotated[
+        bool, typer.Option("--private", help="Include private originals and output.")
+    ] = False,
+    workspace: WorkspaceOption = Path("."),
+) -> None:
+    """Create a deterministic ZIP without overwriting an existing file."""
+    try:
+        export_package(workspace_root(workspace), output, private)
+    except (WorkspaceError, ImportDataError, OSError, ValueError) as exc:
+        _show_error(exc)
+    console.print(Text.assemble(("Audit package written: ", "green"), safe(output)))
+
+
+@report_app.callback()
+def report_command(
+    ctx: typer.Context,
+    target: Annotated[str | None, typer.Option("--target")] = None,
+    language: Annotated[str, typer.Option("--language", "-l")] = "es",
+    workspace: WorkspaceOption = Path("."),
+) -> None:
+    """Display a Markdown report from locally stored observations."""
+    if ctx.invoked_subcommand:
+        return
+    try:
+        text = report(workspace_root(workspace), target, language)
+    except (WorkspaceError, ImportDataError, OSError) as exc:
+        _show_error(exc)
+    console.print(Text(text))
+
+
+@report_app.command("export")
+def report_export(
+    format: Annotated[str, typer.Option("--format")] = "markdown",
+    target: Annotated[str | None, typer.Option("--target")] = None,
+    output: Annotated[Path | None, typer.Option("--output")] = None,
+    vault: Annotated[Path | None, typer.Option("--vault")] = None,
+    language: Annotated[str, typer.Option("--language", "-l")] = "es",
+    workspace: WorkspaceOption = Path("."),
+) -> None:
+    """Export Markdown or a managed document in an Obsidian vault."""
+    try:
+        root = workspace_root(workspace)
+        if format == "markdown" and output is not None and vault is None:
+            write_managed(output, report(root, target, language))
+            destination = output
+        elif format == "obsidian" and vault is not None and output is None:
+            destination = export_obsidian(root, vault, target, language)
+        else:
+            raise ImportDataError("Choose markdown with --output or obsidian with --vault.")
+    except (WorkspaceError, ImportDataError, OSError, UnicodeError) as exc:
+        _show_error(exc)
+    console.print(Text.assemble(("Report written: ", "green"), safe(destination)))
 
 
 def _import_file(kind: str, source: Path, workspace: Path, context: str = "") -> None:
