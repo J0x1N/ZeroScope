@@ -47,13 +47,33 @@ class TLSObservation:
 
 
 @dataclass
+class ServiceObservation:
+    """Server-supplied attributes returned by one descriptive query; never verified claims."""
+
+    target: str
+    port: int
+    probe: str
+    attributes: list[tuple[str, str]]
+    transport: str = "tcp"
+
+
+@dataclass
 class Observations:
     hosts: list[Host] = field(default_factory=list)
     resources: list[WebResource] = field(default_factory=list)
     source_tool_version: str | None = None
     source_arguments: str | None = None
     tls: list[TLSObservation] = field(default_factory=list)
+    services: list[ServiceObservation] = field(default_factory=list)
 
 
 class ImportDataError(ValueError):
     """The supplied file is not a supported, complete input."""
+
+
+class DuplicateImportError(ImportDataError):
+    """The same bytes, importer and context are already stored."""
+
+    def __init__(self, existing_id: int):
+        super().__init__(f"Duplicate import (existing import #{existing_id}).")
+        self.existing_id = existing_id

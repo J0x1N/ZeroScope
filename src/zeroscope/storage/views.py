@@ -36,7 +36,16 @@ def read_view(root: Path, target: str | None = None) -> ViewData:
     db = root / DATABASE
     empty = {
         name: []
-        for name in ("hosts", "ports", "hostnames", "scripts", "resources", "headers", "tls")
+        for name in (
+            "hosts",
+            "ports",
+            "hostnames",
+            "scripts",
+            "resources",
+            "headers",
+            "tls",
+            "responses",
+        )
     }
     if not db.exists():
         return ViewData(root, selected, set(), empty, [], [], None, "No imports")
@@ -87,7 +96,7 @@ def read_view(root: Path, target: str | None = None) -> ViewData:
         )
     known = {
         target_key(row["target"])
-        for kind in ("hosts", "resources", "tls")
+        for kind in ("hosts", "resources", "tls", "responses")
         for row in data[kind]
         if row["target"]
     }
@@ -124,12 +133,24 @@ def summary(view: ViewData) -> dict[str, int]:
         if view.target is None
         else int(view.target in view.known_targets),
         "Open ports": sum(row["state"] == "open" for row in ports),
-        "Identified services": sum(bool(row["service"]) for row in ports),
+        # Names taken from a port table are not identifications and are counted apart.
+        "Identified services": sum(
+            bool(row["service"]) and not row.get("port_based_label") for row in ports
+        ),
         "Web resources": len(resources),
         "Observations": len(view.findings),
         "Pending review": sum(row["review_state"] == "unreviewed" for row in view.findings),
         "Reviewed": sum(row["review_state"] == "reviewed" for row in view.findings),
     }
+    if any(row.get("port_based_label") for row in ports):
+        result["Port-based labels (open ports)"] = sum(
+            bool(row["service"] and row.get("port_based_label") and row["state"] == "open")
+            for row in ports
+        )
     if view.data["tls"]:
         result["TLS observations"] = len(view.data["tls"])
+    if view.data["responses"]:
+        result["Service query responses"] = len(
+            {(row["target"], row["port"], row["probe"]) for row in view.data["responses"]}
+        )
     return result

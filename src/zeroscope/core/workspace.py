@@ -1,5 +1,6 @@
 """Local workspace creation and inspection."""
 
+import os
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
@@ -51,3 +52,12 @@ def inspect_workspace(path: Path) -> tuple[Path, WorkspaceMetadata, list[str]]:
         raise WorkspaceError(f"Cannot read workspace at {root}: {exc}") from exc
     missing = [name for name in WORKSPACE_DIRECTORIES if not (root / name).is_dir()]
     return root, metadata, missing
+
+
+def default_workspace(target: str, current: Path) -> Path:
+    """Select the current workspace, or a stable per-target one independent of the directory."""
+    if (current / MARKER).is_file():
+        return current.resolve()
+    base = os.environ.get("ZEROSCOPE_HOME")
+    root = Path(base) if base else Path.home() / "zeroscope"
+    return (root.expanduser() / ("ip-" + target.replace(":", "_"))).resolve()

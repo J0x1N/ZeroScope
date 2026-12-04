@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# End-to-end ZeroScope check against fictional services bound to 127.0.0.1 only.
+# Authorization prompts are deliberately not automated: read each plan, then answer it.
+#
+# Usage: bash scripts/lab/run-lab-test.sh [NEW_OUTPUT_DIRECTORY]
+set -u
+
+REPO=$(cd -- "$(dirname -- "$0")/../.." && pwd)
+LAB=${1:-"$HOME/zeroscope-lab/$(date +%Y%m%d-%H%M%S)"}
+WORDS="$REPO/scripts/lab/words.txt"
+TARGET=127.0.0.1
+failures=0
+server=""
+
+for tool in zeroscope python3 openssl nmap curl gobuster; do
+    command -v "$tool" >/dev/null 2>&1 || { echo "Missing required tool: $tool" >&2; exit 2; }
+done
+
+mkdir -p -- "$(dirname -- "$LAB")" && mkdir -- "$LAB" || exit 2
+LAB=$(cd -- "$LAB" && pwd)
+export ZEROSCOPE_HOME="$LAB/home"
+WS="$ZEROSCOPE_HOME/ip-$TARGET"
+
+cleanup() { [ -n "$server" ] && kill "$server" 2>/dev/null; }
+trap cleanup EXIT
+
+step() {
+    printf '\n=== %s ===\n$' "$1"
+    shift
+    printf ' %q' "$@"
+    printf '\n'
+    if "$@"; then
+        echo "--- OK"
+    else
+        echo "--- FAILED (exit $?)"
+        failures=$((failures + 1))
+    fi
+}
+
+python3 -u "$REPO/scripts/lab/services.py" >"$LAB/services.log" 2>&1 &
+server=$!
+for _ in $(seq 50); do
+    grep -q '^READY' "$LAB/services.log" && break
+    kill -0 "$server" 2>/dev/null || break
+    sleep 0.2
+done
+if ! grep '^READY' "$LAB/services.log"; then
+    cat "$LAB/services.log" >&2
+    echo "Lab services did not start. Are ports 8080, 8443 and 2121 free?" >&2
+    exit 2
+fi
+
+# Everything below runs outside the repository.
+cd -- "$LAB" || exit 2
+
+step "Version" zeroscope --version
+step "Dependencies" zeroscope doctor
+step "Dry run: no tools, no traffic" zeroscope scan "$TARGET" --dry-run --wordlist "$WORDS"
+step "Dry run created nothing" test ! -e "$ZEROSCOPE_HOME"
+step "Integrated scan with Gobuster HEAD (confirm twice)" \
+    zeroscope scan "$TARGET" --wordlist "$WORDS"
+if [ ! -d "$WS" ]; then
+    echo "No workspace was created: the scan was not authorized or could not start." >&2
+    exit 1
+fi
+step "Web enumeration with Gobuster GET (confirm once)" \
+    zeroscope web "$TARGET" --url "http://$TARGET:8080" --wordlist "$WORDS" \
+    --gobuster-method GET -w "$WS"
+step "Passive greeting read (confirm once)" zeroscope banner "$TARGET" --port 2121 -w "$WS"
+step "Target view" zeroscope target show "$TARGET" -w "$WS"
+step "Observations" zeroscope findings -w "$WS"
+step "Markdown report" zeroscope report export --output "$LAB/report.md" -w "$WS"
+step "Private audit package" \
+    zeroscope audit export --private --output "$LAB/audit-private.zip" -w "$WS"
+step "Audit package integrity and expected tools" \
+    python3 "$REPO/scripts/lab/verify_audit.py" "$LAB/audit-private.zip" \
+    nmap curl gobuster python-ssl python-socket
+
+printf '\nResults (private, review before sharing): %s\n' "$LAB"
+if [ "$failures" -ne 0 ]; then
+    echo "Lab test: $failures step(s) FAILED."
+    echo "Other services listening on $TARGET are also queried; check each Execution summary."
+    exit 1
+fi
+echo "Lab test: all steps OK."

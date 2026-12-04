@@ -125,6 +125,16 @@ def _resource_groups(view: ViewData) -> dict[str, list[dict]]:
     return dict(groups)
 
 
+def _with_method(rows: list[dict]) -> list[dict]:
+    """Label statuses obtained with OPTIONS so they do not read as resource variants."""
+    return [
+        row | {"status": f"{row['status']} to {row['request_method']}"}
+        if row.get("request_method")
+        else row
+        for row in rows
+    ]
+
+
 def _port_differences(rows: list[dict]) -> list[tuple]:
     groups: dict[tuple, dict[int, list[dict]]] = defaultdict(lambda: defaultdict(list))
     for row in rows:
@@ -151,8 +161,11 @@ def _highlight_rows(view: ViewData) -> list[tuple]:
         ("Port difference", f"{port}: {change}", source)
         for port, change, source in _port_differences(view.data["ports"])
     ]
+    open_rows = [row for row in latest_ports(view.data["ports"]) if row["state"] == "open"]
     missing = [
-        row for row in latest_ports(view.data["ports"]) if row["service"] and not row["version"]
+        row
+        for row in open_rows
+        if row["service"] and not row["version"] and not row.get("port_based_label")
     ]
     for row in missing:
         rows.append(
@@ -162,7 +175,7 @@ def _highlight_rows(view: ViewData) -> list[tuple]:
                 f"#{row['import_id']}",
             )
         )
-    for row in latest_ports(view.data["ports"]):
+    for row in open_rows:
         if not row["service"]:
             rows.append(
                 (
@@ -198,7 +211,7 @@ def _highlight_rows(view: ViewData) -> list[tuple]:
     variants = [
         row
         for group in resources.values()
-        if len({r["status"] for r in group}) > 1
+        if len({r["status"] for r in group if r.get("request_method") != "OPTIONS"}) > 1
         for row in group
     ]
     if variants:
@@ -268,6 +281,21 @@ def show_target(console: Console, view: ViewData, *, verbose: bool = False) -> N
                 for row in view.data["tls"]
             ],
         )
+    if view.data["responses"]:
+        table(
+            console,
+            "Service query responses (server-supplied; not verified)",
+            ("Port", "Query", "Value", "Import"),
+            [
+                (
+                    f"tcp/{row['port']}",
+                    row["probe"],
+                    f"{row['name']}: {row['value']}",
+                    f"#{row['import_id']}",
+                )
+                for row in view.data["responses"]
+            ],
+        )
     resources = _resource_groups(view)
     table(
         console,
@@ -276,8 +304,8 @@ def show_target(console: Console, view: ViewData, *, verbose: bool = False) -> N
         [
             (
                 rows[0]["url"] or rows[0]["path"] or "(unknown)",
-                f"HTTP: {_distinct(rows, 'status')}; size: {_distinct(rows, 'size')}; "
-                f"redirect: {_distinct(rows, 'redirect')}",
+                f"HTTP: {_distinct(_with_method(rows), 'status')}; "
+                f"size: {_distinct(rows, 'size')}; redirect: {_distinct(rows, 'redirect')}",
             )
             for rows in resources.values()
         ],
@@ -326,6 +354,7 @@ def _record_text(record: dict) -> str:
         "version",
         "cipher",
         "certificate_sha256",
+        "probe",
         "name",
         "output",
         "url",
@@ -348,6 +377,11 @@ def _record_brief(record: dict) -> str:
             f"TCP/{record.get('port')}: {record.get('protocol')} / {record.get('cipher')}; "
             "certificate trust not verified"
         )
+    if record.get("table") == "service_observations":
+        return (
+            f"TCP/{record.get('port')} {record.get('probe')}: "
+            f"{record.get('name')}: {record.get('value')}"
+        )
     if record.get("protocol") and record.get("number") is not None:
         parts = [
             f"{record['protocol']}/{record['number']}",
@@ -365,9 +399,26 @@ def _record_brief(record: dict) -> str:
     return str(record.get("name") or record.get("state") or record.get("url") or "(none)")
 
 
+def _grouped_brief(records: list[dict]) -> str | None:
+    """Summarize findings that hold several headers or query attributes."""
+    if len(records) < 2:
+        return None
+    table_name = records[0].get("table")
+    if table_name == "http_headers":
+        names = ", ".join(dict.fromkeys(str(item.get("name", "")) for item in records))
+        return f"{records[0].get('url') or '(unknown)'}: {names}"
+    if table_name == "service_observations":
+        pairs = "; ".join(
+            dict.fromkeys(f"{item.get('name')}: {item.get('value')}" for item in records)
+        )
+        return f"TCP/{records[0].get('port')} {pairs}"
+    return None
+
+
 def show_target_details(console: Console, view: ViewData) -> None:
     rows = []
-    for kind in ("hosts", "ports", "hostnames", "scripts", "resources", "headers", "tls"):
+    kinds = ("hosts", "ports", "hostnames", "scripts", "resources", "headers", "tls", "responses")
+    for kind in kinds:
         for record in view.data[kind]:
             rows.append(
                 (f"{kind} #{record['id']}", _record_text(record), f"#{record['import_id']}")
@@ -507,7 +558,7 @@ def show_findings(
             if is_resource and len(group) > 1
             else _comparison_summary(group)
             if _comparison_key(first) is not None
-            else _record_brief(latest)
+            else _grouped_brief(records) or _record_brief(latest)
             if latest
             else "(none)"
         )

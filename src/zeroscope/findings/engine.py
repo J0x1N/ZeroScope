@@ -100,6 +100,28 @@ def snapshot(connection: sqlite3.Connection) -> Snapshot:
     has_metadata = connection.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'nmap_service_metadata'"
     ).fetchone()
+    has_services = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'service_observations'"
+    ).fetchone()
+    data["responses"] = (
+        _rows(
+            connection,
+            "SELECT id, import_id, target, port, transport, probe, name, value"
+            " FROM service_observations ORDER BY id",
+            "service_observations",
+        )
+        if has_services
+        else []
+    )
+    options_imports = {
+        row[0]
+        for row in connection.execute(
+            "SELECT id FROM imports WHERE kind = 'curl' AND context LIKE '%#OPTIONS'"
+        )
+    }
+    for record in data["resources"]:
+        if record["import_id"] in options_imports:
+            record["request_method"] = "OPTIONS"
     metadata = (
         {
             row["port_id"]: dict(row)

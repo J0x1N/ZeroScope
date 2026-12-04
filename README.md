@@ -2,17 +2,31 @@
 
 **Discover. Enumerate. Understand.**
 
-ZeroScope is a local-first foundation for organizing security assessment work. The current
-release imports previously collected local Nmap XML, Gobuster text, and HTTP responses into
-workspace-local SQLite storage and organizes those records using deterministic descriptive rules.
-Rich dashboards present the locally stored results. Explicitly confirmed, fixed profiles can
-inventory TCP ports and query HTTP(S) or TLS on one authorized IP. ZeroScope does not perform exploitation, automated
-vulnerability detection, credential attacks, or AI/API integration.
+ZeroScope is a local-first tool for organizing and documenting security assessment work. One
+command inventories the TCP ports of a single explicitly authorized IP, offers a closed set of
+descriptive queries for the open ports, stores every output with its SHA-256 in a local SQLite
+workspace, and records a private audit trail. It also imports previously collected Nmap XML,
+Gobuster text and HTTP responses. ZeroScope does not perform exploitation, automated vulnerability
+detection, credential attacks, or AI/API integration.
 
 > **OSCP+ compliance is not confirmed.** The user reports an OffSec response dated 3 December
 > 2026 allowing custom tools and recognition automation under stated conditions, while forbidding
 > automated exploitation. This is not a specific approval of ZeroScope; the use of AI assistance
-> in prior development remains unresolved. Check the applicable rules with OffSec.
+> in its development remains unresolved. Check the applicable rules with OffSec.
+
+## Quick start
+
+```sh
+zeroscope doctor                       # which external tools are available
+zeroscope scan 192.0.2.10 --dry-run    # preview: no tools, no traffic, nothing created
+zeroscope scan 192.0.2.10              # from any directory
+zeroscope scan 192.0.2.10 --wordlist ./paths.txt
+```
+
+`192.0.2.10` is a documentation placeholder; use only an address you are authorized to assess.
+`scan` shows the workspace, scope, dependencies and exact Nmap command and asks for confirmation.
+After the port inventory it lists the exact follow-up queries for the open ports and asks again.
+It ends with a dashboard and prints the commands for target details, report and audit export.
 
 ## Requirements and installation
 
@@ -29,7 +43,21 @@ For a stable Kali installation, install `pipx` using the system package manager,
 `pipx ensurepath` and, from the project root, `pipx install .`. Open a new shell if needed:
 `zeroscope --version` should then work from any directory. Installing dependencies may require
 network access; import, reporting and audit operations remain offline. A regular pipx
-installation is separate from the editable development installation above.
+installation is separate from the editable development installation above. After updating the
+source, reinstall with `pipx install --force .`.
+
+External tools are located on `PATH` and never installed by ZeroScope:
+
+| Tool | Used for | Required |
+| --- | --- | --- |
+| `nmap` | port inventory (`scan`) | for `scan` |
+| `curl` | HTTP(S) queries | optional |
+| `gobuster` | path enumeration with a wordlist (3.8.2 and older output formats) | optional |
+| `dig` (`bind9-dnsutils`) | DNS queries | optional |
+| `ldapsearch` (`ldap-utils`) | LDAP rootDSE | optional |
+
+A missing optional tool is reported and its automatic follow-up is marked `skipped`; a command
+that explicitly requests it fails.
 
 On Windows PowerShell, use `py -3.13 -m venv .venv` (or another installed Python 3.11+)
 and activate it with `.\.venv\Scripts\Activate.ps1`. The executable can also be run directly
@@ -70,24 +98,71 @@ zeroscope audit -w /path/to/workspace
 zeroscope audit export --output ./audit-redacted.zip -w /path/to/workspace
 zeroscope audit export --private --output ./audit-private.zip -w /path/to/workspace
 zeroscope doctor -w /path/to/workspace
-zeroscope scan 192.0.2.10 --dry-run -w /path/to/workspace
-zeroscope scan 192.0.2.10 --profile tcp-basic -w /path/to/workspace
 zeroscope scan 192.0.2.10 --profile tcp-common -w /path/to/workspace
-zeroscope scan 192.0.2.10 --profile tcp-full -w /path/to/workspace
-zeroscope scan 192.0.2.10 --create-workspace -w /path/to/new-workspace
-zeroscope scan 192.0.2.10 --web-url http://192.0.2.10:8080 --wordlist ./paths.txt --tls-port 443 -w /path/to/workspace
-zeroscope web 192.0.2.10 --url http://192.0.2.10:8080 --wordlist ./paths.txt -w /path/to/workspace
-zeroscope tls 192.0.2.10 --port 443 -w /path/to/workspace
+zeroscope scan 192.0.2.10 --profile tcp-full --ports-only
+zeroscope scan 192.0.2.10 --skip ldap --skip greeting
+zeroscope scan 192.0.2.10 --domain lab.example.test
+zeroscope scan 192.0.2.10 --web-url http://192.0.2.10:8081 --get --tls-port 4443
+zeroscope web 192.0.2.10 --url http://192.0.2.10:8080 --get
+zeroscope web 192.0.2.10 --url http://192.0.2.10:8080 --wordlist ./paths.txt --gobuster-method GET --extensions php,txt
+zeroscope tls 192.0.2.10 --port 443
+zeroscope banner 192.0.2.10 --port 21
+zeroscope smb 192.0.2.10
+zeroscope dns 192.0.2.10 --domain lab.example.test
+zeroscope ldap 192.0.2.10
 ```
 
-`scan` accepts one literal IPv4 or IPv6 address, not names, CIDR ranges, address lists or
-zone identifiers. It displays the scope and command and asks for confirmation before starting
-Nmap. The fixed profiles all use `-n -Pn --disable-arp-ping -sT --max-parallelism 8` and XML output (plus `-6` for
-IPv6); they use TCP connect scanning without NSE, UDP, OS detection or active version probing:
+Every command that sends traffic accepts `--dry-run` and `-w/--workspace`.
+
+## Integrated scan
+
+`scan` accepts one literal IPv4 or IPv6 address, not names, CIDR ranges, address lists or zone
+identifiers. Nothing is added to the scope automatically: redirects, hostnames, certificate names
+or DNS answers are recorded but never queried.
+
+1. **Workspace.** `-w` if given; otherwise the current directory when it is a workspace; otherwise
+   `~/zeroscope/ip-TARGET` (`$ZEROSCOPE_HOME` replaces `~/zeroscope`). A new workspace is created
+   only after authorization.
+2. **Preview and first confirmation.** Scope, profile, available tools, exact Nmap arguments,
+   explicitly requested queries and the catalogue of possible follow-ups.
+3. **Port inventory** with the selected Nmap profile, imported automatically.
+4. **Follow-up selection** from ports Nmap reported `open`, shown with their exact arguments, and a
+   **second confirmation**. Declining keeps the inventory.
+5. **Queries**, one at a time; each result is imported and a failure does not discard earlier ones.
+6. **Summary table, analysis and dashboard.**
+
+| Open TCP port (or equivalent port label) | Follow-up |
+| --- | --- |
+| 80, 81, 443, 591, 3000, 5000, 8000, 8008, 8080, 8081, 8443, 8888, 9443 | `web` |
+| 443, 465, 636, 853, 990, 993, 995, 3269, 4443, 8443, 9443 | `tls` |
+| 21, 22, 23, 25, 110, 143, 587, 3306, 5900 | `greeting` |
+| 445 | `smb` |
+| 389, 3268 | `ldap` |
+| 53 | `dns` |
+
+At most 8 ports per follow-up kind are selected; the rest are listed for explicit execution.
+`--ports-only` disables follow-ups and `--skip KIND` omits one kind. The default `tcp-basic`
+profile does not include port 389 and several others above; use `tcp-common` or `tcp-full`, or
+the individual commands. `--web-url` (with optional `--get` and `--wordlist`) and `--tls-port`
+add explicit queries that run even if the port inventory does not select them; a `--wordlist`
+given with `--web-url` applies only to that origin. `--create-workspace` is accepted for
+compatibility but no longer needed.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Finished; includes cancelled or declined operations and skipped optional tools |
+| 1 | A step failed or returned partial results; completed results are retained |
+| 3 | The operation ran but its audit completion could not be recorded |
+| 130 | Interrupted; completed results are retained |
+
+### Nmap profiles
+
+All profiles use `-n -Pn --disable-arp-ping -sT --max-parallelism 8` and XML output (plus `-6`
+for IPv6): TCP connect scanning without NSE, UDP, OS detection or active version probing.
 
 | Profile | Fixed port selection | Timeout |
 | --- | --- | --- |
-| `tcp-basic` | `-p 21,22,25,53,80,110,139,143,443,445,3306,3389,5432,5900,8080,8443` | 300 s |
+| `tcp-basic` (default) | `-p 21,22,25,53,80,110,139,143,443,445,3306,3389,5432,5900,8080,8443` | 300 s |
 | `tcp-common` | `--top-ports 1000` | 1,800 s |
 | `tcp-full` | `-p 1-65535` | 7,200 s |
 
@@ -97,9 +172,10 @@ distinct TCP ports and that each reported port belongs to that list. The data fi
 archived, so the scan is not guaranteed to be reproducible with a different Nmap installation.
 For `tcp-full`, the XML scaninfo must cover all 65,535 TCP ports before it can be imported.
 Larger profiles generate more connections and can reach their timeouts on slow networks. Elapsed
-time and completion status are shown without estimating percentages.
-Multicast, unspecified and IPv4 limited-broadcast addresses are rejected. ZeroScope cannot infer
-whether an address is a directed broadcast on the operator's network; verify the target and scope.
+time and completion status are shown without estimating percentages. Multicast, unspecified and
+IPv4 limited-broadcast addresses are rejected. ZeroScope cannot infer whether an address is a
+directed broadcast on the operator's network; verify the target and scope.
+
 Nmap service names in these profiles are port-based labels, not verified services or versions.
 Newly executed scans mark that provenance in stored views, findings and reports. Older imports
 without provenance markers cannot be classified retrospectively; inspect their original evidence
@@ -114,49 +190,109 @@ recoverable exact argument vector and may contain sensitive data. Previously imp
 unchanged; imports without recorded metadata remain of unknown origin. The XML does not reliably
 identify which individual probe or NSE script supplied a result.
 
-There is **no active service/version identification profile** in this release. `-sV` remains
-disabled because it automatically selects installed NSE `version` scripts, whose behavior and
-provenance cannot be restricted or verified solely by the `-sV` option. See the
-[OSCP+ review](docs/OSCP_COMPLIANCE.md#nmap-version-detection-review).
-`--dry-run` does not execute Nmap, create a workspace or generate network traffic. It records
-the ZeroScope invocation when an existing workspace is supplied. `doctor` queries the local
-Nmap version and requires an existing workspace so that query can be audited. A scan has a
-profile-specific timeout shown above; Nmap's version query has a 10-second timeout. Nmap must be on PATH.
+There is **no active service/version identification profile**. `-sV` remains disabled because it
+automatically selects installed NSE `version` scripts, whose behavior and provenance cannot be
+restricted or verified solely by the `-sV` option. See the
+[OSCP+ review](docs/OSCP_COMPLIANCE.md#nmap-version-detection-review). Version results collected
+outside ZeroScope can still be imported with `import nmap`.
 
-Optional `--web-url` adds a `curl` HEAD request to the explicitly displayed HTTP(S) origin. The
-origin must contain the same literal IP as the authorized target, without credentials, paths,
-queries or fragments. Redirects are recorded but never followed, and proxy environment variables
-are ignored. `--wordlist` adds Gobuster HEAD requests to that origin with two workers, 100 ms
-delay, a 10-second per-request timeout and a 600-second operation timeout. The ASCII wordlist must
-contain 1–1,000 safe relative path entries and be at most 256 KiB; ZeroScope stores a normalized
-copy and its SHA-256. Requests are sequential across tools. HEAD is intended to be read-only, but
-servers can implement it incorrectly; review the target and wordlist before authorizing requests.
-`curl` and Gobuster must be installed on PATH; their local versions and exact argument vectors are
-audited. HTTPS requests use normal certificate validation and may fail for untrusted certificates.
-Servers can return sensitive headers such as session cookies even to a HEAD request; original
-output and private audit records are retained unredacted, so protect the workspace and review
-any export before sharing.
+## Web enumeration
 
-Optional `--tls-port` adds one Python SSL handshake to the same IP and port. It records the
-negotiated protocol, cipher and SHA-256 of the server-provided DER certificate. **Certificate
-trust and hostname are not verified**; this is descriptive inventory, not a secure connection or
-a vulnerability assessment. No client certificate, credentials, application request or SNI name
-is sent. TCP connection and TLS handshake each have a 10-second timeout. The certificate bytes
-are stored as original evidence; TLS observations appear in the target view, dashboard and reports.
-The standalone `web` and `tls` commands provide the same confirmation and `--dry-run` behavior.
-An optional stage failure produces a nonzero exit code while preserving successful earlier imports;
-timeouts and interruptions preserve available process output. DNS and other protocol adapters
-remain disabled pending a reviewed scope-safe design. All new stages require validation in an
-authorized Kali lab; no external scans were performed during development.
+A web origin is `http(s)://` plus the same literal IP as the target and an optional port, without
+credentials, path, query or fragment. During `scan`, HTTP or HTTPS is decided by which one actually
+answers (the expected scheme is tried first).
 
-The engine writes a private audit start event before each Nmap process, then records exact
-arguments, return code, output and evidence hashes. Original stdout and stderr bytes are stored
-in the workspace `evidence/` directory, including partial output from timeouts and interruptions
-when available. Successful in-scope XML is imported into SQLite using the existing parser.
-Incomplete, failed, out-of-scope or unexpected NSE results are retained as evidence but not
-imported. Private audit archives include and verify the external output files. A recording
-failure after Nmap has started is reported and may leave an incomplete event. Successful `scan`,
-`web` and `tls` commands update analysis automatically; run `analyze` after manual imports.
+| Operation | Request | When |
+| --- | --- | --- |
+| headers | `HEAD /` | always |
+| root | `GET /` | `scan` follow-up, or `--get` |
+| robots | `GET /robots.txt` | `scan` follow-up, or `--get` |
+| options | `OPTIONS /` | `scan` follow-up, or `--get` |
+
+`curl` ignores its configuration file and proxies, never follows redirects, allows only HTTP and
+HTTPS, limits connections to 5 s, requests to 20 s and bodies to 2 MiB. Every status code is
+recorded as received, including 401, 403 and 501. **HTTPS certificates are not verified**
+(`--insecure`, `--no-tls-validation`): certificates rarely match a literal IP, so no trust is
+claimed.
+
+`--wordlist` runs Gobuster directory enumeration:
+
+| Setting | Default | Limits |
+| --- | --- | --- |
+| `--gobuster-method` | `HEAD` | `HEAD` or `GET` |
+| `--threads` | 2 (with 100 ms delay, 10 s per request) | 1–10 |
+| `--extensions` | none | up to 5 |
+| `--exclude-status` | only 404 hidden | up to 20 extra codes |
+| `--exclude-length` | none | up to 10; `GET` only |
+| Wordlist | — | 1 MiB, 50,000 entries, 100,000 requests per origin |
+| Operation timeout | derived from request count | 600–3,600 s |
+
+Wordlists must contain safe relative paths; blank lines and `#` comments are ignored. An entry
+with spaces, `..`, `%`, `?` or similar rejects the list unless `--skip-unsafe-words` leaves those
+entries out. The normalized list is stored as evidence with its SHA-256. Sizes are stored only for
+`GET`; with `HEAD` Gobuster reports 0. If Gobuster times out, is interrupted or reports failed
+requests, complete result lines are imported and the step is marked partial. Gobuster adds its own
+preliminary requests; a server that answers every path needs `--exclude-status` or
+`--exclude-length`. There is no virtual-host or `Host` header option.
+
+`GET`, `HEAD` and `OPTIONS` are intended to be read-only, but a server can implement them
+incorrectly; review the target and wordlist before authorizing. Responses can contain session
+cookies or other sensitive data, which are retained unredacted in the workspace.
+
+## Other protocols
+
+| Command | What is sent | Recorded |
+| --- | --- | --- |
+| `tls` | one handshake with Python `ssl`; no SNI, client certificate or data | protocol, cipher, certificate (DER) and SHA-256; **trust not verified** |
+| `banner` | TCP connection only; nothing is sent | up to 4,096 bytes of server greeting |
+| `smb` | one SMB2 `NEGOTIATE`; no session, login or share access | dialect, signing flags, server GUID and time (SMB1-only servers fail) |
+| `dns` | `dig` to the target over TCP with recursion disabled: reverse lookup of the target, plus `SOA`/`NS` for `--domain` | status and records returned |
+| `ldap` | `ldapsearch -x` base-scope read of the rootDSE (anonymous bind), fixed attribute list | naming contexts, DNS host name, LDAP versions, SASL mechanisms, vendor |
+
+`ldapsearch` runs with `LDAPNOINIT=1` and `dig` with `-r`, so local client configuration cannot
+widen a query. Nothing here reads directory entries, files or shares.
+
+**Deliberately disabled:** Nmap `-sV` and NSE (unreviewed script set); UDP scanning (needs
+privileges and its own review); SNMP queries (require community strings, which amounts to trying
+credentials); SMB share and user listing and anonymous sessions (access to potentially sensitive
+data); FTP and any other login, including anonymous (authentication); DNS zone transfers (bulk
+data retrieval); NFS export listing and RPC enumeration (not yet reviewed; `rpcinfo` also offers
+no version query to record). Run such checks manually if the rules allow them, document them, and
+import the supported outputs.
+
+## Execution, evidence and audit
+
+External tools receive a fixed argument vector built by ZeroScope, without a shell, with proxy and
+`LDAP*` environment variables removed. Before each tool or socket query a private start event and a
+source snapshot are written; if that fails, nothing is sent. The completion event records exact
+arguments, tool version, timing, status, return code, stdout, stderr and evidence hashes. Tools
+whose version cannot be recognized are not used. Original output bytes are stored in `evidence/`,
+including partial output after a timeout or Ctrl+C. Failed, incomplete or out-of-scope results are
+retained as evidence but not imported. Output identical to an earlier import is kept as new
+evidence and linked to that import. Only one network execution per workspace runs at a time.
+Authorization decisions, including refusals of follow-ups, are recorded.
+
+`doctor` lists tools; with `-w` (or inside a workspace) it also runs and audits their local version
+queries. `--dry-run` runs no tool, opens no connection and creates no workspace; it is recorded
+when an existing workspace is used. `scan`, `web`, `tls`, `banner`, `smb`, `dns` and `ldap` update
+the analysis automatically; run `analyze` after manual imports.
+
+## Lab test
+
+From a copy of the repository, with ZeroScope installed, on a machine where ports 8080, 8443 and
+2121 are free:
+
+```sh
+bash scripts/lab/run-lab-test.sh
+```
+
+It starts fictional HTTP, HTTPS and greeting services on `127.0.0.1` only, checks that dry-run
+creates nothing, runs the integrated scan with Gobuster, a Gobuster `GET` run, a greeting read,
+the report and the private audit export, and verifies the archive hashes and records. You answer
+the confirmations yourself. It needs `nmap`, `curl`, `gobuster`, `openssl` and `python3`. Other
+services already listening on `127.0.0.1` are also queried.
+
+## Local workspaces, imports and review
 
 The path is optional and defaults to the current directory. Initialization creates
 `.zeroscope/workspace.json` and the `results/`, `evidence/`, and `reports/` directories.
@@ -202,7 +338,9 @@ retained inactive findings, whose details remain accessible by ID.
 Categories are `observed`, `incomplete`, `contradictory`, `changed`, and `duplicate`. Different
 values across imports are not proof of a simultaneous conflict: imports can reflect different
 times. Different HTTP responses are displayed as variants, not contradictions; request conditions
-may differ. Legacy HTTP contradiction findings are retained as inactive after reanalysis, with
+may differ. Responses to `OPTIONS` are labeled and excluded from change comparisons. HTTP headers
+are grouped per resource, and closed ports that only carry a port-table label are kept in the
+inventory without generating further observations. Legacy HTTP contradiction findings are retained as inactive after reanalysis, with
 their IDs, evidence and review states intact. Changes compare consecutive imports that contain
 the same key; order means import ID, not scan time, and absent values are not interpreted as
 changes. URLs are grouped by their
@@ -210,8 +348,9 @@ literal recorded URL, and URL hosts are not correlated with IP addresses through
 are descriptive and do not classify vulnerability severity or recommend attacks. See the
 [architecture](docs/ARCHITECTURE.md) for rule definitions and limitations.
 
-The dashboard counts distinct observed target identifiers, open endpoints, named services and
-web resources. Port state and service counters use the latest record per target, protocol and
+The dashboard counts distinct observed target identifiers, open endpoints, reported service
+names, web resources, TLS observations and service query responses. Names that come only from a
+port table are counted separately as port-based labels, not as identified services. Port state and service counters use the latest record per target, protocol and
 port by import order, breaking ties by record order within an import. These are historical
 observations, not live state. An omitted port is not assumed closed. Target identifiers are
 recorded IP addresses and URL hosts, not inferred DNS associations. Target selection is an
@@ -245,10 +384,13 @@ the available captured source files. It is not safe to share without reviewing i
 itself is deliberately excluded from the event log to make repeated exports reproducible.
 Commands predating this feature and output written outside redirected Python streams cannot be
 reconstructed. A start event is persisted before a workspace command begins; if that fails,
-the command does not start. If recording completion fails, ZeroScope warns on stderr and the
-start remains incomplete. A `started` entry can also indicate a forced termination. Commands
-without an identifiable existing workspace cannot be associated with an audit log. Audit export
-is excluded to avoid recursion.
+the command does not start. If recording completion fails, ZeroScope reports an error, exits
+with code 3 when the command had otherwise succeeded, and the record remains `started` or
+`audit-incomplete`. A `started` entry can also indicate a forced termination. A command that
+selects or creates its workspace is recorded there from that moment, with the whole captured
+output; refused first confirmations create no workspace and therefore no record. Commands
+without an identifiable workspace cannot be associated with an audit log. Audit export is
+excluded to avoid recursion.
 
 Each event records the ZeroScope version, installation type (`editable` or `installed` when
 detectable), source fingerprint and whether it differs from the preceding event. The private

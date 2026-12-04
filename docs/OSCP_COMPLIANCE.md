@@ -7,7 +7,8 @@ The user reports a response from OffSec on 3 December 2026 permitting custom too
 automatic enumeration under the exam restrictions, prohibiting automated exploitation, and
 requiring knowledge and disclosure of the full code, commands and output. This is not specific
 approval of ZeroScope.
-The use of AI assistance during prior development remains unresolved. Private audit archives
+The use of AI assistance during development, including the current version, remains
+unresolved. ZeroScope itself contains no AI. Private audit archives
 can include recorded commands, output, captured source files and original evidence; they may
 contain secrets. A redacted archive omits source and original evidence and is not a complete
 record of output. Neither archive establishes compliance. Earlier commands and output outside
@@ -17,21 +18,59 @@ The student must review the applicable rules and assemble the required complete 
 The exam guide currently asks for scripts and PoCs as text inside the submitted PDF; the private
 ZIP is a working audit artifact and is not itself the specified exam submission format.
 
-The current phase can run a confirmed TCP connect inventory against one explicitly authorized
-IP using a fixed Nmap profile, optional HTTP(S) HEAD requests and a TLS handshake. It also imports,
-stores and displays locally collected data.
-The dashboard and target views only present that local data. Deterministic rules
-organize and compare imported facts and do not assign
-vulnerability severity or provide attack guidance. It does not scan subnets, execute
-unconfigured enumeration tools, exploit targets, detect
-vulnerabilities automatically, search CVEs, recommend exploits, attack credentials, integrate
-AI or external APIs. It does not enable NSE or active service-version probes in the Nmap profile;
-service names are port-based labels. Previously imported NSE output remains unclassified text.
-Gobuster requests use a bounded user-supplied wordlist; redirects are not followed. TLS certificate
-trust is not verified, and its metadata is descriptive only. DNS and other protocol adapters are
-not enabled. Requests may still cause state changes on servers that do not honor HEAD semantics.
-Compact highlights are descriptive and do not recommend attacks.
-These technical limitations alone do not establish exam compliance.
+## Network operations
+
+Network operations are limited to one explicitly authorized literal IP. `scan` asks twice: before
+the port inventory, and again before the follow-up queries, which are listed with their exact
+arguments and chosen only from open ports of that address. The other commands ask once. This is
+the complete catalogue; no command accepts free-form tool arguments.
+
+| Operation | Traffic |
+| --- | --- |
+| Nmap `tcp-basic`, `tcp-common`, `tcp-full` | TCP connect scan; no NSE, `-sV`, UDP or OS detection |
+| curl | `HEAD /`, `GET /`, `GET /robots.txt`, `OPTIONS /`; no redirects |
+| Gobuster `dir` | `HEAD` or `GET` of the paths in a user-supplied wordlist, 1–10 threads, 100 ms delay |
+| Python TLS | one handshake; certificate not verified |
+| Greeting read | TCP connection; nothing sent |
+| SMB2 | one `NEGOTIATE`; no session, authentication or share access |
+| dig | reverse lookup of the target, optional `SOA`/`NS` of a user-supplied zone; no recursion or transfer |
+| ldapsearch | anonymous base-scope read of the rootDSE; fixed attributes |
+
+The LDAP rootDSE read uses an anonymous bind. It returns server description attributes and no
+directory entries; it is listed before confirmation and can be omitted with `--skip ldap`. Review
+it against the current rules like every other operation.
+
+Path enumeration with a wordlist sends many requests. It runs only when a wordlist is supplied
+and is not vulnerability detection: results are stored without interpretation. HTTP and TLS
+certificate trust is not verified. `GET`, `HEAD` and `OPTIONS` may still change state on a server
+that implements them incorrectly.
+
+## Excluded and disabled
+
+ZeroScope does not scan subnets, expand scope from discovered names, redirects or certificates,
+run arbitrary commands, exploit targets, detect vulnerabilities, search CVEs, recommend exploits,
+attack or test credentials, spoof or poison, generate payloads, or integrate AI or external APIs.
+
+| Disabled | Reason |
+| --- | --- |
+| Nmap `-sV`, NSE | the selected script set is not reviewed (below) |
+| UDP scanning | needs privileges and separate review |
+| SNMP queries | require a community string; supplying or guessing one is credential testing |
+| SMB shares, users, anonymous sessions | access to potentially sensitive data through a session |
+| FTP or other logins, including anonymous | authentication |
+| DNS zone transfer | bulk retrieval of zone data |
+| NFS exports, RPC enumeration | not reviewed; `rpcinfo` has no version query to record |
+
+Disabled means ZeroScope does not run them; it does not state that the rules forbid them.
+Previously imported NSE output remains unclassified text. Deterministic rules and highlights only
+organize recorded facts. These technical limitations alone do not establish exam compliance.
+
+## Documentation obligations
+
+Each tool or socket query records its start before running, then exact arguments, version, timing,
+return code, output bytes and SHA-256; authorization decisions are recorded too. If completion
+cannot be recorded, ZeroScope says the execution is not fully documented and does not report
+success. Commands run outside ZeroScope, and external tools' internal behavior, are not recorded.
 
 ### Nmap version-detection review
 

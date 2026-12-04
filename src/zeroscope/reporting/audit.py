@@ -93,13 +93,22 @@ def read_events(root: Path) -> list[dict]:
 
 
 class _Tee:
+    """Mirror a text stream and keep only what the stream actually accepted."""
+
     def __init__(self, stream):
         self.stream = stream
         self.parts: list[str] = []
 
     def write(self, text):
-        self.parts.append(text)
-        return self.stream.write(text)
+        if isinstance(text, str):
+            self.parts.append(text)
+            return self.stream.write(text)
+        # Click probes streams with write(b""). A text stream rejects it and nothing was
+        # written, so nothing may be recorded. Bytes that are accepted are retained.
+        written = self.stream.write(text)
+        if text:
+            self.parts.append(bytes(text).decode("utf-8", errors="backslashreplace"))
+        return written
 
     def flush(self):
         return self.stream.flush()
@@ -117,10 +126,119 @@ def _option(args: list[str], long: str, short: str | None = None) -> str | None:
     return None
 
 
+class _CommandAudit:
+    """One CLI invocation, recorded in every workspace it is attached to."""
+
+    def __init__(self, args: list[str], stdout: _Tee, stderr: _Tee):
+        self.args = args
+        self.stdout = stdout
+        self.stderr = stderr
+        self.event_id = uuid.uuid4().hex
+        self.started_at = datetime.now(UTC).isoformat()
+        self.clock = time.monotonic()
+        self.roots: list[Path] = []
+
+    def attach(self, root: Path) -> None:
+        """Persist the start event; a failure must prevent the operation."""
+        if root in self.roots:
+            return
+        snapshot = source_snapshot()
+        previous = next(
+            (
+                e.get("source_fingerprint")
+                for e in reversed(read_events(root))
+                if e.get("source_fingerprint")
+            ),
+            None,
+        )
+        identity = fingerprint(snapshot)
+        record_event(
+            root,
+            {
+                "event_id": self.event_id,
+                "status": "started",
+                "command": "zeroscope",
+                "arguments": self.args,
+                "started_at": self.started_at,
+                "workspace": str(root),
+                "target": _option(self.args, "--target"),
+                "tool": "ZeroScope",
+                "version": version("zeroscope"),
+                "installation_type": installation_type(),
+                "previous_source_fingerprint": previous,
+                "source_changed": previous is not None and previous != identity,
+                "stdout": "",
+                "stderr": "",
+                "return_code": None,
+            },
+            snapshot,
+        )
+        self.roots.append(root)
+
+    def finish(self, status: str, exit_code: int) -> list[str]:
+        """Record completion everywhere and report every failure to the caller."""
+        problems = []
+        for root in self.roots:
+            try:
+                evidence, evidence_error = [], None
+                try:
+                    if (root / ".zeroscope" / "workspace.json").is_file():
+                        evidence = [
+                            {"id": row[0], "sha256": row[4]} for row in list_rows(root, "imports")
+                        ]
+                except Exception as exc:
+                    evidence_error = f"Cannot list evidence: {exc}"
+                    problems.append(evidence_error)
+                generated = []
+                output = _option(self.args, "--output", "-o")
+                if exit_code == 0 and output:
+                    path = Path(output).expanduser()
+                    if path.is_file() and not path.is_symlink():
+                        generated.append(
+                            {"path": str(path.resolve()), "sha256": digest(path.read_bytes())}
+                        )
+                target = _option(self.args, "--target")
+                if target is None and len(self.args) > 2 and self.args[:2] == ["target", "show"]:
+                    target = self.args[2]
+                event = {
+                    "event_id": self.event_id,
+                    "status": "audit-incomplete" if evidence_error else status,
+                    "duration_seconds": round(time.monotonic() - self.clock, 6),
+                    "stdout": "".join(self.stdout.parts),
+                    "stderr": "".join(self.stderr.parts),
+                    "return_code": exit_code,
+                    "evidence": evidence,
+                    "generated_files": generated,
+                }
+                if target is not None:
+                    event["target"] = target
+                if evidence_error:
+                    event["audit_error"] = evidence_error
+                record_event(root, event)
+            except Exception as exc:
+                problems.append(str(exc))
+        return problems
+
+
+_ACTIVE: _CommandAudit | None = None
+
+
+def attach_command_audit(root: Path) -> None:
+    """Associate the running CLI invocation with a workspace selected after startup."""
+    if _ACTIVE is not None:
+        _ACTIVE.attach(root.expanduser().resolve())
+
+
+# These commands may select or create their workspace after argument parsing.
+SELECTING_COMMANDS = frozenset({"scan", "web", "tls", "banner", "smb", "dns", "ldap"})
+AUDIT_FAILURE_EXIT = 3
+
+
 class AuditedGroup(TyperGroup):
     """Record workspace commands once, without recording the audit export itself."""
 
     def main(self, args=None, **kwargs):
+        global _ACTIVE
         args = list(sys.argv[1:] if args is None else args)
         if args and args[0] == "audit" and "export" in args:
             return super().main(args=args, **kwargs)
@@ -137,49 +255,22 @@ class AuditedGroup(TyperGroup):
         auditing = (root / ".zeroscope" / "workspace.json").is_file() or bool(
             args and args[0] == "init" and "--help" not in args
         )
-        if not auditing:
+        # Without --workspace these commands report the directory they select themselves.
+        selecting = bool(args and args[0] in SELECTING_COMMANDS)
+        if not auditing and not selecting:
             return super().main(args=args, **kwargs)
-        start = datetime.now(UTC).isoformat()
-        clock = time.monotonic()
         stdout, stderr = _Tee(sys.stdout), _Tee(sys.stderr)
-        event_id = uuid.uuid4().hex
-        try:
-            snapshot = source_snapshot()
-            previous = next(
-                (
-                    e.get("source_fingerprint")
-                    for e in reversed(read_events(root))
-                    if e.get("source_fingerprint")
-                ),
-                None,
-            )
-            identity = fingerprint(snapshot)
-            record_event(
-                root,
-                {
-                    "event_id": event_id,
-                    "status": "started",
-                    "command": "zeroscope",
-                    "arguments": args,
-                    "started_at": start,
-                    "workspace": str(root),
-                    "target": _option(args, "--target"),
-                    "tool": "ZeroScope",
-                    "version": version("zeroscope"),
-                    "installation_type": installation_type(),
-                    "previous_source_fingerprint": previous,
-                    "source_changed": previous is not None and previous != identity,
-                    "stdout": "",
-                    "stderr": "",
-                    "return_code": None,
-                },
-                snapshot,
-            )
-        except Exception as exc:
-            print(
-                f"Error: cannot initialize audit; command was not started: {exc}", file=sys.stderr
-            )
-            raise SystemExit(1) from exc
+        session = _CommandAudit(args, stdout, stderr)
+        if auditing:
+            try:
+                session.attach(root)
+            except Exception as exc:
+                print(
+                    f"Error: cannot initialize audit; command was not started: {exc}",
+                    file=sys.stderr,
+                )
+                raise SystemExit(1) from exc
+        previous, _ACTIVE = _ACTIVE, session
         exit_code = 0
         status = "completed"
         try:
@@ -195,36 +286,15 @@ class AuditedGroup(TyperGroup):
                 status = "interrupted"
             raise
         finally:
-            try:
-                evidence = []
-                if (root / ".zeroscope" / "workspace.json").is_file():
-                    evidence = [
-                        {"id": row[0], "sha256": row[4]} for row in list_rows(root, "imports")
-                    ]
-                generated = []
-                output = _option(args, "--output", "-o")
-                if exit_code == 0 and output:
-                    path = Path(output).expanduser()
-                    if path.is_file() and not path.is_symlink():
-                        generated.append(
-                            {"path": str(path.resolve()), "sha256": digest(path.read_bytes())}
-                        )
-                target = _option(args, "--target")
-                if target is None and len(args) > 2 and args[:2] == ["target", "show"]:
-                    target = args[2]
-                record_event(
-                    root,
-                    {
-                        "event_id": event_id,
-                        "status": status,
-                        "duration_seconds": round(time.monotonic() - clock, 6),
-                        "target": target,
-                        "stdout": "".join(stdout.parts),
-                        "stderr": "".join(stderr.parts),
-                        "return_code": exit_code,
-                        "evidence": evidence,
-                        "generated_files": generated,
-                    },
+            _ACTIVE = previous
+            problems = session.finish(status, exit_code)
+            if problems:
+                print(
+                    "Error: audit completion could not be recorded: "
+                    + "; ".join(problems)
+                    + ". This execution is NOT fully documented; review the audit trail.",
+                    file=sys.stderr,
                 )
-            except Exception as exc:
-                print(f"Warning: audit completion could not be recorded: {exc}", file=sys.stderr)
+                # Never report success for an execution whose record is incomplete.
+                if exit_code == 0:
+                    raise SystemExit(AUDIT_FAILURE_EXIT)

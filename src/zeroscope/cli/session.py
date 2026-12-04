@@ -1,0 +1,360 @@
+"""Run authorized descriptive steps one at a time, keeping every result that succeeds."""
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+from rich.text import Text
+
+from zeroscope.core.observations import ImportDataError
+from zeroscope.core.workspace import WorkspaceError
+from zeroscope.execution import probes, protocols, web
+from zeroscope.execution import tls as tls_execution
+from zeroscope.execution.nmap import ExecutionError
+from zeroscope.execution.process import DependencyError, ImportOutcome
+from zeroscope.execution.selection import Step
+from zeroscope.ui.terminal import console, error_console, safe
+
+ERRORS = (ExecutionError, WorkspaceError, ImportDataError, OSError)
+FAILED = frozenset({"failed", "partial", "interrupted"})
+TOOLS = {"web": "curl", "dns": "dig", "ldap": "ldapsearch"}
+
+
+@dataclass
+class Record:
+    step: str
+    status: str  # completed, partial, failed, skipped, no response, interrupted or not run
+    detail: str = ""
+
+
+def say(text: str) -> None:
+    console.print(Text(safe(text)))
+
+
+def warn(text: str) -> None:
+    error_console.print(Text.assemble(("Warning: ", "yellow"), safe(text)))
+
+
+def show_files(files) -> None:
+    for item in files:
+        say(f"{item['type']}: {item['path']} SHA-256 {item['sha256']}")
+
+
+def describe(
+    step: Step,
+    target: str,
+    *,
+    domain: str | None = None,
+    words: bytes | None = None,
+    options: web.DirOptions | None = None,
+) -> list[str]:
+    """Spell out exactly what a selected step will do before it is authorized."""
+    prefix = f"{step.kind} tcp/{step.port}: "
+    if step.kind == "web":
+        scheme = step.scheme or "http"
+        origin = web.origin_for(target, scheme, step.port)
+        other = "https" if scheme == "http" else "http"
+        lines = [
+            prefix + "curl " + " ".join(web.plan("curl", operation, origin))
+            for operation in web.CURL_OPERATIONS
+        ]
+        lines.append(prefix + f"if {scheme} does not answer, the same queries over {other}")
+        if words is not None:
+            arguments = web.plan(
+                "gobuster", "directories", origin, Path("<validated-wordlist>"), options
+            )
+            lines.append(prefix + "if HTTP answers, gobuster " + " ".join(arguments))
+        return lines
+    if step.kind == "tls":
+        return [prefix + "one TLS handshake; no SNI or client data; certificate not verified"]
+    if step.kind == "greeting":
+        return [prefix + "connect and read up to 4096 bytes of server greeting; nothing is sent"]
+    if step.kind == "smb":
+        return [prefix + "one SMB2 NEGOTIATE message; no session, login or share access"]
+    operations = (
+        ["rootdse"] if step.kind == "ldap" else ["reverse", *(["soa", "ns"] if domain else [])]
+    )
+    tool = protocols.TOOLS[step.kind]
+    return [
+        prefix
+        + f"{tool} "
+        + " ".join(
+            argument or '""'
+            for argument in protocols.plan(target, step.kind, operation, step.port, domain)
+        )
+        for operation in operations
+    ]
+
+
+class Session:
+    def __init__(self, root: Path, target: str):
+        self.root = root
+        self.target = target
+        self.imports: list[int] = []
+        self.records: list[Record] = []
+        self._versions: dict[str, str | Exception] = {}
+
+    @property
+    def failed(self) -> bool:
+        return any(record.status in FAILED for record in self.records)
+
+    def version(self, tool: str, detect: Callable[[], str]) -> str:
+        """Check each tool once per execution; unknown versions stop its steps."""
+        if tool not in self._versions:
+            say(f"Checking {tool} version...")
+            try:
+                self._versions[tool] = detect()
+            except ERRORS as exc:
+                if getattr(exc, "status", None) == "interrupted":
+                    raise
+                self._versions[tool] = exc
+        value = self._versions[tool]
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    def attempt(
+        self,
+        label: str,
+        action: Callable[[], tuple[str, str]],
+        *,
+        required: bool = True,
+        tentative: bool = False,
+    ) -> bool:
+        """Record one step. Its failure never discards earlier results."""
+        try:
+            status, detail = action()
+        except DependencyError as exc:
+            warn(f"{label}: {exc}")
+            self.records.append(Record(label, "failed" if required else "skipped", str(exc)))
+            return False
+        except ERRORS as exc:
+            if getattr(exc, "status", None) == "interrupted":
+                self.records.append(Record(label, "interrupted", str(exc)))
+                raise KeyboardInterrupt from exc
+            if tentative:
+                say(f"{label}: no usable response; evidence retained.")
+                self.records.append(Record(label, "no response", str(exc)))
+            else:
+                warn(f"{label}: {exc}")
+                self.records.append(Record(label, "failed", str(exc)))
+            return False
+        except KeyboardInterrupt:
+            self.records.append(Record(label, "interrupted"))
+            raise
+        self.records.append(Record(label, status, detail))
+        return True
+
+    def keep(self, tool: str, outcome: ImportOutcome) -> tuple[str, str]:
+        if outcome.status == "empty":
+            say(f"{tool}: no matching resources; output retained.")
+            return "completed", "nothing to import"
+        if outcome.status == "duplicate":
+            say(f"{tool}: identical to import #{outcome.identifier}; new evidence retained.")
+            return "completed", f"identical to import #{outcome.identifier}"
+        self.imports.append(outcome.identifier)
+        say(f"{tool} import #{outcome.identifier} saved.")
+        return (
+            "partial" if outcome.status == "partial" else "completed",
+            f"import #{outcome.identifier}",
+        )
+
+    def keep_direct(self, result: dict) -> tuple[str, str]:
+        """Track an import made by a socket or TLS query."""
+        identifier = result["import_id"]
+        if result["import_status"] == "duplicate":
+            say(f"Response identical to import #{identifier}; new evidence retained.")
+            return "completed", f"identical to import #{identifier}"
+        self.imports.append(identifier)
+        return "completed", f"import #{identifier}"
+
+    def curl(
+        self, origin: str, operation: str, *, required: bool = True, tentative: bool = False
+    ) -> bool:
+        path, _, method = web.CURL_OPERATIONS[operation]
+
+        def action():
+            version = self.version(
+                "curl", lambda: web.detect_version(self.root, self.target, "curl")
+            )
+            say(f"Running curl {operation} on {origin}...")
+            result = web.run(
+                self.root,
+                self.target,
+                "curl",
+                operation,
+                url=origin,
+                tool_version=version,
+                authorized=True,
+            )
+            show_files(result.files)
+            outcome = web.import_result(self.root, "curl", origin, result, operation=operation)
+            first_line = result.stdout.partition(b"\n")[0].decode("latin-1").strip()
+            say(f"Response: {first_line}")
+            return self.keep("curl", outcome)
+
+        return self.attempt(
+            f"curl {method} {origin}{path or '/'}",
+            action,
+            required=required,
+            tentative=tentative,
+        )
+
+    def gobuster(
+        self, origin: str, words: bytes, options: web.DirOptions, *, required: bool = True
+    ) -> bool:
+        def action():
+            version = self.version(
+                "gobuster", lambda: web.detect_version(self.root, self.target, "gobuster")
+            )
+            say(f"Running gobuster directories on {origin}; {len(words.splitlines())} words...")
+            try:
+                result = web.run(
+                    self.root,
+                    self.target,
+                    "gobuster",
+                    "directories",
+                    url=origin,
+                    words=words,
+                    tool_version=version,
+                    authorized=True,
+                    options=options,
+                )
+            except ExecutionError as exc:
+                partial = getattr(exc, "result", None)
+                if partial is not None and partial.stdout:
+                    try:
+                        self.keep(
+                            "gobuster",
+                            web.import_result(
+                                self.root,
+                                "gobuster",
+                                origin,
+                                partial,
+                                method=options.method,
+                                partial=True,
+                            ),
+                        )
+                    except ERRORS as import_error:
+                        warn(f"gobuster partial output: {import_error}")
+                raise
+            show_files(result.files)
+            if result.return_code != 0:
+                lines = result.stderr.decode("utf-8", errors="replace").strip().splitlines()
+                reason = lines[-1][:300] if lines else "no error output"
+                raise ExecutionError(
+                    f"gobuster exited with code {result.return_code}; output retained: {reason}"
+                )
+            status, detail = self.keep(
+                "gobuster",
+                web.import_result(self.root, "gobuster", origin, result, method=options.method),
+            )
+            errors = web.request_errors(result)
+            if errors:
+                warn(f"gobuster reported {errors} failed requests; results are incomplete.")
+                return "partial", f"{detail}; {errors} failed requests"
+            return status, detail
+
+        return self.attempt(f"gobuster {origin}", action, required=required)
+
+    def tls(self, port: int, *, required: bool = True) -> bool:
+        def action():
+            say(
+                f"Running TLS handshake on {self.target}:{port}; certificate trust is not verified."
+            )
+            result = tls_execution.run(self.root, self.target, port, authorized=True)
+            say(
+                f"TLS {result['protocol']} / {result['cipher']}; "
+                f"certificate SHA-256 {result['certificate_sha256']}; "
+                f"import #{result['import_id']}"
+            )
+            show_files(result["files"])
+            return self.keep_direct(result)
+
+        return self.attempt(f"TLS tcp/{port}", action, required=required)
+
+    def probe(self, probe: str, port: int, *, required: bool = True) -> bool:
+        def action():
+            say(f"Running {probe} query on {self.target}:{port}...")
+            result = probes.run(self.root, self.target, port, probe, authorized=True)
+            show_files(result["files"])
+            for name, value in result["attributes"]:
+                say(f"  {name}: {value}")
+            if result["import_status"] == "empty":
+                say("No data received; nothing imported.")
+                return "completed", "no data received"
+            return self.keep_direct(result)
+
+        return self.attempt(f"{probe} tcp/{port}", action, required=required)
+
+    def query(
+        self, protocol: str, port: int, *, domain: str | None = None, required: bool = True
+    ) -> None:
+        operations = (
+            ["rootdse"] if protocol == "ldap" else ["reverse", *(["soa", "ns"] if domain else [])]
+        )
+        tool = protocols.TOOLS[protocol]
+        for operation in operations:
+
+            def action(operation=operation):
+                version = self.version(
+                    tool, lambda: protocols.detect_version(self.root, self.target, protocol)
+                )
+                say(f"Running {tool} {operation} against {self.target}:{port}...")
+                result = protocols.run(
+                    self.root,
+                    self.target,
+                    protocol,
+                    operation,
+                    port=port,
+                    domain=domain,
+                    tool_version=version,
+                    authorized=True,
+                )
+                show_files(result.files)
+                outcome = protocols.import_result(
+                    self.root, self.target, protocol, operation, port, result
+                )
+                return self.keep(tool, outcome)
+
+            self.attempt(f"{protocol} {operation} tcp/{port}", action, required=required)
+
+    def web_port(self, step: Step, words: bytes | None, options: web.DirOptions) -> str | None:
+        """Identify HTTP or HTTPS by an actual response, then query that origin."""
+        first = step.scheme or "http"
+        origin = None
+        for scheme in (first, "https" if first == "http" else "http"):
+            candidate = web.origin_for(self.target, scheme, step.port)
+            if self.curl(candidate, "headers", required=False, tentative=True):
+                origin = candidate
+                break
+            if self.records[-1].status == "skipped":
+                return None
+        if origin is None:
+            warn(f"web tcp/{step.port}: neither HTTP nor HTTPS answered.")
+            self.records.append(Record(f"web tcp/{step.port}", "failed", "no HTTP(S) response"))
+            return None
+        say(f"tcp/{step.port} answered as {origin.split(':', 1)[0].upper()}.")
+        for operation in ("root", "robots", "options"):
+            self.curl(origin, operation, required=False)
+        if words is not None:
+            self.gobuster(origin, words, options, required=False)
+        return origin
+
+    def follow_up(
+        self,
+        step: Step,
+        *,
+        words: bytes | None,
+        options: web.DirOptions,
+        domain: str | None,
+    ) -> str | None:
+        if step.kind == "web":
+            return self.web_port(step, words, options)
+        if step.kind == "tls":
+            self.tls(step.port, required=False)
+        elif step.kind in ("greeting", "smb"):
+            self.probe(step.kind, step.port, required=False)
+        else:
+            self.query(step.kind, step.port, domain=domain, required=False)
+        return None

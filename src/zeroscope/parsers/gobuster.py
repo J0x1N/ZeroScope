@@ -5,10 +5,13 @@ from urllib.parse import urlsplit
 
 from zeroscope.core.observations import ImportDataError, Observations, WebResource
 
+# Gobuster up to 3.6 prints "/admin"; 3.8 prints "admin" padded, without the slash.
 LINE = re.compile(
-    r"^(?P<path>/\S*)\s+\(Status:\s*(?P<status>\d{3})\)"
+    r"^(?P<path>(?![\[(])\S+)\s+\(Status:\s*(?P<status>\d{3})\)"
     r"\s+\[Size:\s*(?P<size>\d+)\](?:\s+\[-->\s*(?P<redirect>.*?)\])?\s*$"
 )
+CLEAR_LINE = "\x1b[2K"
+BANNER = ("=", "Gobuster", "by ", "[+] ", "Progress:", "Starting gobuster", "Finished")
 
 
 def validate_url(url: str, *, allow_query: bool = False) -> str:
@@ -31,7 +34,7 @@ def validate_url(url: str, *, allow_query: bool = False) -> str:
     return url
 
 
-def parse(data: bytes, base_url: str) -> Observations:
+def parse(data: bytes, base_url: str, *, allow_empty: bool = False) -> Observations:
     base_url = validate_url(base_url)
     try:
         text = data.decode("utf-8-sig")
@@ -39,29 +42,29 @@ def parse(data: bytes, base_url: str) -> Observations:
         raise ImportDataError("Gobuster output must be UTF-8.") from exc
     observations = Observations()
     for line in text.splitlines():
-        line = line.strip()
-        if not line or line.startswith(
-            ("=", "Gobuster", "by ", "[+] ", "Progress:", "Starting gobuster", "Finished")
-        ):
+        line = line.strip().removeprefix(CLEAR_LINE).strip()
+        if not line:
             continue
         match = LINE.fullmatch(line)
-        if not match:
+        if not match or "://" in match["path"]:
+            # Results are matched first: a discovered word may look like banner text.
+            if line.startswith(BANNER):
+                continue
             raise ImportDataError(f"Unsupported or incomplete Gobuster line: {line[:160]}")
         status = int(match["status"])
         if not 100 <= status <= 599:
             raise ImportDataError("Invalid HTTP status in Gobuster output.")
-        path = match["path"]
-        # A leading slash is a path within the supplied base, never a new authority.
-        url = base_url.rstrip("/") + "/" + path.lstrip("/")
+        # Every reported word is a path within the supplied base, never a new authority.
+        path = "/" + match["path"].lstrip("/")
         observations.resources.append(
             WebResource(
-                url=url,
+                url=base_url.rstrip("/") + path,
                 path=path,
                 status=status,
                 size=int(match["size"]),
                 redirect=match["redirect"],
             )
         )
-    if not observations.resources:
+    if not observations.resources and not allow_empty:
         raise ImportDataError("No Gobuster results found.")
     return observations

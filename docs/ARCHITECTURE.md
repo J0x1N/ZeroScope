@@ -39,20 +39,22 @@ findings inactive. Imported content is never executed.
 | Rule ID | Objective |
 | --- | --- |
 | `open_ports` | Explicitly open ports grouped by address and protocol. |
-| `identified_services` | Reported service, product and version per address and port. |
-| `missing_versions` | Identified services with an absent version. |
+| `identified_services` | Reported service, product and version per address and port; closed ports with only a port-table label are skipped. |
+| `missing_versions` | Services with an absent version; port-table labels are skipped. |
 | `multiple_web` | Multiple distinct open ports in the same import and address whose reported names match `http`, `https`, `http-alt`, `https-alt` or `ssl/http`. |
 | `hostnames` | Hostnames associated with addresses in Nmap data. |
-| `web_domains` | Hostname or IP literal present in a web URL. |
+| `web_domains` | Hostname, not a literal address, present in a web URL. |
 | `web_paths` | Imported URL or path. |
 | `http_status` | HTTP response status per resource. |
 | `redirects` | Recorded redirect location, never followed. |
-| `http_headers` | Headers labeled using a fixed common-standard list; all other names are `other/custom`, not necessarily nonstandard. |
+| `http_headers` | Headers grouped per resource into a fixed common-standard list and `other/custom` (not necessarily nonstandard). |
 | `nse_text` | NSE script ID and output as unclassified text. |
-| `incomplete` | Missing service name or URL context. |
-| `duplicates` | Identical selected normalized fields in distinct source records. |
+| `tls_negotiation` | Negotiated TLS parameters and certificate hash per port. |
+| `service_responses` | Values returned by a greeting, SMB2, DNS or LDAP query, per port and probe. |
+| `incomplete` | Missing URL context, or a missing service name on a port not reported closed or filtered. |
+| `duplicates` | Identical selected port, hostname, resource or script fields in distinct source records. |
 | `contradictions` | Different explicitly present host states or port fields across imports for the same key; HTTP responses are excluded. |
-| `changes` | Different explicitly present host states, port fields or HTTP statuses in consecutive imports containing that key. |
+| `changes` | Different explicitly present host states, port fields or HTTP statuses in consecutive imports containing that key; `OPTIONS` responses are excluded. |
 
 These are descriptive categories, not vulnerability classifications. Unknown values do not
 contradict known values; missing ports, resources or fields are not inferred to have changed.
@@ -73,8 +75,11 @@ events and captured package sources in `.zeroscope/audit`; audit export is exclu
 Private ZIPs include recorded source and evidence; redacted ZIPs omit both. ZIP entries use fixed
 timestamps and sorted paths. SHA-256 manifests permit integrity verification, not authentication.
 Captured source files are not proof of the bytecode already loaded. A start event is written
-before workspace operations; startup failure prevents execution, and completion failure warns.
-Incomplete starts remain visible. Redaction cannot guarantee removal of all secrets.
+before workspace operations; startup failure prevents execution. A completion failure is reported
+as an error, turns an otherwise successful exit into code 3 and leaves the record `started` or
+`audit-incomplete`. Commands that select their workspace attach to the audit after parsing, with
+output captured from the start. Incomplete starts remain visible. Redaction cannot guarantee
+removal of all secrets.
 
 ### Controlled execution
 
@@ -95,24 +100,35 @@ records arguments, timing, version, status and return code. Timeout and interrup
 child and retain available output. An audit start failure prevents process launch; a later failure
 is surfaced. Successful XML is parsed with the existing importer only after target, protocol,
 port and absence-of-NSE checks. Private audit ZIPs verify and include external output files.
-`doctor` needs a workspace to audit its local version query.
+`doctor` runs version queries only with a workspace, so that they are audited.
 
-`execution.web` has closed `curl` header and Gobuster directory operations. Each operation records
-its version and exact arguments, creates an audit start before process launch, disables proxy
-environment variables and retains stdout/stderr with hashes. Only a literal-IP HTTP(S) origin
-matching the authorized target is accepted; redirects are never followed. Gobuster uses HEAD,
-two workers, a bounded operation timeout and a validated copy of the user's bounded ASCII
-wordlist. The copy is preserved as evidence. Requests can still have effects on incorrectly
-implemented servers. Successful output uses the existing HTTP and Gobuster importers; HEAD
-responses do not assert a body length. Failures do not roll back prior imports.
+`cli.enumeration` defines the network commands; `cli.session` runs authorized steps one at a time
+and records each as completed, partial, failed, skipped, interrupted or not run, so one failure
+never discards earlier imports. `execution.selection` is a pure function from open TCP ports to at
+most eight follow-ups per kind. `core.workspace.default_workspace` selects the current workspace
+or a per-address directory under `~/zeroscope` (`ZEROSCOPE_HOME`). `execution.lock` allows one
+network execution per workspace.
 
-`execution.tls` uses Python's SSL library for a single authorized IP and port; it does not send
-client credentials or an application request. It explicitly disables certificate verification and
-SNI, and records the negotiated protocol, cipher and server-supplied DER certificate hash without
-asserting trust. The DER bytes are stored as an original evidence import. The optional
-`tls_observations` table, a descriptive finding and the target/report views expose these records;
-old SQLite workspaces without the table remain readable. Network stages run sequentially.
-DNS and other protocol adapters remain disabled; no real target was contacted during testing.
+`execution.process` is the shared runner for curl, Gobuster, dig and ldapsearch: audit start
+before launch, no shell, no standard input, environment without proxy or `LDAP*` variables,
+timeout and interruption handling, stdout/stderr evidence with hashes, and linking of the import
+to the execution event. Versions must match a known pattern before a tool is used.
+
+`execution.web` holds the closed curl and Gobuster catalogue. Only a literal-IP HTTP(S) origin
+matching the authorized target is accepted; redirects are never followed and HTTPS certificates
+are not verified. Gobuster receives a normalized, validated copy of the wordlist, kept as
+evidence; thread, entry, request and time limits are fixed. `HEAD` imports carry no size, and
+`OPTIONS` imports are marked in their context.
+
+`execution.protocols` builds the dig and ldapsearch argument vectors. `execution.probes` performs
+the passive greeting read and the single SMB2 negotiation with Python sockets, keeping the exact
+bytes sent and received. `execution.tls` performs one handshake with verification and SNI disabled
+and stores the server's DER certificate.
+
+Greeting, SMB, DNS and LDAP imports add rows to the optional `service_observations` table
+(target, port, transport, probe, name, value), and TLS imports to `tls_observations`. Both are
+created on first use without changing SQLite `user_version`; older workspaces remain readable.
+Values are server claims and are not verified.
 
 ### Imported service provenance
 

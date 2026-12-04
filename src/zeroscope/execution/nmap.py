@@ -32,6 +32,7 @@ PROFILES = {
     "tcp-full": (("-p", "1-65535"), 7200, "all 65,535 TCP ports (1-65535)"),
 }
 PROGRESS_INTERVAL = 5.0
+STOP_TIMEOUT = 10
 
 
 class ExecutionError(Exception):
@@ -108,9 +109,12 @@ def _stop(process) -> tuple[bytes, bytes]:
     except OSError:
         pass  # The child may already have exited.
     try:
-        stdout, stderr = process.communicate()
+        # A surviving grandchild could hold the pipes open; never wait indefinitely.
+        stdout, stderr = process.communicate(timeout=STOP_TIMEOUT)
         return _bytes(stdout), _bytes(stderr)
-    except OSError:
+    except subprocess.TimeoutExpired as exc:
+        return _bytes(exc.stdout), _bytes(exc.stderr)
+    except (OSError, ValueError):
         return b"", b""
 
 
@@ -327,15 +331,20 @@ def import_result(root: Path, selected: Plan, result: Result) -> int:
             f"zeroscope:port-label:{selected.profile}",
             observations,
         )
-        record_event(
-            root,
-            {
-                "event_id": result.event_id,
-                "import_status": "imported",
-                "import_id": import_id,
-                "import_sha256": digest(result.stdout),
-            },
-        )
+        try:
+            record_event(
+                root,
+                {
+                    "event_id": result.event_id,
+                    "import_status": "imported",
+                    "import_id": import_id,
+                    "import_sha256": digest(result.stdout),
+                },
+            )
+        except OSError as exc:
+            raise ExecutionError(
+                f"Import #{import_id} was saved, but its audit record failed: {exc}"
+            ) from exc
         return import_id
     except ExecutionError as exc:
         try:

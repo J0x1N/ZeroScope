@@ -195,7 +195,9 @@ def test_audit_completion_failure_leaves_started_event(tmp_path, monkeypatch):
 
     monkeypatch.setattr(audit, "record_event", fail_completion)
     result = CliRunner().invoke(app, ["import", "nmap", str(FIXTURE), "-w", str(root)])
-    assert result.exit_code == 0
+    # The import happened, but an undocumented execution must not report success.
+    assert result.exit_code == audit.AUDIT_FAILURE_EXIT
     assert "audit completion could not be recorded" in result.stderr
+    assert "NOT fully documented" in result.stderr
     assert (root / ".zeroscope" / "zeroscope.sqlite3").exists()
     assert read_events(root)[0]["status"] == "started"

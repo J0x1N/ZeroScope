@@ -11,6 +11,10 @@ from zeroscope.reporting.reports import redact, report
 from zeroscope.storage.database import original_evidence
 from zeroscope.storage.views import read_view
 
+EXTERNAL_TOOLS = frozenset(
+    {"nmap", "curl", "gobuster", "dig", "ldapsearch", "python-ssl", "python-socket"}
+)
+
 
 def export_package(root: Path, output: Path, private: bool = False) -> None:
     view = read_view(root)
@@ -44,7 +48,7 @@ def export_package(root: Path, output: Path, private: bool = False) -> None:
     if private:
         evidence_root = (root / "evidence").resolve()
         for event in events:
-            if event.get("tool") not in {"nmap", "curl", "gobuster", "python-ssl"}:
+            if event.get("tool") not in EXTERNAL_TOOLS:
                 continue
             for entry in event.get("generated_files", []):
                 path = Path(entry["path"])

@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 from collections.abc import Callable, Iterable
+from ipaddress import ip_address
 from typing import Any
 
 from zeroscope.findings.model import Finding, canonical
@@ -39,6 +40,13 @@ def make(
     )
 
 
+def label_only_closed(record: Record) -> bool:
+    """A port-table name on a port that is not open says nothing about the target."""
+    return bool(record.get("port_based_label")) and not str(record.get("state", "")).startswith(
+        "open"
+    )
+
+
 def open_ports(data: Snapshot) -> Iterable[Finding]:
     """Group explicitly open Nmap ports by address and protocol."""
     for key, rows in grouped(
@@ -57,7 +65,8 @@ def open_ports(data: Snapshot) -> Iterable[Finding]:
 def identified_services(data: Snapshot) -> Iterable[Finding]:
     """Record each reported service, product and version for its port."""
     for key, rows in grouped(
-        (r for r in data["ports"] if r["service"]), ("target", "protocol", "number", "service")
+        (r for r in data["ports"] if r["service"] and not label_only_closed(r)),
+        ("target", "protocol", "number", "service"),
     ).items():
         labels = any(row.get("port_based_label") for row in rows)
         probed = any(row.get("service_method") == "probed" for row in rows)
@@ -92,8 +101,13 @@ def identified_services(data: Snapshot) -> Iterable[Finding]:
 
 def missing_versions(data: Snapshot) -> Iterable[Finding]:
     """Record identified services for which no version was reported."""
+    # A port-table label never carries a version; the label finding already says so.
     for key, rows in grouped(
-        (r for r in data["ports"] if r["service"] and not r["version"]),
+        (
+            r
+            for r in data["ports"]
+            if r["service"] and not r["version"] and not r.get("port_based_label")
+        ),
         ("target", "protocol", "number", "service"),
     ).items():
         yield make(
@@ -150,16 +164,25 @@ def hostnames(data: Snapshot) -> Iterable[Finding]:
         )
 
 
+def _is_ip(value: str) -> bool:
+    try:
+        ip_address(value)
+    except ValueError:
+        return False
+    return True
+
+
 def web_domains(data: Snapshot) -> Iterable[Finding]:
-    """Record hostnames or IP literals present in imported web URLs."""
-    for key, rows in grouped((r for r in data["resources"] if r["target"]), ("target",)).items():
+    """Record hostnames present in imported web URLs; a literal address adds nothing."""
+    named = (r for r in data["resources"] if r["target"] and not _is_ip(r["target"]))
+    for key, rows in grouped(named, ("target",)).items():
         yield make(
             "web_domains",
             key,
             rows,
             "observed",
             "Host in web URL",
-            "The hostname or IP literal appears in a stored URL; no DNS lookup was made.",
+            "The hostname appears in a stored URL; no DNS lookup was made.",
         )
 
 
@@ -241,16 +264,25 @@ STANDARD_HEADERS = frozenset(
 
 
 def http_headers(data: Snapshot) -> Iterable[Finding]:
-    """Label headers against a documented, non-exhaustive common-name list."""
-    for key, rows in grouped(data["headers"], ("target", "resource_key", "name", "value")).items():
-        label = "common standard" if key[2].lower() in STANDARD_HEADERS else "other/custom"
+    """Group headers per resource, labelled against a non-exhaustive common-name list."""
+    labelled = (
+        r
+        | {
+            "header_class": "common standard"
+            if r["name"].lower() in STANDARD_HEADERS
+            else "other/custom"
+        }
+        for r in data["headers"]
+    )
+    for key, rows in grouped(labelled, ("target", "resource_key", "header_class")).items():
+        original = [{k: v for k, v in row.items() if k != "header_class"} for row in rows]
         yield make(
             "http_headers",
             key,
-            rows,
+            original,
             "observed",
-            "HTTP header",
-            f"Header name classified as {label} using a non-exhaustive list.",
+            "HTTP headers",
+            f"Header names classified as {key[2]} using a non-exhaustive list.",
         )
 
 
@@ -284,7 +316,12 @@ def incomplete(data: Snapshot) -> Iterable[Finding]:
                 "The imported HTTP resource has no associated URL.",
             )
     for key, rows in grouped(
-        (r for r in data["ports"] if not r["service"]), ("target", "protocol", "number")
+        (
+            r
+            for r in data["ports"]
+            if not r["service"] and r.get("state") not in ("closed", "filtered")
+        ),
+        ("target", "protocol", "number"),
     ).items():
         yield make(
             "incomplete",
@@ -298,8 +335,8 @@ def incomplete(data: Snapshot) -> Iterable[Finding]:
 
 def duplicates(data: Snapshot) -> Iterable[Finding]:
     """Record repeated identical facts; imports themselves remain unchanged."""
+    # Host states and HTTP headers repeat on every query and are not listed again.
     specifications = {
-        "hosts": ("target", "state"),
         "ports": ("target", "protocol", "number", "state", "service", "product", "version"),
         "hostnames": ("target", "name"),
         "resources": (
@@ -311,11 +348,13 @@ def duplicates(data: Snapshot) -> Iterable[Finding]:
             "redirect",
             "content_type",
         ),
-        "headers": ("target", "resource_key", "name", "value"),
         "scripts": ("target", "protocol", "number", "name", "output"),
     }
     for kind, fields in specifications.items():
-        for key, rows in grouped(data[kind], fields).items():
+        records = data[kind]
+        if kind == "ports":
+            records = [r for r in records if not label_only_closed(r)]
+        for key, rows in grouped(records, fields).items():
             if len({(r["import_id"], r["id"]) for r in rows}) > 1:
                 yield make(
                     "duplicates",
@@ -338,7 +377,8 @@ def comparison_groups(data: Snapshot) -> Iterable[tuple]:
     for kind, key_fields, value_fields in specs:
         records = data[kind]
         if kind == "resources":
-            records = [r for r in records if r["url"]]
+            # OPTIONS answers describe the method, not a change of the resource.
+            records = [r for r in records if r["url"] and r.get("request_method") != "OPTIONS"]
         for key, rows in grouped(records, key_fields).items():
             imports = grouped(rows, ("import_id",))
             if len(imports) < 2:
@@ -396,6 +436,26 @@ def tls_negotiation(data: Snapshot) -> Iterable[Finding]:
         )
 
 
+SERVICE_TITLES = {
+    "greeting": "Server greeting recorded",
+    "smb2-negotiate": "SMB2 negotiation recorded",
+    "ldap-rootdse": "LDAP rootDSE recorded",
+}
+
+
+def service_responses(data: Snapshot) -> Iterable[Finding]:
+    """Record what a descriptive query returned, without verifying or judging it."""
+    for key, rows in grouped(data.get("responses", []), ("target", "port", "probe")).items():
+        yield make(
+            "service_responses",
+            key,
+            rows,
+            "observed",
+            SERVICE_TITLES.get(key[2], "DNS response recorded"),
+            "Server-supplied values from a descriptive query; they are not independently verified.",
+        )
+
+
 def changes(data: Snapshot) -> Iterable[Finding]:
     """Compare consecutive imports containing a key; import order is not scan time."""
     for kind, key, _, imports, signatures, fields in comparison_groups(data):
@@ -433,6 +493,7 @@ RULES: tuple[Rule, ...] = (
     http_headers,
     nse_text,
     tls_negotiation,
+    service_responses,
     incomplete,
     duplicates,
     contradictions,

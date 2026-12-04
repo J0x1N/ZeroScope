@@ -6,12 +6,13 @@ from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
-from zeroscope.core.observations import ImportDataError, Observations
+from zeroscope.core.observations import DuplicateImportError, ImportDataError, Observations
 from zeroscope.core.provenance import service_provenance
 from zeroscope.core.workspace import WorkspaceError, inspect_workspace
 
 DATABASE = Path(".zeroscope") / "zeroscope.sqlite3"
 MAX_INPUT_SIZE = 50 * 1024 * 1024
+SERVICE_KINDS = frozenset({"greeting", "smb", "dns", "ldap"})
 
 SCHEMA = (
     """CREATE TABLE imports (
@@ -101,7 +102,7 @@ def save_import(
                 (kind, digest, context),
             ).fetchone()
             if duplicate:
-                raise ImportDataError(f"Duplicate import (existing import #{duplicate[0]}).")
+                raise DuplicateImportError(duplicate[0])
             if kind == "nmap":
                 connection.execute(
                     "CREATE TABLE IF NOT EXISTS nmap_service_metadata ("
@@ -119,6 +120,13 @@ def save_import(
                     "id INTEGER PRIMARY KEY, import_id INTEGER NOT NULL REFERENCES imports(id), "
                     "target TEXT NOT NULL, port INTEGER NOT NULL, protocol TEXT NOT NULL, "
                     "cipher TEXT NOT NULL, certificate_sha256 TEXT NOT NULL)"
+                )
+            if kind in SERVICE_KINDS:
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS service_observations ("
+                    "id INTEGER PRIMARY KEY, import_id INTEGER NOT NULL REFERENCES imports(id), "
+                    "target TEXT NOT NULL, port INTEGER NOT NULL, transport TEXT NOT NULL, "
+                    "probe TEXT NOT NULL, name TEXT NOT NULL, value TEXT NOT NULL)"
                 )
             cursor = connection.execute(
                 "INSERT INTO imports(kind, source_path, sha256, context, imported_at, original)"
@@ -150,6 +158,25 @@ def save_import(
                         item.protocol,
                         item.cipher,
                         item.certificate_sha256,
+                    ),
+                )
+            for service in observations.services:
+                if kind not in SERVICE_KINDS:
+                    raise ImportDataError("Service observations require a service query import.")
+                connection.executemany(
+                    "INSERT INTO service_observations(import_id, target, port, transport, probe,"
+                    " name, value) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        (
+                            import_id,
+                            service.target,
+                            service.port,
+                            service.transport,
+                            service.probe,
+                            name,
+                            value,
+                        )
+                        for name, value in service.attributes
                     ),
                 )
             for host in observations.hosts:

@@ -180,6 +180,29 @@ def report(root: Path, target: str | None = None, language: str = "es") -> str:
                 ),
             ),
         )
+    if view.data["responses"]:
+        sections.insert(
+            1,
+            (
+                "Respuestas de consultas (sin verificar)"
+                if es
+                else "Service query responses (not verified)",
+                _table(
+                    ["Target", "Port", "Query", "Attribute", "Value", "Import"],
+                    [
+                        [
+                            r["target"],
+                            r["port"],
+                            r["probe"],
+                            r["name"],
+                            r["value"],
+                            r["import_id"],
+                        ]
+                        for r in view.data["responses"]
+                    ],
+                ),
+            ),
+        )
     body = f"# {title}: {md(scope)}\n\n{summary}\n\n"
     body += ("Estado del análisis: " if es else "Analysis freshness: ") + md(view.freshness) + "\n"
     body += (

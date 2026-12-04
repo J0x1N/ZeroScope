@@ -10,7 +10,7 @@ import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 
-from zeroscope.core.observations import Observations, TLSObservation
+from zeroscope.core.observations import DuplicateImportError, Observations, TLSObservation
 from zeroscope.execution.nmap import ExecutionError, plan
 from zeroscope.reporting.audit import digest, record_event, source_snapshot
 from zeroscope.storage.database import save_import, workspace_root
@@ -60,6 +60,7 @@ def run(root: Path, target: str, port: int, *, authorized: bool = False) -> dict
         raise ExecutionError(f"Cannot initialize audit; TLS was not started: {exc}") from exc
     started = time.monotonic()
     status, error, files, identifier, metadata = "completed", None, [], None, {}
+    import_status = None
     try:
         address = ipaddress.ip_address(target)
         family = socket.AF_INET if address.version == 4 else socket.AF_INET6
@@ -90,16 +91,20 @@ def run(root: Path, target: str, port: int, *, authorized: bool = False) -> dict
             "certificate_verification": False,
         }
         context_key = json.dumps(metadata, sort_keys=True, separators=(",", ":"))
-        identifier = save_import(
-            root,
-            "tls",
-            path,
-            certificate,
-            context_key,
-            Observations(
-                tls=[TLSObservation(target, port, protocol, cipher_name, certificate_hash)]
-            ),
-        )
+        try:
+            identifier = save_import(
+                root,
+                "tls",
+                path,
+                certificate,
+                context_key,
+                Observations(
+                    tls=[TLSObservation(target, port, protocol, cipher_name, certificate_hash)]
+                ),
+            )
+            import_status = "imported"
+        except DuplicateImportError as exc:
+            identifier, import_status = exc.existing_id, "duplicate"
     except KeyboardInterrupt:
         status, error = "interrupted", "TLS handshake interrupted."
     except TimeoutError:
@@ -118,6 +123,7 @@ def run(root: Path, target: str, port: int, *, authorized: bool = False) -> dict
                 "stderr": error or "",
                 "generated_files": files,
                 "import_id": identifier,
+                "import_status": import_status,
                 "result": metadata,
                 "error": error,
             },
@@ -128,4 +134,4 @@ def run(root: Path, target: str, port: int, *, authorized: bool = False) -> dict
         failure = ExecutionError(error)
         failure.status = status
         raise failure
-    return {"import_id": identifier, **metadata, "files": files}
+    return {"import_id": identifier, "import_status": import_status, **metadata, "files": files}

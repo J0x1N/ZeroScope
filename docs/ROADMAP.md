@@ -58,17 +58,21 @@
   are installation-dependent and include components with additional classifications. A future
   profile requires a reviewed, reproducible component set and explicit authorization.
 
-## Phases 6.3–6.6: unified descriptive enumeration (in progress)
+## Phases 6.3–6.6: unified descriptive enumeration (first functional version)
 
-- Add explicit-origin curl HEAD and optional bounded Gobuster HEAD path enumeration; no redirects.
-- Add a separately authorized TLS handshake and certificate evidence, without asserting trust.
-- Unify optional stages with Nmap, analysis, dashboard and audit; preserve partial results.
-- DNS remains disabled until the queried name, resolver and recursive behavior can be bounded
-  and audited; other protocol adapters also remain pending. New integrations
-  have only been exercised with simulated processes and connections and need authorized lab tests.
+- One-command `scan` with automatic workspace, two confirmations, follow-ups chosen from open
+  ports, partial-result handling, analysis, dashboard and audit.
+- curl `HEAD`/`GET`/`robots.txt`/`OPTIONS`, bounded configurable Gobuster, TLS handshake, passive
+  greeting, SMB2 negotiation, DNS (dig) and LDAP rootDSE (ldapsearch).
+- Fixes from Kali testing: audit completion with confirmation prompts; Gobuster 3.8.2 version
+  detection and output format.
+- Loopback lab test in `scripts/lab/`. Validation of the new integrations on Kali is pending.
 
-## Later phases
+## Pending
+
+- Review of `-sV` and NSE; UDP, SNMP, SMB share listing, NFS/RPC and virtual-host options remain
+  disabled or unimplemented (see [OSCP+ compliance](OSCP_COMPLIANCE.md#excluded-and-disabled)).
+- Full audit of the project and redesign of output and presentation.
 
 Further capabilities require explicit authorization and must account for the applicable rules.
-
 OSCP+ compliance and specific approval of ZeroScope remain unconfirmed.
