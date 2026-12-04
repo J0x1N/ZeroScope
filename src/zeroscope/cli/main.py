@@ -1,6 +1,8 @@
 """The ZeroScope command-line entry point."""
 
 import json
+import shutil
+import ssl
 import time
 import uuid
 from datetime import UTC, datetime
@@ -16,6 +18,8 @@ from rich.text import Text
 from zeroscope.core.observations import ImportDataError
 from zeroscope.core.workspace import WorkspaceError, init_workspace, inspect_workspace
 from zeroscope.execution import nmap as nmap_execution
+from zeroscope.execution import tls as tls_execution
+from zeroscope.execution import web as web_execution
 from zeroscope.findings.engine import analyze as analyze_findings
 from zeroscope.findings.engine import evidence_metadata, read_findings, review
 from zeroscope.parsers import curl, gobuster, nmap
@@ -162,6 +166,182 @@ def doctor(workspace: WorkspaceOption = Path(".")) -> None:
     except (WorkspaceError, ImportDataError, nmap_execution.ExecutionError) as exc:
         _show_error(exc)
     console.print(Text(safe(tool_version)))
+    for tool in ("curl", "gobuster"):
+        path = shutil.which(tool)
+        console.print(Text(safe(f"{tool}: {path or 'not available (optional)'}")))
+    console.print(Text(safe(f"TLS: Python ssl; {ssl.OPENSSL_VERSION}")))
+    console.print("Optional external-tool versions are checked and audited when selected.")
+
+
+def _web_preview(target: str, url: str, wordlist: Path | None) -> tuple[str, bytes | None]:
+    origin = web_execution.endpoint(target, url)
+    words = web_execution.read_wordlist(wordlist) if wordlist else None
+    console.print(Text(safe(f"Authorized web origin: {origin}; redirects will not be followed.")))
+    console.print(
+        Text(safe("Planned: curl " + " ".join(web_execution.plan("curl", "headers", origin))))
+    )
+    if words is not None:
+        console.print(
+            Text(safe(f"Gobuster: HEAD requests, 2 workers, {len(words.splitlines())} entries."))
+        )
+        console.print(
+            Text(
+                safe(
+                    "Planned: gobuster "
+                    + " ".join(
+                        web_execution.plan(
+                            "gobuster", "directories", origin, Path("<validated-wordlist>")
+                        )
+                    )
+                )
+            )
+        )
+    return origin, words
+
+
+def _web_operations(
+    root: Path, target: str, origin: str, words: bytes | None
+) -> tuple[list[int], list[str]]:
+    imports, errors = [], []
+    operations = [("curl", "headers")] + ([("gobuster", "directories")] if words else [])
+    for tool, operation in operations:
+        try:
+            console.print(f"Checking {tool} version...")
+            version_result = web_execution.run(root, target, tool, "version")
+            if version_result.return_code != 0 or not version_result.stdout:
+                raise nmap_execution.ExecutionError(f"Cannot determine {tool} version.")
+            version = version_result.stdout.decode("utf-8", errors="replace").splitlines()[0]
+            console.print(Text(safe(f"Running {tool} {operation} on {origin}...")))
+            result = web_execution.run(
+                root,
+                target,
+                tool,
+                operation,
+                url=origin,
+                words=words if tool == "gobuster" else None,
+                tool_version=version,
+                authorized=True,
+            )
+            for item in result.files:
+                console.print(
+                    Text(safe(f"{item['type']}: {item['path']} SHA-256 {item['sha256']}"))
+                )
+            identifier = web_execution.import_result(root, tool, origin, result)
+            if identifier is not None:
+                imports.append(identifier)
+                console.print(f"{tool} import #{identifier} saved.")
+            else:
+                console.print(f"{tool}: no matching resources; output retained.")
+        except (nmap_execution.ExecutionError, WorkspaceError, ImportDataError, OSError) as exc:
+            if getattr(exc, "status", None) == "interrupted":
+                raise
+            errors.append(f"{tool}: {exc}")
+            error_console.print(Text.assemble(("Warning: ", "yellow"), safe(errors[-1])))
+    return imports, errors
+
+
+def _tls_operation(root: Path, target: str, port: int) -> tuple[list[int], list[str]]:
+    try:
+        console.print(
+            f"Running TLS handshake on {safe(target)}:{port}; certificate trust is not verified."
+        )
+        result = tls_execution.run(root, target, port, authorized=True)
+        console.print(
+            Text(
+                safe(
+                    f"TLS {result['protocol']} / {result['cipher']}; "
+                    f"certificate SHA-256 {result['certificate_sha256']}; "
+                    f"import #{result['import_id']}"
+                )
+            )
+        )
+        for item in result["files"]:
+            console.print(Text(safe(f"{item['type']}: {item['path']} SHA-256 {item['sha256']}")))
+        return [result["import_id"]], []
+    except (nmap_execution.ExecutionError, WorkspaceError, ImportDataError, OSError) as exc:
+        if getattr(exc, "status", None) == "interrupted":
+            raise
+        message = f"TLS: {exc}"
+        error_console.print(Text.assemble(("Warning: ", "yellow"), safe(message)))
+        return [], [message]
+
+
+def _additional_operations(
+    root: Path, target: str, origin: str | None, words: bytes | None, tls_port: int | None
+) -> tuple[list[int], list[str]]:
+    imports, errors = [], []
+    if origin:
+        added, failed = _web_operations(root, target, origin, words)
+        imports.extend(added)
+        errors.extend(failed)
+    if tls_port is not None:
+        added, failed = _tls_operation(root, target, tls_port)
+        imports.extend(added)
+        errors.extend(failed)
+    return imports, errors
+
+
+@app.command("tls")
+def tls_command(
+    target: Annotated[str, typer.Argument(help="One authorized IP address.")],
+    port: Annotated[int, typer.Option("--port", min=1, max=65535, help="Authorized TLS port.")],
+    workspace: WorkspaceOption = Path("."),
+    dry_run: Annotated[bool, typer.Option("--dry-run")] = False,
+) -> None:
+    """Record one descriptive TLS handshake without validating certificate trust."""
+    try:
+        selected, port = tls_execution.validate(target, port)
+        console.print(
+            Text(safe(f"Authorized TLS scope: {selected}:{port}; certificate trust not verified."))
+        )
+        if dry_run:
+            console.print("Dry run: no connection made.")
+            return
+        if not typer.confirm(
+            "Do you explicitly authorize a TLS handshake to the displayed address?"
+        ):
+            console.print("TLS query cancelled.")
+            return
+        root = workspace_root(workspace)
+        imports, errors = _tls_operation(root, selected, port)
+        if imports:
+            analyze_findings(root)
+            console.print("Analysis updated.")
+            show_dashboard(console, read_view(root, selected))
+        if errors:
+            raise typer.Exit(code=1)
+    except (WorkspaceError, ImportDataError, nmap_execution.ExecutionError, OSError) as exc:
+        _show_error(exc)
+
+
+@app.command("web")
+def web_command(
+    target: Annotated[str, typer.Argument(help="One authorized IP address.")],
+    url: Annotated[str, typer.Option("--url", help="HTTP(S) origin on the same IP.")],
+    workspace: WorkspaceOption = Path("."),
+    wordlist: Annotated[Path | None, typer.Option("--wordlist")] = None,
+    dry_run: Annotated[bool, typer.Option("--dry-run")] = False,
+) -> None:
+    """Query headers and optionally enumerate paths on one confirmed origin."""
+    try:
+        selected = nmap_execution.plan(target)
+        origin, words = _web_preview(selected.target, url, wordlist)
+        if dry_run:
+            console.print("Dry run: no tool executed and no network traffic generated.")
+            return
+        if not typer.confirm("Do you explicitly authorize requests to the displayed origin?"):
+            console.print("Web enumeration cancelled.")
+            return
+        root = workspace_root(workspace)
+        imports, errors = _web_operations(root, selected.target, origin, words)
+        if imports:
+            analyze_findings(root)
+            console.print(f"Analysis updated; {len(imports)} web imports saved.")
+            show_dashboard(console, read_view(root, selected.target))
+        if errors:
+            raise typer.Exit(code=1)
+    except (WorkspaceError, ImportDataError, nmap_execution.ExecutionError, OSError) as exc:
+        _show_error(exc)
 
 
 @app.command()
@@ -177,6 +357,16 @@ def scan(
     create_workspace: Annotated[
         bool, typer.Option("--create-workspace", help="Initialize a missing workspace.")
     ] = False,
+    web_url: Annotated[
+        str | None, typer.Option("--web-url", help="Authorized HTTP(S) origin on target.")
+    ] = None,
+    wordlist: Annotated[
+        Path | None, typer.Option("--wordlist", help="Bounded web path wordlist.")
+    ] = None,
+    tls_port: Annotated[
+        int | None,
+        typer.Option("--tls-port", min=1, max=65535, help="Authorized TLS handshake port."),
+    ] = None,
 ) -> None:
     """Inventory a single authorized IP using a fixed Nmap TCP profile."""
     try:
@@ -189,6 +379,24 @@ def scan(
     console.print("Planned dependency check: nmap --version")
     console.print(Text(safe("Planned command: nmap " + " ".join(selected.arguments))))
     console.print("Service names are port-based guesses; no NSE or version probes are run.")
+    origin, words = None, None
+    try:
+        if wordlist and not web_url:
+            raise nmap_execution.ExecutionError("--wordlist requires --web-url.")
+        if web_url:
+            origin, words = _web_preview(selected.target, web_url, wordlist)
+        if tls_port is not None:
+            tls_execution.validate(selected.target, tls_port)
+            console.print(
+                Text(
+                    safe(
+                        f"Planned TLS handshake: {selected.target}:{tls_port}; "
+                        "certificate trust will not be verified."
+                    )
+                )
+            )
+    except nmap_execution.ExecutionError as exc:
+        _show_error(exc)
     if dry_run:
         console.print("Dry run: no tool executed and no network traffic generated.")
         return
@@ -196,8 +404,9 @@ def scan(
         console.print("Scan cancelled.")
         return
     scan_started = None
+    root = workspace.expanduser().resolve()
+    nmap_error = None
     try:
-        root = workspace.expanduser().resolve()
         if create_workspace and not (root / ".zeroscope" / "workspace.json").exists():
             event_id = uuid.uuid4().hex
             record_event(
@@ -244,7 +453,24 @@ def scan(
             console.print(
                 f"Scan stopped or failed; elapsed {time.monotonic() - scan_started:.1f}s."
             )
-        _show_error(exc)
+        if (not origin and tls_port is None) or getattr(exc, "status", None) == "interrupted":
+            _show_error(exc)
+        nmap_error = exc
+        error_console.print(Text.assemble(("Warning: Nmap failed: ", "yellow"), safe(exc)))
+    if nmap_error is not None:
+        try:
+            root = workspace_root(root)
+        except WorkspaceError as exc:
+            _show_error(exc)
+        try:
+            imports, errors = _additional_operations(root, selected.target, origin, words, tls_port)
+            if imports:
+                analyze_findings(root)
+                console.print(f"Analysis updated; {len(imports)} additional imports saved.")
+                show_dashboard(console, read_view(root, selected.target))
+        except (nmap_execution.ExecutionError, ImportDataError, OSError) as exc:
+            _show_error(exc)
+        raise typer.Exit(code=1)
     console.print(
         Text(safe(f"Import #{import_id} saved; SHA-256 {nmap_execution.digest(result.stdout)}"))
     )
@@ -265,10 +491,25 @@ def scan(
         )
     if len(ports) > 50:
         console.print(f"{len(ports) - 50} additional observations are available in the workspace.")
-    console.print(
-        "Run 'zeroscope target show' for stored records and 'zeroscope analyze' "
-        "to update observations."
-    )
+    if origin or tls_port is not None:
+        try:
+            web_imports, errors = _additional_operations(
+                root, selected.target, origin, words, tls_port
+            )
+            analyze_findings(root)
+        except (nmap_execution.ExecutionError, ImportDataError, OSError) as exc:
+            _show_error(exc)
+        console.print(f"Analysis updated; {len(web_imports)} additional imports saved.")
+        show_dashboard(console, read_view(root, selected.target))
+        if errors:
+            raise typer.Exit(code=1)
+    else:
+        try:
+            analyze_findings(root)
+            console.print("Analysis updated.")
+            show_dashboard(console, read_view(root, selected.target))
+        except (ImportDataError, OSError) as exc:
+            _show_error(exc)
 
 
 @audit_app.callback()

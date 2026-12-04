@@ -5,8 +5,8 @@
 ZeroScope is a local-first foundation for organizing security assessment work. The current
 release imports previously collected local Nmap XML, Gobuster text, and HTTP responses into
 workspace-local SQLite storage and organizes those records using deterministic descriptive rules.
-Rich dashboards present the locally stored results. An explicitly confirmed, fixed Nmap profile
-can inventory TCP ports on one authorized IP. ZeroScope does not perform exploitation, automated
+Rich dashboards present the locally stored results. Explicitly confirmed, fixed profiles can
+inventory TCP ports and query HTTP(S) or TLS on one authorized IP. ZeroScope does not perform exploitation, automated
 vulnerability detection, credential attacks, or AI/API integration.
 
 > **OSCP+ compliance is not confirmed.** The user reports an OffSec response dated 3 December
@@ -75,11 +75,14 @@ zeroscope scan 192.0.2.10 --profile tcp-basic -w /path/to/workspace
 zeroscope scan 192.0.2.10 --profile tcp-common -w /path/to/workspace
 zeroscope scan 192.0.2.10 --profile tcp-full -w /path/to/workspace
 zeroscope scan 192.0.2.10 --create-workspace -w /path/to/new-workspace
+zeroscope scan 192.0.2.10 --web-url http://192.0.2.10:8080 --wordlist ./paths.txt --tls-port 443 -w /path/to/workspace
+zeroscope web 192.0.2.10 --url http://192.0.2.10:8080 --wordlist ./paths.txt -w /path/to/workspace
+zeroscope tls 192.0.2.10 --port 443 -w /path/to/workspace
 ```
 
 `scan` accepts one literal IPv4 or IPv6 address, not names, CIDR ranges, address lists or
 zone identifiers. It displays the scope and command and asks for confirmation before starting
-Nmap. The fixed profiles all use `-n -Pn --disable-arp-ping -sT` and XML output (plus `-6` for
+Nmap. The fixed profiles all use `-n -Pn --disable-arp-ping -sT --max-parallelism 8` and XML output (plus `-6` for
 IPv6); they use TCP connect scanning without NSE, UDP, OS detection or active version probing:
 
 | Profile | Fixed port selection | Timeout |
@@ -120,14 +123,40 @@ the ZeroScope invocation when an existing workspace is supplied. `doctor` querie
 Nmap version and requires an existing workspace so that query can be audited. A scan has a
 profile-specific timeout shown above; Nmap's version query has a 10-second timeout. Nmap must be on PATH.
 
+Optional `--web-url` adds a `curl` HEAD request to the explicitly displayed HTTP(S) origin. The
+origin must contain the same literal IP as the authorized target, without credentials, paths,
+queries or fragments. Redirects are recorded but never followed, and proxy environment variables
+are ignored. `--wordlist` adds Gobuster HEAD requests to that origin with two workers, 100 ms
+delay, a 10-second per-request timeout and a 600-second operation timeout. The ASCII wordlist must
+contain 1–1,000 safe relative path entries and be at most 256 KiB; ZeroScope stores a normalized
+copy and its SHA-256. Requests are sequential across tools. HEAD is intended to be read-only, but
+servers can implement it incorrectly; review the target and wordlist before authorizing requests.
+`curl` and Gobuster must be installed on PATH; their local versions and exact argument vectors are
+audited. HTTPS requests use normal certificate validation and may fail for untrusted certificates.
+Servers can return sensitive headers such as session cookies even to a HEAD request; original
+output and private audit records are retained unredacted, so protect the workspace and review
+any export before sharing.
+
+Optional `--tls-port` adds one Python SSL handshake to the same IP and port. It records the
+negotiated protocol, cipher and SHA-256 of the server-provided DER certificate. **Certificate
+trust and hostname are not verified**; this is descriptive inventory, not a secure connection or
+a vulnerability assessment. No client certificate, credentials, application request or SNI name
+is sent. TCP connection and TLS handshake each have a 10-second timeout. The certificate bytes
+are stored as original evidence; TLS observations appear in the target view, dashboard and reports.
+The standalone `web` and `tls` commands provide the same confirmation and `--dry-run` behavior.
+An optional stage failure produces a nonzero exit code while preserving successful earlier imports;
+timeouts and interruptions preserve available process output. DNS and other protocol adapters
+remain disabled pending a reviewed scope-safe design. All new stages require validation in an
+authorized Kali lab; no external scans were performed during development.
+
 The engine writes a private audit start event before each Nmap process, then records exact
 arguments, return code, output and evidence hashes. Original stdout and stderr bytes are stored
 in the workspace `evidence/` directory, including partial output from timeouts and interruptions
 when available. Successful in-scope XML is imported into SQLite using the existing parser.
 Incomplete, failed, out-of-scope or unexpected NSE results are retained as evidence but not
 imported. Private audit archives include and verify the external output files. A recording
-failure after Nmap has started is reported and may leave an incomplete event. Re-run `analyze`
-to refresh observations after a successful import.
+failure after Nmap has started is reported and may leave an incomplete event. Successful `scan`,
+`web` and `tls` commands update analysis automatically; run `analyze` after manual imports.
 
 The path is optional and defaults to the current directory. Initialization creates
 `.zeroscope/workspace.json` and the `results/`, `evidence/`, and `reports/` directories.

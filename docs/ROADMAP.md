@@ -58,6 +58,15 @@
   are installation-dependent and include components with additional classifications. A future
   profile requires a reviewed, reproducible component set and explicit authorization.
 
+## Phases 6.3–6.6: unified descriptive enumeration (in progress)
+
+- Add explicit-origin curl HEAD and optional bounded Gobuster HEAD path enumeration; no redirects.
+- Add a separately authorized TLS handshake and certificate evidence, without asserting trust.
+- Unify optional stages with Nmap, analysis, dashboard and audit; preserve partial results.
+- DNS remains disabled until the queried name, resolver and recursive behavior can be bounded
+  and audited; other protocol adapters also remain pending. New integrations
+  have only been exercised with simulated processes and connections and need authorized lab tests.
+
 ## Later phases
 
 Further capabilities require explicit authorization and must account for the applicable rules.

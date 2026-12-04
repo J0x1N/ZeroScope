@@ -18,14 +18,18 @@ The exam guide currently asks for scripts and PoCs as text inside the submitted 
 ZIP is a working audit artifact and is not itself the specified exam submission format.
 
 The current phase can run a confirmed TCP connect inventory against one explicitly authorized
-IP using a fixed Nmap profile. It also imports, stores and displays locally collected data.
+IP using a fixed Nmap profile, optional HTTP(S) HEAD requests and a TLS handshake. It also imports,
+stores and displays locally collected data.
 The dashboard and target views only present that local data. Deterministic rules
 organize and compare imported facts and do not assign
 vulnerability severity or provide attack guidance. It does not scan subnets, execute
-other enumeration tools, exploit targets, detect
+unconfigured enumeration tools, exploit targets, detect
 vulnerabilities automatically, search CVEs, recommend exploits, attack credentials, integrate
 AI or external APIs. It does not enable NSE or active service-version probes in the Nmap profile;
 service names are port-based labels. Previously imported NSE output remains unclassified text.
+Gobuster requests use a bounded user-supplied wordlist; redirects are not followed. TLS certificate
+trust is not verified, and its metadata is descriptive only. DNS and other protocol adapters are
+not enabled. Requests may still cause state changes on servers that do not honor HEAD semantics.
 Compact highlights are descriptive and do not recommend attacks.
 These technical limitations alone do not establish exam compliance.
 

@@ -84,6 +84,19 @@ def snapshot(connection: sqlite3.Connection) -> Snapshot:
             "http_headers",
         ),
     }
+    has_tls = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tls_observations'"
+    ).fetchone()
+    data["tls"] = (
+        _rows(
+            connection,
+            "SELECT id, import_id, target, port, protocol, cipher,"
+            " certificate_sha256 FROM tls_observations ORDER BY id",
+            "tls_observations",
+        )
+        if has_tls
+        else []
+    )
     has_metadata = connection.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'nmap_service_metadata'"
     ).fetchone()

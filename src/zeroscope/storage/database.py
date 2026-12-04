@@ -113,6 +113,13 @@ def save_import(
                     "import_id INTEGER PRIMARY KEY REFERENCES imports(id), "
                     "reported_version TEXT, reported_arguments TEXT)"
                 )
+            if kind == "tls":
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS tls_observations ("
+                    "id INTEGER PRIMARY KEY, import_id INTEGER NOT NULL REFERENCES imports(id), "
+                    "target TEXT NOT NULL, port INTEGER NOT NULL, protocol TEXT NOT NULL, "
+                    "cipher TEXT NOT NULL, certificate_sha256 TEXT NOT NULL)"
+                )
             cursor = connection.execute(
                 "INSERT INTO imports(kind, source_path, sha256, context, imported_at, original)"
                 " VALUES (?, ?, ?, ?, ?, ?)",
@@ -129,6 +136,21 @@ def save_import(
                     " reported_arguments)"
                     " VALUES (?, ?, ?)",
                     (import_id, observations.source_tool_version, observations.source_arguments),
+                )
+            for item in observations.tls:
+                if kind != "tls":
+                    raise ImportDataError("TLS observations require a TLS import.")
+                connection.execute(
+                    "INSERT INTO tls_observations(import_id, target, port, protocol, cipher,"
+                    " certificate_sha256) VALUES (?, ?, ?, ?, ?, ?)",
+                    (
+                        import_id,
+                        item.target,
+                        item.port,
+                        item.protocol,
+                        item.cipher,
+                        item.certificate_sha256,
+                    ),
                 )
             for host in observations.hosts:
                 host_id = connection.execute(

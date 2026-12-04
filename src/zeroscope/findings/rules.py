@@ -382,6 +382,20 @@ def contradictions(data: Snapshot) -> Iterable[Finding]:
             )
 
 
+def tls_negotiation(data: Snapshot) -> Iterable[Finding]:
+    """Record negotiated TLS parameters without judging their security."""
+    for key, rows in grouped(data.get("tls", []), ("target", "port")).items():
+        yield make(
+            "tls_negotiation",
+            key,
+            rows,
+            "observed",
+            "TLS negotiation observed",
+            "Protocol, cipher and certificate hash were recorded; "
+            "certificate trust was not checked.",
+        )
+
+
 def changes(data: Snapshot) -> Iterable[Finding]:
     """Compare consecutive imports containing a key; import order is not scan time."""
     for kind, key, _, imports, signatures, fields in comparison_groups(data):
@@ -418,6 +432,7 @@ RULES: tuple[Rule, ...] = (
     redirects,
     http_headers,
     nse_text,
+    tls_negotiation,
     incomplete,
     duplicates,
     contradictions,

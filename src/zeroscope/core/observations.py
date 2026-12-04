@@ -38,11 +38,21 @@ class WebResource:
 
 
 @dataclass
+class TLSObservation:
+    target: str
+    port: int
+    protocol: str
+    cipher: str
+    certificate_sha256: str
+
+
+@dataclass
 class Observations:
     hosts: list[Host] = field(default_factory=list)
     resources: list[WebResource] = field(default_factory=list)
     source_tool_version: str | None = None
     source_arguments: str | None = None
+    tls: list[TLSObservation] = field(default_factory=list)
 
 
 class ImportDataError(ValueError):

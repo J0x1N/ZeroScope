@@ -10,7 +10,7 @@ STATUS = re.compile(rb"HTTP/(?:1\.[01]|2|3)(?:\.[0-9]+)?[ \t]+([1-5][0-9]{2})(?:
 HEADER = re.compile(rb"([!#$%&'*+.^_`|~0-9A-Za-z-]+):[ \t]*(.*)")
 
 
-def parse(data: bytes, url: str | None = None) -> Observations:
+def parse(data: bytes, url: str | None = None, *, headers_only: bool = False) -> Observations:
     if url is not None:
         validate_url(url, allow_query=True)
     observations = Observations()
@@ -43,7 +43,13 @@ def parse(data: bytes, url: str | None = None) -> Observations:
         encodings = [
             v for k, v in headers if k.lower() in ("transfer-encoding", "content-encoding")
         ]
-        if lengths and not chained and not encodings and status not in (204, 304):
+        if (
+            lengths
+            and not chained
+            and not encodings
+            and status not in (204, 304)
+            and not headers_only
+        ):
             if len(set(lengths)) != 1 or not lengths[0].isdigit():
                 raise ImportDataError("Invalid or conflicting Content-Length headers.")
             if len(body) < int(lengths[0]):
@@ -53,11 +59,11 @@ def parse(data: bytes, url: str | None = None) -> Observations:
                 url=url,
                 path=None,
                 status=status,
-                size=None if chained else len(body),
+                size=None if chained or headers_only else len(body),
                 redirect=location,
                 content_type=content_type,
                 headers=headers,
-                body=b"" if chained else body,
+                body=None if headers_only else b"" if chained else body,
             )
         )
         if not chained:

@@ -159,6 +159,27 @@ def report(root: Path, target: str | None = None, language: str = "es") -> str:
             _table(["Import", "Type", "UTC", "SHA-256", "Integrity"], imports),
         ),
     ]
+    if view.data["tls"]:
+        sections.insert(
+            1,
+            (
+                "TLS (certificado no verificado)" if es else "TLS (certificate trust not verified)",
+                _table(
+                    ["Target", "Port", "Protocol", "Cipher", "Certificate SHA-256", "Import"],
+                    [
+                        [
+                            r["target"],
+                            r["port"],
+                            r["protocol"],
+                            r["cipher"],
+                            r["certificate_sha256"],
+                            r["import_id"],
+                        ]
+                        for r in view.data["tls"]
+                    ],
+                ),
+            ),
+        )
     body = f"# {title}: {md(scope)}\n\n{summary}\n\n"
     body += ("Estado del análisis: " if es else "Analysis freshness: ") + md(view.freshness) + "\n"
     body += (

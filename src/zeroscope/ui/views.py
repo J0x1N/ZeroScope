@@ -253,6 +253,21 @@ def show_target(console: Console, view: ViewData, *, verbose: bool = False) -> N
         Text("For unmarked service names, inspect the source to determine identification method."),
         width=_width(console),
     )
+    if view.data["tls"]:
+        table(
+            console,
+            "TLS observations (certificate trust not verified)",
+            ("Port", "Protocol / cipher", "Certificate SHA-256", "Import"),
+            [
+                (
+                    str(row["port"]),
+                    f"{row['protocol']} / {row['cipher']}",
+                    row["certificate_sha256"],
+                    f"#{row['import_id']}",
+                )
+                for row in view.data["tls"]
+            ],
+        )
     resources = _resource_groups(view)
     table(
         console,
@@ -304,10 +319,13 @@ def _record_text(record: dict) -> str:
     fields = (
         "protocol",
         "number",
+        "port",
         "state",
         "service",
         "product",
         "version",
+        "cipher",
+        "certificate_sha256",
         "name",
         "output",
         "url",
@@ -325,6 +343,11 @@ def _record_text(record: dict) -> str:
 def _record_brief(record: dict) -> str:
     if record.get("table") == "scripts":
         return f"{record.get('name', '')}: {record.get('output', '')}"
+    if record.get("table") == "tls_observations":
+        return (
+            f"TCP/{record.get('port')}: {record.get('protocol')} / {record.get('cipher')}; "
+            "certificate trust not verified"
+        )
     if record.get("protocol") and record.get("number") is not None:
         parts = [
             f"{record['protocol']}/{record['number']}",
@@ -344,7 +367,7 @@ def _record_brief(record: dict) -> str:
 
 def show_target_details(console: Console, view: ViewData) -> None:
     rows = []
-    for kind in ("hosts", "ports", "hostnames", "scripts", "resources", "headers"):
+    for kind in ("hosts", "ports", "hostnames", "scripts", "resources", "headers", "tls"):
         for record in view.data[kind]:
             rows.append(
                 (f"{kind} #{record['id']}", _record_text(record), f"#{record['import_id']}")

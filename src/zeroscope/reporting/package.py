@@ -44,7 +44,7 @@ def export_package(root: Path, output: Path, private: bool = False) -> None:
     if private:
         evidence_root = (root / "evidence").resolve()
         for event in events:
-            if event.get("tool") != "nmap":
+            if event.get("tool") not in {"nmap", "curl", "gobuster", "python-ssl"}:
                 continue
             for entry in event.get("generated_files", []):
                 path = Path(entry["path"])

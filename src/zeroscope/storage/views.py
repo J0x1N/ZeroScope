@@ -35,7 +35,8 @@ def read_view(root: Path, target: str | None = None) -> ViewData:
     selected = target_key(target) if target is not None else None
     db = root / DATABASE
     empty = {
-        name: [] for name in ("hosts", "ports", "hostnames", "scripts", "resources", "headers")
+        name: []
+        for name in ("hosts", "ports", "hostnames", "scripts", "resources", "headers", "tls")
     }
     if not db.exists():
         return ViewData(root, selected, set(), empty, [], [], None, "No imports")
@@ -86,7 +87,7 @@ def read_view(root: Path, target: str | None = None) -> ViewData:
         )
     known = {
         target_key(row["target"])
-        for kind in ("hosts", "resources")
+        for kind in ("hosts", "resources", "tls")
         for row in data[kind]
         if row["target"]
     }
@@ -118,7 +119,7 @@ def latest_ports(rows: list[dict]) -> list[dict]:
 def summary(view: ViewData) -> dict[str, int]:
     ports = latest_ports(view.data["ports"])
     resources = {(row["target"], row["resource_key"]) for row in view.data["resources"]}
-    return {
+    result = {
         "Targets": len(view.known_targets)
         if view.target is None
         else int(view.target in view.known_targets),
@@ -129,3 +130,6 @@ def summary(view: ViewData) -> dict[str, int]:
         "Pending review": sum(row["review_state"] == "unreviewed" for row in view.findings),
         "Reviewed": sum(row["review_state"] == "reviewed" for row in view.findings),
     }
+    if view.data["tls"]:
+        result["TLS observations"] = len(view.data["tls"])
+    return result

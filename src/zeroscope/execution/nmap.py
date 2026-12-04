@@ -82,6 +82,8 @@ def plan(target: str, profile: str = PROFILE) -> Plan:
             "-Pn",
             "--disable-arp-ping",
             "-sT",
+            "--max-parallelism",
+            "8",
             *PROFILES[profile][0],
             "-oX",
             "-",
@@ -243,7 +245,9 @@ def run_operation(
         references = "; ".join(
             f"{item['type']}: {item['path']} SHA-256 {item['sha256']}" for item in files
         )
-        raise ExecutionError(f"{failure} Evidence: {references}")
+        error = ExecutionError(f"{failure} Evidence: {references}")
+        error.status = status
+        raise error
     return Result(stdout, stderr, code, status, event_id, tuple(files))
 
 

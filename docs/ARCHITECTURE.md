@@ -81,7 +81,7 @@ Incomplete starts remain visible. Redaction cannot guarantee removal of all secr
 `execution.nmap` exposes only the local version query and the closed `tcp-basic`, `tcp-common`,
 and `tcp-full` profiles. A scan
 requires one validated literal IP and explicit CLI confirmation. The argument vector is constructed
-internally and passed without a shell. `-n -Pn --disable-arp-ping -sT` disables DNS and Nmap's
+internally and passed without a shell. `-n -Pn --disable-arp-ping -sT --max-parallelism 8` disables DNS and Nmap's
 host-discovery probes; the operating system may still use ARP/ND to reach the target. The fixed TCP
 port selections and timeouts are documented in the README. `tcp-common` uses Nmap's installed
 frequency data; the XML scaninfo is validated as 1,000 distinct ports and checked against each
@@ -95,7 +95,24 @@ records arguments, timing, version, status and return code. Timeout and interrup
 child and retain available output. An audit start failure prevents process launch; a later failure
 is surfaced. Successful XML is parsed with the existing importer only after target, protocol,
 port and absence-of-NSE checks. Private audit ZIPs verify and include external output files.
-`doctor` needs a workspace to audit its local version query. There are no other external executors.
+`doctor` needs a workspace to audit its local version query.
+
+`execution.web` has closed `curl` header and Gobuster directory operations. Each operation records
+its version and exact arguments, creates an audit start before process launch, disables proxy
+environment variables and retains stdout/stderr with hashes. Only a literal-IP HTTP(S) origin
+matching the authorized target is accepted; redirects are never followed. Gobuster uses HEAD,
+two workers, a bounded operation timeout and a validated copy of the user's bounded ASCII
+wordlist. The copy is preserved as evidence. Requests can still have effects on incorrectly
+implemented servers. Successful output uses the existing HTTP and Gobuster importers; HEAD
+responses do not assert a body length. Failures do not roll back prior imports.
+
+`execution.tls` uses Python's SSL library for a single authorized IP and port; it does not send
+client credentials or an application request. It explicitly disables certificate verification and
+SNI, and records the negotiated protocol, cipher and server-supplied DER certificate hash without
+asserting trust. The DER bytes are stored as an original evidence import. The optional
+`tls_observations` table, a descriptive finding and the target/report views expose these records;
+old SQLite workspaces without the table remain readable. Network stages run sequentially.
+DNS and other protocol adapters remain disabled; no real target was contacted during testing.
 
 ### Imported service provenance
 
