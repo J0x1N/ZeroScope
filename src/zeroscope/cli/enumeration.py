@@ -21,6 +21,7 @@ from zeroscope.execution import nmap as nmap_execution
 from zeroscope.execution import probes, protocols, selection
 from zeroscope.execution import tls as tls_execution
 from zeroscope.execution import web as web_execution
+from zeroscope.execution import wordlist as wordlists
 from zeroscope.execution.lock import execution_lock
 from zeroscope.findings.engine import analyze as analyze_findings
 from zeroscope.parsers import nmap
@@ -47,10 +48,23 @@ SelectedWorkspace = Annotated[
 ]
 DryRun = Annotated[bool, typer.Option("--dry-run", help="Preview only; no tools or traffic.")]
 Wordlist = Annotated[
-    Path | None, typer.Option("--wordlist", help="Path wordlist for Gobuster enumeration.")
+    Path | None,
+    typer.Option("--wordlist", help="Path wordlist for Gobuster; any readable file, read-only."),
 ]
 Method = Annotated[str, typer.Option("--gobuster-method", help="HEAD or GET.")]
-Threads = Annotated[int, typer.Option("--threads", min=1, max=10, help="Gobuster workers.")]
+Threads = Annotated[
+    int,
+    typer.Option("--threads", min=1, max=web_execution.MAX_THREADS, help="Gobuster workers."),
+]
+Delay = Annotated[
+    int,
+    typer.Option(
+        "--delay",
+        min=0,
+        max=web_execution.MAX_DELAY_MS,
+        help="Gobuster delay between requests per worker, in milliseconds.",
+    ),
+]
 Extensions = Annotated[
     str | None, typer.Option("--extensions", help="Up to 5 extensions, e.g. php,txt.")
 ]
@@ -62,9 +76,32 @@ ExcludeLength = Annotated[
     str | None,
     typer.Option("--exclude-length", help="Gobuster body lengths to hide (GET only)."),
 ]
+MaxRequests = Annotated[
+    int,
+    typer.Option(
+        "--max-requests",
+        min=1,
+        max=wordlists.HARD_MAX_REQUESTS,
+        help="Requests allowed per origin (entries times extensions).",
+    ),
+]
+GobusterTimeout = Annotated[
+    int | None,
+    typer.Option(
+        "--gobuster-timeout", help="Seconds allowed per Gobuster run (default: estimated)."
+    ),
+]
+StrictWordlist = Annotated[
+    bool,
+    typer.Option("--strict-wordlist", help="Fail if any wordlist entry cannot be requested."),
+]
 SkipUnsafe = Annotated[
     bool,
-    typer.Option("--skip-unsafe-words", help="Leave unsupported wordlist entries out."),
+    typer.Option(
+        "--skip-unsafe-words",
+        hidden=True,
+        help="Deprecated: unusable entries are always skipped and reported.",
+    ),
 ]
 
 
@@ -78,55 +115,73 @@ def _numbers(text: str | None, name: str) -> tuple[int, ...]:
 
 
 def _dir_inputs(
+    *,
     wordlist: Path | None,
     method: str,
     threads: int,
+    delay: int,
     extensions: str | None,
     exclude_status: str | None,
     exclude_length: str | None,
-    skip_unsafe: bool,
-) -> tuple[bytes | None, web_execution.DirOptions]:
+    max_requests: int,
+    timeout: int | None,
+    strict: bool,
+) -> tuple[wordlists.Wordlist | None, web_execution.DirOptions]:
     options = web_execution.DirOptions(
         method=method.upper(),
         threads=threads,
+        delay_ms=delay,
         extensions=tuple(item.lstrip(".") for item in extensions.split(",")) if extensions else (),
         exclude_status=_numbers(exclude_status, "--exclude-status"),
         exclude_length=_numbers(exclude_length, "--exclude-length"),
+        max_requests=max_requests,
+        time_limit=timeout,
     ).validate()
     if wordlist is None:
-        if options != web_execution.DirOptions() or skip_unsafe:
+        if options != web_execution.DirOptions() or strict:
             raise nmap_execution.ExecutionError("Gobuster options require --wordlist.")
         return None, options
-    words, skipped = web_execution.load_wordlist(wordlist, skip_unsafe=skip_unsafe)
-    if skipped:
-        say(f"Wordlist: {skipped} unsupported entries will not be requested.")
-    options.requests(words)
+    words = wordlists.prepare(wordlist, strict=strict, max_requests=max_requests)
+    for line in words.describe():
+        say(line)
+    options.requests(words.entries)
     return words, options
 
 
-def _gobuster_summary(words: bytes, options: web_execution.DirOptions) -> str:
+def _gobuster_summary(words: wordlists.Wordlist, options: web_execution.DirOptions) -> str:
     return (
-        f"Gobuster: {options.method} requests, {options.threads} workers, 100 ms delay, "
-        f"{len(words.splitlines())} entries, {options.requests(words)} requests, "
-        f"timeout {options.timeout(words)}s."
+        f"Gobuster: {options.method} requests, {options.threads} workers, "
+        f"delay {options.delay_ms} ms, {words.entries} entries, up to "
+        f"{options.requests(words.entries)} requests per origin, "
+        f"timeout {options.timeout(words.entries)}s."
     )
 
 
 def _web_preview(
-    origin: str, words: bytes | None, options: web_execution.DirOptions, get: bool
+    url: str, words: wordlists.Wordlist | None, options: web_execution.DirOptions, get: bool
 ) -> list[str]:
     """Print and return the exact explicit web operations."""
-    say(f"Authorized web origin: {origin}; redirects will not be followed.")
-    if origin.startswith("https://"):
+    say(f"Authorized web origin: {web_execution.origin_of(url)}; redirects will not be followed.")
+    base = urlsplit(url).path
+    if base:
+        say(
+            f"Base path: {base}. Wordlist entries beginning with / and entries outside it "
+            "are requested from the origin root; nothing leaves the origin."
+        )
+    if url.startswith("https://"):
         say("HTTPS certificate trust is not verified for these queries.")
     operations = ["headers"] + (["root", "robots", "options"] if get else [])
-    planned = ["curl " + " ".join(web_execution.plan("curl", item, origin)) for item in operations]
+    planned = ["curl " + " ".join(web_execution.plan("curl", item, url)) for item in operations]
     if words is not None:
         say(_gobuster_summary(words, options))
-        arguments = web_execution.plan(
-            "gobuster", "directories", origin, Path("<validated-wordlist>"), options
-        )
-        planned.append("gobuster " + " ".join(arguments))
+        groups = words.groups(url)
+        if not groups:
+            say("No wordlist entry applies to this URL.")
+        for group in groups:
+            arguments = web_execution.plan(
+                "gobuster", "directories", group.url, Path("<validated-wordlist>"), options
+            )
+            planned.append(f"gobuster ({group.count} entries) " + " ".join(arguments))
     for line in planned:
         say("Planned: " + line)
     return planned
@@ -134,17 +189,17 @@ def _web_preview(
 
 def _explicit_web(
     session: Session,
-    origin: str,
-    words: bytes | None,
+    url: str,
+    words: wordlists.Wordlist | None,
     options: web_execution.DirOptions,
     get: bool,
 ) -> None:
-    session.curl(origin, "headers")
+    session.curl(url, "headers")
     if get:
         for operation in ("root", "robots", "options"):
-            session.curl(origin, operation)
+            session.curl(url, operation)
     if words is not None:
-        session.gobuster(origin, words, options)
+        session.gobuster(url, words, options)
 
 
 def _select_workspace(option: Path | None, target: str) -> tuple[Path, bool]:
@@ -191,7 +246,8 @@ def _prepare_workspace(root: Path, exists: bool, target: str) -> Path:
     return workspace_root(root)
 
 
-def _record_authorization(root: Path, target: str, plan: list[str], granted: bool) -> None:
+def _record_authorization(root: Path, target: str, plan: list[str]) -> None:
+    """The explicit command is the authorization; record what it covers before it runs."""
     record_event(
         root,
         {
@@ -203,22 +259,10 @@ def _record_authorization(root: Path, target: str, plan: list[str], granted: boo
             "target": target,
             "workspace": str(root),
             "started_at": datetime.now(UTC).isoformat(),
-            "authorization": "confirmed" if granted else "declined",
+            "authorization": "explicit-command",
             "plan": plan,
         },
     )
-
-
-def _confirm_follow_ups() -> bool:
-    try:
-        return typer.confirm(
-            "Do you explicitly authorize these follow-up queries against the displayed address?"
-        )
-    except typer.Abort as exc:
-        # End of input is a refusal; Ctrl+C is a cancellation.
-        if isinstance(exc.__context__, EOFError):
-            return False
-        raise KeyboardInterrupt from exc
 
 
 def _show_summary(session: Session) -> None:
@@ -337,7 +381,7 @@ def _follow_ups(
     *,
     skip: frozenset[str],
     covered: frozenset[tuple[str, int]],
-    words: bytes | None,
+    words: wordlists.Wordlist | None,
     options: web_execution.DirOptions,
     domain: str | None,
 ) -> None:
@@ -351,7 +395,7 @@ def _follow_ups(
     if not steps:
         console.print("No additional descriptive queries apply to the open ports.")
         return
-    console.print("Selected follow-up queries (not yet executed):")
+    console.print("Follow-up queries selected from the open ports (closed catalogue):")
     planned = []
     for step in steps:
         lines = describe(step, session.target, domain=domain, words=words, options=options)
@@ -361,14 +405,7 @@ def _follow_ups(
         for line in lines:
             say("  " + line)
         planned.extend(lines)
-    granted = _confirm_follow_ups()
-    _record_authorization(session.root, session.target, planned, granted)
-    if not granted:
-        console.print("Follow-up queries not authorized; completed results are retained.")
-        session.records.extend(
-            Record(f"{step.kind} tcp/{step.port}", "not run", "not authorized") for step in steps
-        )
-        return
+    _record_authorization(session.root, session.target, planned)
     web_seen = False
     for step in steps:
         if session.follow_up(step, words=words, options=options, domain=domain):
@@ -414,13 +451,17 @@ def scan(
     ] = None,
     wordlist: Wordlist = None,
     gobuster_method: Method = "HEAD",
-    threads: Threads = 2,
+    threads: Threads = 10,
+    delay: Delay = 0,
     extensions: Extensions = None,
     exclude_status: ExcludeStatus = None,
     exclude_length: ExcludeLength = None,
+    max_requests: MaxRequests = wordlists.DEFAULT_MAX_REQUESTS,
+    gobuster_timeout: GobusterTimeout = None,
+    strict_wordlist: StrictWordlist = False,
     skip_unsafe_words: SkipUnsafe = False,
 ) -> None:
-    """Inventory one authorized IP, then offer descriptive queries for its open ports."""
+    """Inventory one authorized IP, then run descriptive queries on its open ports."""
     try:
         selected = nmap_execution.plan(target, profile)
         skipped = frozenset(skip or ())
@@ -439,13 +480,16 @@ def scan(
             tls_execution.validate(selected.target, tls_port)
         root, exists = _select_workspace(workspace, selected.target)
         words, options = _dir_inputs(
-            wordlist,
-            gobuster_method,
-            threads,
-            extensions,
-            exclude_status,
-            exclude_length,
-            skip_unsafe_words,
+            wordlist=wordlist,
+            method=gobuster_method,
+            threads=threads,
+            delay=delay,
+            extensions=extensions,
+            exclude_status=exclude_status,
+            exclude_length=exclude_length,
+            max_requests=max_requests,
+            timeout=gobuster_timeout,
+            strict=strict_wordlist,
         )
     except ERRORS as exc:
         show_error(exc)
@@ -470,9 +514,7 @@ def scan(
     if ports_only:
         console.print("Follow-up queries: disabled (--ports-only).")
     else:
-        console.print(
-            "Possible follow-ups on open ports only, shown exactly and confirmed separately:"
-        )
+        console.print("Follow-ups on open ports only, shown exactly before they run:")
         catalogue = {
             "web": "curl HEAD, GET /, GET /robots.txt, OPTIONS on HTTP(S) ports",
             "tls": "one TLS handshake on TLS ports",
@@ -489,12 +531,13 @@ def scan(
     if dry_run:
         console.print("Dry run: no tool executed and no network traffic generated.")
         return
-    if not typer.confirm("Do you explicitly authorize this scan of the displayed address?"):
-        console.print("Scan cancelled.")
-        return
+    console.print(
+        "Running: this command is the authorization for the plan above, "
+        "limited to the displayed address."
+    )
     try:
         root = _prepare_workspace(root, exists, selected.target)
-        _record_authorization(root, selected.target, planned, True)
+        _record_authorization(root, selected.target, planned)
     except ERRORS as exc:
         show_error(exc)
     session = Session(root, selected.target)
@@ -531,7 +574,10 @@ def scan(
 
 def web_command(
     target: TargetArgument,
-    url: Annotated[str, typer.Option("--url", help="HTTP(S) origin on the same IP.")],
+    url: Annotated[
+        str,
+        typer.Option("--url", help="HTTP(S) URL on the same IP; an optional base path is allowed."),
+    ],
     workspace: SelectedWorkspace = None,
     get: Annotated[
         bool, typer.Option("--get", help="Add GET /, GET /robots.txt and OPTIONS.")
@@ -539,32 +585,37 @@ def web_command(
     dry_run: DryRun = False,
     wordlist: Wordlist = None,
     gobuster_method: Method = "HEAD",
-    threads: Threads = 2,
+    threads: Threads = 10,
+    delay: Delay = 0,
     extensions: Extensions = None,
     exclude_status: ExcludeStatus = None,
     exclude_length: ExcludeLength = None,
+    max_requests: MaxRequests = wordlists.DEFAULT_MAX_REQUESTS,
+    gobuster_timeout: GobusterTimeout = None,
+    strict_wordlist: StrictWordlist = False,
     skip_unsafe_words: SkipUnsafe = False,
 ) -> None:
-    """Query one confirmed HTTP(S) origin and optionally enumerate paths."""
+    """Query one HTTP(S) URL of the authorized IP and optionally enumerate paths."""
     try:
         selected = nmap_execution.plan(target)
         origin = web_execution.endpoint(selected.target, url)
         words, options = _dir_inputs(
-            wordlist,
-            gobuster_method,
-            threads,
-            extensions,
-            exclude_status,
-            exclude_length,
-            skip_unsafe_words,
+            wordlist=wordlist,
+            method=gobuster_method,
+            threads=threads,
+            delay=delay,
+            extensions=extensions,
+            exclude_status=exclude_status,
+            exclude_length=exclude_length,
+            max_requests=max_requests,
+            timeout=gobuster_timeout,
+            strict=strict_wordlist,
         )
         _single(
             selected.target,
             workspace,
             dry_run,
             lambda: _web_preview(origin, words, options, get),
-            "Do you explicitly authorize requests to the displayed origin?",
-            "Web enumeration cancelled.",
             lambda session: _explicit_web(session, origin, words, options, get),
         )
     except ERRORS as exc:
@@ -576,21 +627,17 @@ def _single(
     workspace: Path | None,
     dry_run: bool,
     preview: Callable[[], list[str]],
-    prompt: str,
-    cancelled: str,
     work: Callable[[Session], object],
 ) -> None:
-    """Shared preview, confirmation, audit and analysis for one explicit query command."""
+    """Shared preview, audit and analysis for one explicit query command."""
     root, exists = _select_workspace(workspace, target)
     planned = preview()
     if dry_run:
         console.print("Dry run: no tool executed, no connection made.")
         return
-    if not typer.confirm(prompt):
-        console.print(cancelled)
-        return
+    console.print("Running: this command is the authorization for the plan above.")
     root = _prepare_workspace(root, exists, target)
-    _record_authorization(root, target, planned, True)
+    _record_authorization(root, target, planned)
     session = Session(root, target)
 
     def run() -> bool:
@@ -626,8 +673,6 @@ def tls_command(
             workspace,
             dry_run,
             preview,
-            "Do you explicitly authorize a TLS handshake to the displayed address?",
-            "TLS query cancelled.",
             lambda session: session.tls(port),
         )
     except ERRORS as exc:
@@ -645,8 +690,6 @@ def _socket_command(
             workspace,
             dry_run,
             lambda: _planned(describe(step, selected)),
-            "Do you explicitly authorize this query to the displayed address?",
-            "Query cancelled.",
             lambda session: session.probe(probe, port),
         )
     except ERRORS as exc:
@@ -691,8 +734,6 @@ def _protocol_command(
             workspace,
             dry_run,
             lambda: _planned(describe(step, selected, domain=domain)),
-            "Do you explicitly authorize these queries to the displayed address?",
-            "Query cancelled.",
             lambda session: session.query(protocol, port, domain=domain),
         )
     except ERRORS as exc:

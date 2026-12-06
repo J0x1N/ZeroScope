@@ -60,12 +60,16 @@
 
 ## Phases 6.3–6.6: unified descriptive enumeration (first functional version)
 
-- One-command `scan` with automatic workspace, two confirmations, follow-ups chosen from open
-  ports, partial-result handling, analysis, dashboard and audit.
+- One-command `scan` with automatic workspace, follow-ups chosen from open ports, partial-result handling, analysis, dashboard and audit.
 - curl `HEAD`/`GET`/`robots.txt`/`OPTIONS`, bounded configurable Gobuster, TLS handshake, passive
   greeting, SMB2 negotiation, DNS (dig) and LDAP rootDSE (ldapsearch).
 - Fixes from Kali testing: audit completion with confirmation prompts; Gobuster 3.8.2 version
   detection and output format.
+- Wordlist validator correction (2026-12-06): Kali's `dirb/common.txt` was rejected at line 28
+  (`@`) by an over-strict "safe path" rule. Entries are now validated as URL path text; the origin
+  is the boundary; base paths and origin-absolute entries are supported; large lists are streamed;
+  per-stage confirmation prompts were removed (the explicit command is the audit-recorded
+  authorization). Automated path-traversal attempts remain out of the automatic flow.
 - Loopback lab test in `scripts/lab/`. Validation of the new integrations on Kali is pending.
 
 ## Pending

@@ -68,13 +68,11 @@ def test_scope_rejects_non_single_targets(target):
         nmap.plan(target)
 
 
-def test_dry_run_and_confirmation_do_not_execute(tmp_path):
+def test_dry_run_does_not_execute(tmp_path):
     root = init_workspace(tmp_path / "work")
     runner = CliRunner()
     dry = runner.invoke(app, ["scan", "192.0.2.10", "--dry-run", "-w", str(root)])
     assert dry.exit_code == 0 and "no tool executed" in dry.output
-    no = runner.invoke(app, ["scan", "192.0.2.10", "-w", str(root)], input="n\n")
-    assert no.exit_code == 0 and "cancelled" in no.output
     assert not list((root / "evidence").iterdir())
     assert "-sV" not in nmap.plan("192.0.2.10").arguments
     assert "--disable-arp-ping" in nmap.plan("192.0.2.10").arguments
@@ -86,7 +84,7 @@ def test_dry_run_and_confirmation_do_not_execute(tmp_path):
 def test_scan_import_and_audit(tmp_path, monkeypatch):
     root = init_workspace(tmp_path / "work")
     calls = fake_process(monkeypatch)
-    result = CliRunner().invoke(app, ["scan", "192.0.2.10", "-w", str(root)], input="y\n")
+    result = CliRunner().invoke(app, ["scan", "192.0.2.10", "--ports-only", "-w", str(root)])
     assert result.exit_code == 0, (result.output, result.exception)
     assert len(calls) == 2 and all(call[1]["shell"] is False for call in calls)
     assert calls[1][0][-1] == "192.0.2.10"
@@ -111,7 +109,7 @@ def test_scan_import_and_audit(tmp_path, monkeypatch):
 def test_failed_operation_preserves_output(tmp_path, monkeypatch, mode):
     root = init_workspace(tmp_path / "work")
     fake_process(monkeypatch, mode=mode)
-    result = CliRunner().invoke(app, ["scan", "192.0.2.10", "-w", str(root)], input="y\n")
+    result = CliRunner().invoke(app, ["scan", "192.0.2.10", "--ports-only", "-w", str(root)])
     assert result.exit_code != 0
     event = [e for e in read_events(root) if e.get("operation") == "tcp-basic"][0]
     assert (
@@ -128,7 +126,7 @@ def test_missing_dependency_and_scope_violation(tmp_path, monkeypatch):
     result = CliRunner().invoke(app, ["doctor", "-w", str(root)])
     assert result.exit_code != 0 and "not available" in result.output
     fake_process(monkeypatch, scan_output=XML.replace(b"192.0.2.10", b"192.0.2.11"))
-    result = CliRunner().invoke(app, ["scan", "192.0.2.10", "-w", str(root)], input="y\n")
+    result = CliRunner().invoke(app, ["scan", "192.0.2.10", "--ports-only", "-w", str(root)])
     assert result.exit_code != 0 and "outside the authorized target" in result.output
     assert not (root / ".zeroscope" / "zeroscope.sqlite3").exists()
 
@@ -189,7 +187,7 @@ def test_new_profile_execution_and_import(tmp_path, monkeypatch, profile):
         )
     calls = fake_process(monkeypatch, scan_output=xml)
     result = CliRunner().invoke(
-        app, ["scan", "192.0.2.10", "--profile", profile, "-w", str(root)], input="y\n"
+        app, ["scan", "192.0.2.10", "--ports-only", "--profile", profile, "-w", str(root)]
     )
     assert result.exit_code == 0, (result.output, result.exception)
     assert profile in result.output and "Nmap status: completed" in result.output
@@ -205,7 +203,9 @@ def test_port_label_provenance_in_views_and_findings(tmp_path, monkeypatch):
     root = init_workspace(tmp_path / "work")
     fake_process(monkeypatch)
     runner = CliRunner()
-    assert runner.invoke(app, ["scan", "192.0.2.10", "-w", str(root)], input="y\n").exit_code == 0
+    assert (
+        runner.invoke(app, ["scan", "192.0.2.10", "--ports-only", "-w", str(root)]).exit_code == 0
+    )
     services = runner.invoke(app, ["services", "-w", str(root)])
     target = runner.invoke(app, ["target", "show", "192.0.2.10", "-w", str(root)])
     dashboard = runner.invoke(app, ["dashboard", "-w", str(root)])
@@ -248,7 +248,7 @@ def test_common_import_checks_recorded_ports(tmp_path, monkeypatch):
     )
     fake_process(monkeypatch, scan_output=xml)
     result = CliRunner().invoke(
-        app, ["scan", "192.0.2.10", "--profile", "tcp-common", "-w", str(root)], input="y\n"
+        app, ["scan", "192.0.2.10", "--ports-only", "--profile", "tcp-common", "-w", str(root)]
     )
     assert result.exit_code != 0 and "outside the selected profile" in result.output
     assert not (root / ".zeroscope" / "zeroscope.sqlite3").exists()
@@ -262,7 +262,7 @@ def test_common_rejects_bad_scaninfo(tmp_path, monkeypatch, services):
     ).encode()
     fake_process(monkeypatch, scan_output=XML.replace(b"<host>", scaninfo + b"<host>"))
     result = CliRunner().invoke(
-        app, ["scan", "192.0.2.10", "--profile", "tcp-common", "-w", str(root)], input="y\n"
+        app, ["scan", "192.0.2.10", "--ports-only", "--profile", "tcp-common", "-w", str(root)]
     )
     assert result.exit_code != 0 and "Invalid profile scaninfo" in result.output
     assert not (root / ".zeroscope" / "zeroscope.sqlite3").exists()
@@ -273,7 +273,7 @@ def test_full_rejects_incomplete_scaninfo(tmp_path, monkeypatch):
     scaninfo = b'<scaninfo type="connect" protocol="tcp" numservices="1000" services="1-1000"/>'
     fake_process(monkeypatch, scan_output=XML.replace(b"<host>", scaninfo + b"<host>"))
     result = CliRunner().invoke(
-        app, ["scan", "192.0.2.10", "--profile", "tcp-full", "-w", str(root)], input="y\n"
+        app, ["scan", "192.0.2.10", "--ports-only", "--profile", "tcp-full", "-w", str(root)]
     )
     assert result.exit_code != 0 and "Invalid profile scaninfo" in result.output
     assert not (root / ".zeroscope" / "zeroscope.sqlite3").exists()
@@ -317,7 +317,7 @@ def test_new_profile_timeout_preserves_partial_evidence(tmp_path, monkeypatch, p
     root = init_workspace(tmp_path / "work")
     fake_process(monkeypatch, mode="timeout")
     result = CliRunner().invoke(
-        app, ["scan", "192.0.2.10", "--profile", profile, "-w", str(root)], input="y\n"
+        app, ["scan", "192.0.2.10", "--ports-only", "--profile", profile, "-w", str(root)]
     )
     assert result.exit_code != 0 and "timed out" in result.output
     event = next(e for e in read_events(root) if e.get("operation") == profile)
@@ -335,7 +335,7 @@ def test_doctor_and_workspace_creation(tmp_path, monkeypatch):
     )
     assert preview.exit_code == 0 and not root.exists() and not calls
     result = runner.invoke(
-        app, ["scan", "192.0.2.10", "--create-workspace", "-w", str(root)], input="y\n"
+        app, ["scan", "192.0.2.10", "--create-workspace", "--ports-only", "-w", str(root)]
     )
     assert result.exit_code == 0, (result.output, result.exception)
     doctor = runner.invoke(app, ["doctor", "-w", str(root)])
@@ -346,7 +346,7 @@ def test_doctor_and_workspace_creation(tmp_path, monkeypatch):
 def test_outside_profile_is_not_imported(tmp_path, monkeypatch):
     root = init_workspace(tmp_path / "work")
     fake_process(monkeypatch, scan_output=XML.replace(b'portid="22"', b'portid="12345"'))
-    result = CliRunner().invoke(app, ["scan", "192.0.2.10", "-w", str(root)], input="y\n")
+    result = CliRunner().invoke(app, ["scan", "192.0.2.10", "--ports-only", "-w", str(root)])
     assert result.exit_code != 0 and "outside the selected profile" in result.output
     assert not (root / ".zeroscope" / "zeroscope.sqlite3").exists()
 

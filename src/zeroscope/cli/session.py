@@ -13,6 +13,7 @@ from zeroscope.execution import tls as tls_execution
 from zeroscope.execution.nmap import ExecutionError
 from zeroscope.execution.process import DependencyError, ImportOutcome
 from zeroscope.execution.selection import Step
+from zeroscope.execution.wordlist import Group, Wordlist
 from zeroscope.ui.terminal import console, error_console, safe
 
 ERRORS = (ExecutionError, WorkspaceError, ImportDataError, OSError)
@@ -45,7 +46,7 @@ def describe(
     target: str,
     *,
     domain: str | None = None,
-    words: bytes | None = None,
+    words: Wordlist | None = None,
     options: web.DirOptions | None = None,
 ) -> list[str]:
     """Spell out exactly what a selected step will do before it is authorized."""
@@ -63,7 +64,11 @@ def describe(
             arguments = web.plan(
                 "gobuster", "directories", origin, Path("<validated-wordlist>"), options
             )
-            lines.append(prefix + "if HTTP answers, gobuster " + " ".join(arguments))
+            lines.append(
+                prefix
+                + f"if HTTP answers, gobuster ({words.entries} entries) "
+                + " ".join(arguments)
+            )
         return lines
     if step.kind == "tls":
         return [prefix + "one TLS handshake; no SNI or client data; certificate not verified"]
@@ -171,7 +176,7 @@ class Session:
     def curl(
         self, origin: str, operation: str, *, required: bool = True, tentative: bool = False
     ) -> bool:
-        path, _, method = web.CURL_OPERATIONS[operation]
+        method = web.CURL_OPERATIONS[operation][2]
 
         def action():
             version = self.version(
@@ -194,31 +199,47 @@ class Session:
             return self.keep("curl", outcome)
 
         return self.attempt(
-            f"curl {method} {origin}{path or '/'}",
+            f"curl {method} {web.display_url(origin, operation)}",
             action,
             required=required,
             tentative=tentative,
         )
 
     def gobuster(
-        self, origin: str, words: bytes, options: web.DirOptions, *, required: bool = True
+        self, url: str, words: Wordlist, options: web.DirOptions, *, required: bool = True
+    ) -> bool:
+        """Run Gobuster once per base URL: the base directory and, if needed, the origin root."""
+        groups = words.groups(url)
+        if not groups:
+            warn(f"No wordlist entry applies to {url}; gobuster was not run.")
+            self.records.append(Record(f"gobuster {url}", "skipped", "no applicable entries"))
+            return True
+        completed = True
+        for group in groups:
+            completed = self._gobuster_group(group, words, options, required=required) and completed
+        return completed
+
+    def _gobuster_group(
+        self, group: Group, words: Wordlist, options: web.DirOptions, *, required: bool
     ) -> bool:
         def action():
             version = self.version(
                 "gobuster", lambda: web.detect_version(self.root, self.target, "gobuster")
             )
-            say(f"Running gobuster directories on {origin}; {len(words.splitlines())} words...")
+            say(f"Running gobuster directories on {group.url}; {group.count} words...")
             try:
                 result = web.run(
                     self.root,
                     self.target,
                     "gobuster",
                     "directories",
-                    url=origin,
-                    words=words,
+                    url=group.url,
+                    words=group.words,
                     tool_version=version,
                     authorized=True,
                     options=options,
+                    wordlist_info=words.summary(),
+                    rejections=words.report() if words.rejected_total else None,
                 )
             except ExecutionError as exc:
                 partial = getattr(exc, "result", None)
@@ -229,7 +250,7 @@ class Session:
                             web.import_result(
                                 self.root,
                                 "gobuster",
-                                origin,
+                                group.url,
                                 partial,
                                 method=options.method,
                                 partial=True,
@@ -240,6 +261,9 @@ class Session:
                 raise
             show_files(result.files)
             if result.return_code != 0:
+                advice = web.wildcard_advice(result, options.method)
+                if advice:
+                    raise ExecutionError(f"gobuster stopped: {advice}")
                 lines = result.stderr.decode("utf-8", errors="replace").strip().splitlines()
                 reason = lines[-1][:300] if lines else "no error output"
                 raise ExecutionError(
@@ -247,7 +271,7 @@ class Session:
                 )
             status, detail = self.keep(
                 "gobuster",
-                web.import_result(self.root, "gobuster", origin, result, method=options.method),
+                web.import_result(self.root, "gobuster", group.url, result, method=options.method),
             )
             errors = web.request_errors(result)
             if errors:
@@ -255,7 +279,7 @@ class Session:
                 return "partial", f"{detail}; {errors} failed requests"
             return status, detail
 
-        return self.attempt(f"gobuster {origin}", action, required=required)
+        return self.attempt(f"gobuster {group.url}", action, required=required)
 
     def tls(self, port: int, *, required: bool = True) -> bool:
         def action():
@@ -319,7 +343,7 @@ class Session:
 
             self.attempt(f"{protocol} {operation} tcp/{port}", action, required=required)
 
-    def web_port(self, step: Step, words: bytes | None, options: web.DirOptions) -> str | None:
+    def web_port(self, step: Step, words: Wordlist | None, options: web.DirOptions) -> str | None:
         """Identify HTTP or HTTPS by an actual response, then query that origin."""
         first = step.scheme or "http"
         origin = None
@@ -345,7 +369,7 @@ class Session:
         self,
         step: Step,
         *,
-        words: bytes | None,
+        words: Wordlist | None,
         options: web.DirOptions,
         domain: str | None,
     ) -> str | None:

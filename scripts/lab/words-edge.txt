@@ -1,0 +1,10 @@
+# Base-path run: relative entries are requested below /app/, entries starting with / at the root.
+page.html
+/notes.txt
+/.well-known/security.txt
+@
+# Entries ZeroScope must report and not request (origin change, traversal, query).
+http://outside.test/x
+../etc/passwd
+%2e%2e/%2e%2e/etc
+page.html?x=1

@@ -52,7 +52,7 @@ def run(root: Path, target: str, port: int, *, authorized: bool = False) -> dict
                 "operation": "tls-handshake",
                 "timeout_seconds": TIMEOUT,
                 "certificate_verification": False,
-                "authorization": "confirmed",
+                "authorization": "explicit-command",
             },
             source_snapshot(),
         )

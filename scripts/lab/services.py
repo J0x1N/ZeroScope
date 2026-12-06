@@ -23,6 +23,10 @@ FILES = {
     "robots.txt": "User-agent: *\nDisallow: /admin/\n",
     "admin/index.html": "<html><body>Fictional admin placeholder</body></html>\n",
     "notes.txt": "Fictional lab note.\n",
+    "app/index.html": "<html><body>Fictional app</body></html>\n",
+    "app/page.html": "<html><body>Fictional app page</body></html>\n",
+    ".well-known/security.txt": "Contact: fictional\n",
+    "@/index.html": "<html><body>Fictional directory named with an at sign</body></html>\n",
 }
 
 

@@ -2,4 +2,7 @@ admin
 index.html
 notes.txt
 robots.txt
+@
+.well-known/security.txt
+app/
 does-not-exist

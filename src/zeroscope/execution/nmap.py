@@ -163,7 +163,7 @@ def run_operation(
                 "workspace": str(root),
                 "operation": operation,
                 "timeout_seconds": timeout,
-                "authorization": "confirmed" if operation in PROFILES else None,
+                "authorization": "explicit-command" if operation in PROFILES else None,
             },
             source_snapshot(),
         )

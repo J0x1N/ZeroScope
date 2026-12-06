@@ -25,7 +25,11 @@ while exercising the CLI. Execution tests explicitly replace process creation wi
 This is a regression check, not a proof about arbitrary native libraries or future code. CI runs
 these checks on Linux, Windows, and macOS.
 
-The suite simulates external tools and sockets. To check the real tools, run the loopback lab test
+The suite simulates external tools and sockets. `tests/test_wordlist.py` covers the entry rules
+with Kali-style (`dirb/common.txt` with `@` on line 28) and SecLists-style lists, traversal
+variants, origin changes, large and streamed lists; `tests/test_web_enumeration.py` covers the
+base-path groups, Gobuster 3.8.2 `HEAD`/`GET` output, 403 and wildcard responses and the absence
+of interactive prompts. To check the real tools, run the loopback lab test
 on Kali (see the [README](../README.md#lab-test)): `bash scripts/lab/run-lab-test.sh`.
 `scripts/lab/services.py` starts only the fictional services, and
 `scripts/lab/verify_audit.py AUDIT.zip [TOOL ...]` checks a private audit archive.

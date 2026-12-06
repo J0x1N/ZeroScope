@@ -276,6 +276,9 @@ def _list(kind: str, workspace: Path, columns: tuple[str, ...]) -> None:
     for column in columns:
         table.add_column(column, overflow="fold")
     for row in rows:
+        if kind == "resources" and row[2] == "":
+            # HEAD responses carry no measured size: unknown is not the same as zero.
+            row = (row[0], row[1], "unknown", *row[3:])
         table.add_row(*(Text(safe(value)) for value in row))
     console.print(table)
 

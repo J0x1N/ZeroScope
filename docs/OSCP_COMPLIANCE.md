@@ -20,16 +20,17 @@ ZIP is a working audit artifact and is not itself the specified exam submission 
 
 ## Network operations
 
-Network operations are limited to one explicitly authorized literal IP. `scan` asks twice: before
-the port inventory, and again before the follow-up queries, which are listed with their exact
-arguments and chosen only from open ports of that address. The other commands ask once. This is
-the complete catalogue; no command accepts free-form tool arguments.
+Network operations are limited to one explicitly authorized literal IP. Running a command with
+that target is the authorization: ZeroScope prints the plan, records the authorization and the
+plan in the audit log, and runs it without per-tool or per-stage questions. The follow-up
+queries of `scan` are chosen only from open ports of that address and are listed with their exact
+arguments. This is the complete catalogue; no command accepts free-form tool arguments.
 
 | Operation | Traffic |
 | --- | --- |
 | Nmap `tcp-basic`, `tcp-common`, `tcp-full` | TCP connect scan; no NSE, `-sV`, UDP or OS detection |
 | curl | `HEAD /`, `GET /`, `GET /robots.txt`, `OPTIONS /`; no redirects |
-| Gobuster `dir` | `HEAD` or `GET` of the paths in a user-supplied wordlist, 1–10 threads, 100 ms delay |
+| Gobuster `dir` | `HEAD` or `GET` of the paths in a user-supplied wordlist, on the authorized origin only; 1–100 threads, optional delay |
 | Python TLS | one handshake; certificate not verified |
 | Greeting read | TCP connection; nothing sent |
 | SMB2 | one `NEGOTIATE`; no session, authentication or share access |
@@ -37,13 +38,44 @@ the complete catalogue; no command accepts free-form tool arguments.
 | ldapsearch | anonymous base-scope read of the rootDSE; fixed attributes |
 
 The LDAP rootDSE read uses an anonymous bind. It returns server description attributes and no
-directory entries; it is listed before confirmation and can be omitted with `--skip ldap`. Review
+directory entries; it is listed in the plan and can be omitted with `--skip ldap`. Review
 it against the current rules like every other operation.
 
 Path enumeration with a wordlist sends many requests. It runs only when a wordlist is supplied
 and is not vulnerability detection: results are stored without interpretation. HTTP and TLS
 certificate trust is not verified. `GET`, `HEAD` and `OPTIONS` may still change state on a server
 that implements them incorrectly.
+
+## Path enumeration versus path traversal
+
+Three activities are kept apart:
+
+1. **Automated reconnaissance and enumeration**, which ZeroScope performs: discovering open ports,
+   reading banners and headers, and requesting the paths of a wordlist on the authorized origin.
+2. **Manual vulnerability checks**, which the user performs and documents outside ZeroScope.
+3. **Automated exploitation**, which ZeroScope never performs. Automated path-traversal attempts
+   (for example `../../etc/passwd` or its encoded variants) are exploitation attempts, not
+   enumeration. They stay out of the automatic flow while there is no specific OffSec
+   confirmation for them.
+
+The distinction is applied to wordlist entries and base paths without blocking legitimate
+enumeration:
+
+| Kept (technical reason) | Removed or relaxed |
+| --- | --- |
+| Exactly one literal IP; hostnames, CIDR ranges, lists and zones refused | Per-tool and per-stage confirmation prompts |
+| A closed catalogue of operations; no free-form tool arguments, no arbitrary commands | The 1 MiB and 50,000-entry wordlist limits (now 512 MiB, streamed, with a configurable request limit) |
+| The authorized origin (scheme, host and port) of every request, proven on the built URL; no redirects followed | The "safe relative path" rule that rejected `@`, `..foo`, spaces, `%` and hidden names |
+| No scope expansion from redirects, names, certificates or DNS | The ban on a base path in `--url`; other routes of the same origin may be enumerated |
+| Entries that would change protocol, host or port, or that carry a query, fragment, backslash, control character or NUL, are reported and skipped | The 1–10 thread and 100 ms delay ceilings (now 1–100 threads, optional delay) |
+| Dot segments (`.`, `..`, `...`, encoded or `;`-parametrized forms) are not requested: they are traversal syntax, not names | Rejection of lists as a whole when a single entry is unusable (unusable entries are skipped and listed; `--strict-wordlist` restores abort) |
+| Complete audit of commands, wordlist hash and snapshot, rejected entries and output; `--dry-run` | |
+
+Names that merely contain dots or start with one, such as `.svn`, `.git`, `.well-known`, `.htaccess`,
+`..foo` or `a..b`, are ordinary path text and are requested. Every request URL is built with a URL
+library and then checked, so an entry such as `@evil.test` remains a path on the authorized
+origin; an entry such as `http://evil.test/` is skipped. Wordlist content is never placed on a
+command line or executed.
 
 ## Excluded and disabled
 

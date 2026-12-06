@@ -85,7 +85,8 @@ removal of all secrets.
 
 `execution.nmap` exposes only the local version query and the closed `tcp-basic`, `tcp-common`,
 and `tcp-full` profiles. A scan
-requires one validated literal IP and explicit CLI confirmation. The argument vector is constructed
+requires one validated literal IP; running the command with that target is the explicit
+authorization, recorded with the displayed plan (no interactive prompts). The argument vector is constructed
 internally and passed without a shell. `-n -Pn --disable-arp-ping -sT --max-parallelism 8` disables DNS and Nmap's
 host-discovery probes; the operating system may still use ARP/ND to reach the target. The fixed TCP
 port selections and timeouts are documented in the README. `tcp-common` uses Nmap's installed
@@ -115,10 +116,18 @@ timeout and interruption handling, stdout/stderr evidence with hashes, and linki
 to the execution event. Versions must match a known pattern before a tool is used.
 
 `execution.web` holds the closed curl and Gobuster catalogue. Only a literal-IP HTTP(S) origin
-matching the authorized target is accepted; redirects are never followed and HTTPS certificates
-are not verified. Gobuster receives a normalized, validated copy of the wordlist, kept as
-evidence; thread, entry, request and time limits are fixed. `HEAD` imports carry no size, and
-`OPTIONS` imports are marked in their context.
+matching the authorized target is accepted, optionally with a validated base path; the origin
+(scheme, host, port) is the boundary. Redirects are never followed and HTTPS certificates are not
+verified. `execution.wordlist` reads a local wordlist as a stream (read-only, SHA-256 while
+reading), validates each line as URL path text (accepting `@`, hidden names, nested paths and
+percent-encoding; rejecting origin changes, queries, backslashes, control characters, NUL and
+dot segments), reports what it skipped and splits the entries into at most two groups: below the
+base path and at the origin root. Every request URL is built with `urllib` and its scheme, host
+and port are compared with the authorized origin before a run, and again on the stored copy.
+Gobuster receives only the normalized copy, kept as evidence together with the rejection list;
+word content never reaches the command line. Thread, delay, request and time limits are
+configurable within wide bounds. `HEAD` imports carry no size (unknown, not zero), and `OPTIONS`
+imports are marked in their context.
 
 `execution.protocols` builds the dig and ldapsearch argument vectors. `execution.probes` performs
 the passive greeting read and the single SMB2 negotiation with Python sockets, keeping the exact

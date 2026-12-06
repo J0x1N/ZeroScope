@@ -73,7 +73,6 @@ def test_unsupported_version_profile_cannot_execute(tmp_path):
     result = CliRunner().invoke(
         app,
         ["scan", "192.0.2.10", "--profile", "service-version", "-w", str(root)],
-        input="y\n",
     )
     assert result.exit_code != 0 and "Unsupported scan profile" in result.output
     assert not list((root / "evidence").iterdir())

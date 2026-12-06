@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 # End-to-end ZeroScope check against fictional services bound to 127.0.0.1 only.
-# Authorization prompts are deliberately not automated: read each plan, then answer it.
+# Each command is its own authorization and asks no questions; read the printed plans.
 #
 # Usage: bash scripts/lab/run-lab-test.sh [NEW_OUTPUT_DIRECTORY]
+# Set ZEROSCOPE_LAB_DIRB=1 to also run Kali's real /usr/share/wordlists/dirb/common.txt against
+# the fictional HTTP service; without it that list is only validated with --dry-run.
 set -u
 
 REPO=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 LAB=${1:-"$HOME/zeroscope-lab/$(date +%Y%m%d-%H%M%S)"}
 WORDS="$REPO/scripts/lab/words.txt"
+WORDS_EDGE="$REPO/scripts/lab/words-edge.txt"
 TARGET=127.0.0.1
 failures=0
 server=""
@@ -57,16 +60,29 @@ step "Version" zeroscope --version
 step "Dependencies" zeroscope doctor
 step "Dry run: no tools, no traffic" zeroscope scan "$TARGET" --dry-run --wordlist "$WORDS"
 step "Dry run created nothing" test ! -e "$ZEROSCOPE_HOME"
-step "Integrated scan with Gobuster HEAD (confirm twice)" \
+step "Integrated scan with Gobuster HEAD" \
     zeroscope scan "$TARGET" --wordlist "$WORDS"
 if [ ! -d "$WS" ]; then
-    echo "No workspace was created: the scan was not authorized or could not start." >&2
+    echo "No workspace was created: the scan could not start." >&2
     exit 1
 fi
-step "Web enumeration with Gobuster GET (confirm once)" \
+step "Web enumeration with Gobuster GET" \
     zeroscope web "$TARGET" --url "http://$TARGET:8080" --wordlist "$WORDS" \
     --gobuster-method GET -w "$WS"
-step "Passive greeting read (confirm once)" zeroscope banner "$TARGET" --port 2121 -w "$WS"
+step "Base path /app/ with origin-absolute and rejected entries" \
+    zeroscope web "$TARGET" --url "http://$TARGET:8080/app/" --wordlist "$WORDS_EDGE" \
+    --gobuster-method GET -w "$WS"
+DIRB=/usr/share/wordlists/dirb/common.txt
+if [ -r "$DIRB" ]; then
+    step "Kali dirb common.txt is accepted (dry run)" \
+        zeroscope web "$TARGET" --url "http://$TARGET:8080" --wordlist "$DIRB" --dry-run -w "$WS"
+    if [ "${ZEROSCOPE_LAB_DIRB:-0}" = 1 ]; then
+        step "Kali dirb common.txt against the fictional service" \
+            zeroscope web "$TARGET" --url "http://$TARGET:8080" --wordlist "$DIRB" \
+            --gobuster-method GET --threads 20 -w "$WS"
+    fi
+fi
+step "Passive greeting read" zeroscope banner "$TARGET" --port 2121 -w "$WS"
 step "Target view" zeroscope target show "$TARGET" -w "$WS"
 step "Observations" zeroscope findings -w "$WS"
 step "Markdown report" zeroscope report export --output "$LAB/report.md" -w "$WS"

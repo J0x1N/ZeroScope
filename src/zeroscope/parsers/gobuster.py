@@ -5,13 +5,15 @@ from urllib.parse import urlsplit
 
 from zeroscope.core.observations import ImportDataError, Observations, WebResource
 
-# Gobuster up to 3.6 prints "/admin"; 3.8 prints "admin" padded, without the slash.
+# Gobuster up to 3.6 prints "/admin"; 3.8 prints "admin" padded, without the slash. A word can
+# contain spaces, so the path is everything before the status.
 LINE = re.compile(
-    r"^(?P<path>(?![\[(])\S+)\s+\(Status:\s*(?P<status>\d{3})\)"
+    r"^(?P<path>(?![\[(]).+?)\s+\(Status:\s*(?P<status>\d{3})\)"
     r"\s+\[Size:\s*(?P<size>\d+)\](?:\s+\[-->\s*(?P<redirect>.*?)\])?\s*$"
 )
 CLEAR_LINE = "\x1b[2K"
 BANNER = ("=", "Gobuster", "by ", "[+] ", "Progress:", "Starting gobuster", "Finished")
+ABSOLUTE_URL = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://")
 
 
 def validate_url(url: str, *, allow_query: bool = False) -> str:
@@ -46,7 +48,7 @@ def parse(data: bytes, base_url: str, *, allow_empty: bool = False) -> Observati
         if not line:
             continue
         match = LINE.fullmatch(line)
-        if not match or "://" in match["path"]:
+        if not match or ABSOLUTE_URL.match(match["path"].lstrip("/")):
             # Results are matched first: a discovered word may look like banner text.
             if line.startswith(BANNER):
                 continue
@@ -58,7 +60,7 @@ def parse(data: bytes, base_url: str, *, allow_empty: bool = False) -> Observati
         path = "/" + match["path"].lstrip("/")
         observations.resources.append(
             WebResource(
-                url=base_url.rstrip("/") + path,
+                url=base_url.rstrip("/") + path.replace(" ", "%20"),
                 path=path,
                 status=status,
                 size=int(match["size"]),

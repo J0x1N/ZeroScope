@@ -82,6 +82,7 @@ def execute(
     env: dict[str, str] | None = None,
     inputs: tuple[tuple[str, Path, bytes], ...] = (),
     event_id: str | None = None,
+    details: dict | None = None,
 ) -> Result:
     """Audit, run and retain the output of an argument vector built by a closed catalogue."""
     event_id = event_id or uuid.uuid4().hex
@@ -101,7 +102,8 @@ def execute(
                 "operation": operation,
                 "url": url,
                 "timeout_seconds": timeout,
-                "authorization": "confirmed" if authorized else None,
+                "authorization": "explicit-command" if authorized else None,
+                **(details or {}),
             },
             source_snapshot(),
         )

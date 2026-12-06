@@ -138,7 +138,7 @@ def run(root: Path, target: str, port: int, probe: str, *, authorized: bool = Fa
                 "workspace": str(root),
                 "operation": probe,
                 "timeout_seconds": TIMEOUT,
-                "authorization": "confirmed",
+                "authorization": "explicit-command",
             },
             source_snapshot(),
         )

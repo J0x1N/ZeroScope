@@ -14,7 +14,7 @@ from typer.testing import CliRunner
 from zeroscope.cli.main import app
 from zeroscope.core.observations import ImportDataError
 from zeroscope.core.workspace import init_workspace
-from zeroscope.execution import probes, protocols, selection, tls, web
+from zeroscope.execution import probes, protocols, selection, tls, web, wordlist
 from zeroscope.execution.lock import execution_lock
 from zeroscope.execution.nmap import ExecutionError
 from zeroscope.findings.engine import analyze, read_findings
@@ -242,16 +242,17 @@ def verify_package(path):
 # --- Regression: audit completion on Kali ---------------------------------------------
 
 
-def test_confirmation_prompt_does_not_break_audit_completion(tmp_path):
-    """Click probes streams with b""; that probe must not corrupt the captured output."""
+def test_explicit_command_records_complete_audit_without_prompts(tmp_path, monkeypatch):
+    """No prompt is shown; the command output is captured and its completion recorded."""
     root = init_workspace(tmp_path / "work")
-    result = invoke(["tls", TARGET, "--port", "443", "-w", str(root)], input="n\n")
+    fake_sockets(monkeypatch, {443: b""})
+    result = invoke(["tls", TARGET, "--port", "443", "-w", str(root)])
     assert result.exit_code == 0, (result.output, result.exception)
     assert "audit completion could not be recorded" not in result.stderr
+    assert "[y/N]" not in result.output and "Proceed" not in result.output
     event = read_events(root)[0]
     assert event["status"] == "completed" and event["return_code"] == 0
-    assert "authorize a TLS handshake" in event["stdout"]
-    assert "TLS query cancelled." in event["stdout"]
+    assert "this command is the authorization" in event["stdout"]
 
 
 def test_tee_records_only_accepted_writes():
@@ -356,17 +357,21 @@ def test_gobuster_arguments_are_closed():
     assert "--no-tls-validation" in arguments and "--follow-redirect" not in arguments
     for invalid in (
         web.DirOptions(method="POST"),
-        web.DirOptions(threads=50),
+        web.DirOptions(threads=web.MAX_THREADS + 1),
+        web.DirOptions(threads=0),
+        web.DirOptions(delay_ms=-1),
         web.DirOptions(extensions=("php;id",)),
         web.DirOptions(exclude_length=(0,)),
         web.DirOptions(exclude_status=(9999,)),
     ):
         with pytest.raises(ExecutionError):
             invalid.validate()
-    with pytest.raises(ExecutionError, match="exceed"):
-        web.DirOptions(extensions=("a", "b")).requests(b"x\n" * 40_000)
-    assert web.DirOptions().timeout(b"x\n") == 600
-    assert web.DirOptions().timeout(b"x\n" * 50_000) == 3600
+    with pytest.raises(ExecutionError, match="max-requests"):
+        web.DirOptions(extensions=("a", "b"), max_requests=100_000).requests(40_000)
+    assert web.DirOptions(extensions=("a", "b")).requests(40_000) == 120_000
+    assert web.DirOptions().timeout(1) == web.AUTO_TIMEOUT[0]
+    assert web.DirOptions(threads=1).timeout(1_000_000) == web.AUTO_TIMEOUT[1]
+    assert web.DirOptions(time_limit=900).timeout(5) == 900
 
 
 def test_gobuster_request_errors_and_timeout_keep_partial_results(tmp_path, monkeypatch):
@@ -380,7 +385,7 @@ def test_gobuster_request_errors_and_timeout_keep_partial_results(tmp_path, monk
     fake_tools(monkeypatch, b"", behaviour=errors)
     root = init_workspace(tmp_path / "errors")
     args = ["web", TARGET, "--url", f"http://{TARGET}", "--wordlist", str(words), "-w"]
-    result = invoke([*args, str(root)], input="y\n")
+    result = invoke([*args, str(root)])
     assert result.exit_code == 1 and "results are incomplete" in result.output
     assert "partial" in result.output and len(list_rows(root, "imports")) == 2
 
@@ -392,7 +397,7 @@ def test_gobuster_request_errors_and_timeout_keep_partial_results(tmp_path, monk
 
     fake_tools(monkeypatch, b"", behaviour=timeout)
     root = init_workspace(tmp_path / "timeout")
-    result = invoke([*args, str(root)], input="y\n")
+    result = invoke([*args, str(root)])
     assert result.exit_code == 1 and "timed out" in result.output
     assert original_evidence(root, 2).endswith(b"trunc")
     assert [row[0] for row in list_rows(root, "resources")] == [
@@ -405,15 +410,19 @@ def test_gobuster_request_errors_and_timeout_keep_partial_results(tmp_path, monk
 
 def test_wordlists_accept_common_formats_and_bound_size(tmp_path):
     path = tmp_path / "words.txt"
-    path.write_bytes(b"# comment\n\nadmin\ncgi-bin/\n.git/HEAD\n")
-    assert web.read_wordlist(path) == b"admin\ncgi-bin/\n.git/HEAD\n"
+    path.write_bytes(b"# comment\n\nadmin\ncgi-bin/\n.git/HEAD\n@\n")
+    assert web.read_wordlist(path) == b"admin\ncgi-bin/\n.git/HEAD\n@\n"
     path.write_bytes(b"admin\nProgram Files\n../x\n")
-    with pytest.raises(ExecutionError, match="line 2"):
+    with pytest.raises(ExecutionError, match="line 3"):
         web.read_wordlist(path)
-    assert web.load_wordlist(path, skip_unsafe=True) == (b"admin\n", 2)
-    path.write_bytes(b"a\n" * (web.MAX_WORDS + 1))
-    with pytest.raises(ExecutionError, match="entries"):
-        web.read_wordlist(path)
+    prepared = wordlist.prepare(path)
+    assert prepared.entries == 2 and prepared.rejected_total == 1
+    path.write_bytes(b"a\n" * 3 + b"b\n" * 3)
+    assert wordlist.prepare(path).entries == 2
+    path.write_bytes(b"".join(b"w%d\n" % number for number in range(60_000)))
+    assert wordlist.prepare(path).entries == 60_000
+    with pytest.raises(ExecutionError, match="max-requests"):
+        wordlist.prepare(path, max_requests=50_000)
 
 
 # --- Selection and protocol parsing ------------------------------------------------------
@@ -503,7 +512,7 @@ def test_greeting_sends_nothing_and_repeats_are_not_failures(tmp_path, monkeypat
     log = fake_sockets(monkeypatch, {22: b"SSH-2.0-Lab\r\n"})
     args = ["banner", TARGET, "--port", "22", "-w", str(root)]
     for _ in range(2):
-        result = invoke(args, input="y\n")
+        result = invoke(args)
         assert result.exit_code == 0, (result.output, result.exception)
     assert "identical to import #1" in " ".join(result.output.split())
     assert not [item for item in log if item[0] == "send"]
@@ -516,7 +525,7 @@ def test_repeated_tls_query_reuses_the_import(tmp_path, monkeypatch):
     fake_sockets(monkeypatch, {443: b""})
     args = ["tls", TARGET, "--port", "443", "-w", str(root)]
     for _ in range(2):
-        result = invoke(args, input="y\n")
+        result = invoke(args)
         assert result.exit_code == 0, (result.output, result.exception)
     assert len(list_rows(root, "imports")) == 1
 
@@ -538,9 +547,7 @@ def test_integrated_scan_from_any_directory(tmp_path, monkeypatch):
     words.write_text("admin\n")
     calls = fake_tools(monkeypatch, nmap_xml(ALL_OPEN, [(443, "https")], common=True))
     log = fake_sockets(monkeypatch, SOCKETS)
-    result = invoke(
-        ["scan", TARGET, "--profile", "tcp-common", "--wordlist", str(words)], input="y\ny\n"
-    )
+    result = invoke(["scan", TARGET, "--profile", "tcp-common", "--wordlist", str(words)])
     assert result.exit_code == 0, (result.output, result.exception, result.stderr)
     root = tmp_path / "home" / f"ip-{TARGET}"
     assert not list(elsewhere.iterdir())
@@ -558,10 +565,11 @@ def test_integrated_scan_from_any_directory(tmp_path, monkeypatch):
     invocation = events[1] if events[0].get("operation") == "create-workspace" else events[0]
     command = next(e for e in events if e.get("arguments", [None])[0] == "scan")
     assert invocation and command["status"] == "completed" and command["return_code"] == 0
-    assert "Selected follow-up queries" in command["stdout"]
+    assert "Follow-up queries selected" in command["stdout"]
     assert len(command["evidence"]) == 10
     approvals = [e for e in events if e.get("operation") == "authorization"]
-    assert [e["authorization"] for e in approvals] == ["confirmed", "confirmed"]
+    assert [e["authorization"] for e in approvals] == ["explicit-command"] * 2
+    assert all(e["plan"] for e in approvals)
     for event in events:
         if event.get("tool") not in (None, "ZeroScope"):
             assert event["status"] == "completed" and event["arguments"], event
@@ -604,37 +612,41 @@ def test_dry_run_makes_no_connection_and_creates_nothing(tmp_path, monkeypatch):
     assert not list(tmp_path.iterdir())
 
 
-def test_refused_scan_creates_nothing(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "target", ["192.0.2.0/24", "example.test", "192.0.2.10,192.0.2.11", "192.0.2.10 -sV"]
+)
+def test_refused_scan_creates_nothing(tmp_path, monkeypatch, target):
     monkeypatch.setenv("ZEROSCOPE_HOME", str(tmp_path / "home"))
     monkeypatch.chdir(tmp_path)
-    result = invoke(["scan", TARGET], input="n\n")
-    assert result.exit_code == 0 and "Scan cancelled" in result.output
+    result = invoke(["scan", target])
+    assert result.exit_code != 0
     assert not list(tmp_path.iterdir())
 
 
-def test_declined_follow_ups_run_nothing_more(tmp_path, monkeypatch):
+def test_scan_never_asks_questions_and_authorizes_each_stage_by_command(tmp_path, monkeypatch):
     root = init_workspace(tmp_path / "work")
     calls = fake_tools(monkeypatch, nmap_xml(ALL_OPEN[:3]))
-    log = fake_sockets(monkeypatch, SOCKETS)
-    result = invoke(["scan", TARGET, "-w", str(root)], input="y\nn\n")
+    fake_sockets(monkeypatch, SOCKETS)
+    # An empty stdin would abort any prompt; the flow must not need one.
+    result = invoke(["scan", TARGET, "-w", str(root)], input="")
     assert result.exit_code == 0, (result.output, result.exception)
-    assert "not authorized" in result.output and not log
-    assert {Path(call[0][0]).stem for call in calls} == {"nmap"}
+    for text in ("[y/N]", "[Y/n]", "Proceed", "Authorize?", "cancelled", "not authorized"):
+        assert text not in result.output
+    assert {Path(call[0][0]).stem for call in calls} >= {"nmap", "curl"}
     decisions = [
         e["authorization"] for e in read_events(root) if e.get("operation") == "authorization"
     ]
-    assert decisions == ["confirmed", "declined"]
+    assert decisions == ["explicit-command", "explicit-command"]
 
 
 def test_ports_only_and_skip(tmp_path, monkeypatch):
     root = init_workspace(tmp_path / "work")
     fake_tools(monkeypatch, nmap_xml(ALL_OPEN[:3]))
-    result = invoke(["scan", TARGET, "--ports-only", "-w", str(root)], input="y\n")
-    assert result.exit_code == 0 and "Selected follow-up" not in result.output
+    result = invoke(["scan", TARGET, "--ports-only", "-w", str(root)])
+    assert result.exit_code == 0 and "Follow-up queries selected" not in result.output
     other = init_workspace(tmp_path / "other")
     result = invoke(
         ["scan", TARGET, "--skip", "web", "--skip", "greeting", "--skip", "dns", "-w", str(other)],
-        input="y\n",
     )
     assert result.exit_code == 0 and "No additional descriptive queries" in result.output
     assert invoke(["scan", TARGET, "--skip", "exploit", "-w", str(other)]).exit_code != 0
@@ -644,7 +656,7 @@ def test_one_failure_and_missing_dependency_keep_other_results(tmp_path, monkeyp
     root = init_workspace(tmp_path / "work")
     fake_tools(monkeypatch, nmap_xml(ALL_OPEN, common=True), missing=("dig",))
     fake_sockets(monkeypatch, {445: smb_response()})  # the SSH greeting times out
-    result = invoke(["scan", TARGET, "--profile", "tcp-common", "-w", str(root)], input="y\ny\n")
+    result = invoke(["scan", TARGET, "--profile", "tcp-common", "-w", str(root)])
     assert result.exit_code == 1, (result.output, result.exception)
     assert "dig is not available" in result.output and "timed out" in result.output
     assert sorted({row[1] for row in list_rows(root, "imports")}) == [
@@ -659,7 +671,7 @@ def test_one_failure_and_missing_dependency_keep_other_results(tmp_path, monkeyp
 def test_missing_optional_dependency_alone_is_not_a_failure(tmp_path, monkeypatch):
     root = init_workspace(tmp_path / "work")
     fake_tools(monkeypatch, nmap_xml([(53, "domain")]), missing=("dig",))
-    result = invoke(["scan", TARGET, "-w", str(root)], input="y\ny\n")
+    result = invoke(["scan", TARGET, "-w", str(root)])
     assert result.exit_code == 0, (result.output, result.exception)
     assert "skipped" in result.output
 
@@ -673,7 +685,7 @@ def test_https_is_identified_by_response(tmp_path, monkeypatch):
             return b"", b"curl: (52) Empty reply from server\n"
 
     calls = fake_tools(monkeypatch, nmap_xml([(8080, "http-proxy")]), behaviour=only_tls)
-    result = invoke(["scan", TARGET, "-w", str(root)], input="y\ny\n")
+    result = invoke(["scan", TARGET, "-w", str(root)])
     assert result.exit_code == 0, (result.output, result.exception)
     assert "answered as HTTPS" in result.output
     urls = [call[0][-1] for call in calls if Path(call[0][0]).stem == "curl" and "--" in call[0]]
@@ -686,7 +698,7 @@ def test_interrupted_follow_up_retains_earlier_results(tmp_path, monkeypatch):
     root = init_workspace(tmp_path / "work")
     fake_tools(monkeypatch, nmap_xml([(22, "ssh"), (445, "microsoft-ds")]))
     log = fake_sockets(monkeypatch, {22: KeyboardInterrupt(), 445: smb_response()})
-    result = invoke(["scan", TARGET, "-w", str(root)], input="y\ny\n")
+    result = invoke(["scan", TARGET, "-w", str(root)])
     assert result.exit_code == 130, (result.output, result.exception)
     assert "Interrupted" in result.output
     assert {item[1][1] for item in log if item[0] == "connect"} == {22}

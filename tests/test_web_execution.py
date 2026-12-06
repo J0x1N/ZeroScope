@@ -62,7 +62,6 @@ def fake_tools(monkeypatch, *, fail_nmap=False, fail_curl=False):
         "http://outside.test/",
         "http://192.0.2.11/",
         "http://u:p@192.0.2.10/",
-        "http://192.0.2.10/path",
         "http://192.0.2.10/?token=x",
         "http://192.0.2.10%2f@outside.test/",
         "file:///etc/passwd",
@@ -83,7 +82,7 @@ def test_reject_unsafe_wordlist(tmp_path, word):
         web.read_wordlist(path)
 
 
-def test_dry_run_and_denial_do_not_execute(tmp_path):
+def test_dry_run_does_not_execute(tmp_path):
     root = init_workspace(tmp_path / "work")
     words = tmp_path / "words.txt"
     words.write_text("admin\nassets\n")
@@ -100,7 +99,6 @@ def test_dry_run_and_denial_do_not_execute(tmp_path):
     ]
     result = runner.invoke(app, [*args, "--dry-run"])
     assert result.exit_code == 0 and "no tool executed" in result.output
-    assert runner.invoke(app, args, input="n\n").exit_code == 0
     assert not list((root / "evidence").iterdir())
 
 
@@ -122,7 +120,6 @@ def test_unified_flow_preserves_scope_evidence_and_results(tmp_path, monkeypatch
             "-w",
             str(root),
         ],
-        input="y\n",
     )
     assert result.exit_code == 0, (result.output, result.exception)
     assert [original_evidence(root, number) for number in (1, 2, 3)] == [NMAP, HEAD, DIRS]
@@ -176,7 +173,6 @@ def test_partial_results_survive_tool_failure(tmp_path, monkeypatch):
             "-w",
             str(root),
         ],
-        input="y\n",
     )
     assert result.exit_code == 1
     assert original_evidence(root, 1) == NMAP and original_evidence(root, 2) == DIRS
@@ -186,7 +182,7 @@ def test_nmap_failure_does_not_block_explicit_web_operation(tmp_path, monkeypatc
     root = init_workspace(tmp_path / "work")
     fake_tools(monkeypatch, fail_nmap=True)
     result = CliRunner().invoke(
-        app, ["scan", "192.0.2.10", "--web-url", "http://192.0.2.10", "-w", str(root)], input="y\n"
+        app, ["scan", "192.0.2.10", "--web-url", "http://192.0.2.10", "-w", str(root)]
     )
     assert result.exit_code == 1 and "Nmap failed" in result.output
     assert original_evidence(root, 1) == HEAD
@@ -222,7 +218,7 @@ def test_web_timeout_retains_partial_output(tmp_path, monkeypatch):
 def test_scope_rejection_precedes_all_execution(tmp_path):
     root = init_workspace(tmp_path / "work")
     result = CliRunner().invoke(
-        app, ["scan", "192.0.2.10", "--web-url", "http://192.0.2.11", "-w", str(root)], input="y\n"
+        app, ["scan", "192.0.2.10", "--web-url", "http://192.0.2.11", "-w", str(root)]
     )
     assert result.exit_code != 0 and not list((root / "evidence").iterdir())
 
@@ -295,9 +291,7 @@ def test_tls_descriptive_observation_and_evidence(tmp_path, monkeypatch):
     root = init_workspace(tmp_path / "work")
     calls = fake_tls(monkeypatch)
     runner = CliRunner()
-    result = runner.invoke(
-        app, ["tls", "192.0.2.10", "--port", "443", "-w", str(root)], input="y\n"
-    )
+    result = runner.invoke(app, ["tls", "192.0.2.10", "--port", "443", "-w", str(root)])
     assert result.exit_code == 0, (result.output, result.exception)
     assert ("connect", ("192.0.2.10", 443)) in calls
     assert original_evidence(root, 1) == b"fictional-public-certificate"
@@ -326,14 +320,8 @@ def test_tls_dry_run_and_timeout(tmp_path, monkeypatch):
         app, ["tls", "192.0.2.10", "--port", "443", "--dry-run", "-w", str(root)]
     )
     assert result.exit_code == 0 and "no connection" in result.output
-    result = runner.invoke(
-        app, ["tls", "192.0.2.10", "--port", "443", "-w", str(root)], input="n\n"
-    )
-    assert result.exit_code == 0 and "cancelled" in result.output
     fake_tls(monkeypatch, timeout=True)
-    result = runner.invoke(
-        app, ["tls", "192.0.2.10", "--port", "443", "-w", str(root)], input="y\n"
-    )
+    result = runner.invoke(app, ["tls", "192.0.2.10", "--port", "443", "-w", str(root)])
     assert result.exit_code == 1 and "timed out" in result.output
     event = next(e for e in read_events(root) if e.get("operation") == "tls-handshake")
     assert event["status"] == "timeout"
@@ -366,7 +354,6 @@ def test_unified_scan_includes_tls_and_web(tmp_path, monkeypatch):
             "-w",
             str(root),
         ],
-        input="y\n",
     )
     assert result.exit_code == 0, (result.output, result.exception)
     assert ("connect", ("192.0.2.10", 443)) in tls_calls
@@ -391,7 +378,6 @@ def test_tls_failure_keeps_prior_scan_and_web_results(tmp_path, monkeypatch):
             "-w",
             str(root),
         ],
-        input="y\n",
     )
     assert result.exit_code == 1 and "timed out" in result.output
     assert original_evidence(root, 1) == NMAP and original_evidence(root, 2) == HEAD

@@ -8,28 +8,28 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from zeroscope.core.observations import ImportDataError
-from zeroscope.execution import process
+from zeroscope.execution import process, wordlist
 from zeroscope.execution.nmap import ExecutionError, Result
 from zeroscope.execution.nmap import plan as ip_plan
 from zeroscope.parsers import curl, gobuster
 from zeroscope.reporting.audit import record_event
 from zeroscope.storage.database import workspace_root
 
-WORD = re.compile(r"[A-Za-z0-9._~/-]{1,128}\Z")
-MAX_WORDLIST = 1024 * 1024
-MAX_WORDS = 50_000
-MAX_REQUESTS = 100_000
 MAX_EXTENSIONS = 5
 MAX_BODY = 2 * 1024 * 1024
-DIR_TIMEOUT = (600, 3600)
+MAX_THREADS = 100
+MAX_DELAY_MS = 10_000
+TIME_LIMIT = (60, 172_800)
+AUTO_TIMEOUT = (600, 43_200)
 
-# operation -> (path, curl arguments, HTTP method). This catalogue is closed.
+# operation -> (request goes to the origin root, curl arguments, HTTP method). The catalogue is
+# closed: ``robots`` always asks the origin root, every other operation asks the given URL.
 CURL_OPERATIONS = {
-    "headers": ("", ("--head",), "HEAD"),
-    "root": ("", ("--include", "--max-filesize", str(MAX_BODY)), "GET"),
-    "robots": ("/robots.txt", ("--include", "--max-filesize", str(MAX_BODY)), "GET"),
+    "headers": (False, ("--head",), "HEAD"),
+    "root": (False, ("--include", "--max-filesize", str(MAX_BODY)), "GET"),
+    "robots": (True, ("--include", "--max-filesize", str(MAX_BODY)), "GET"),
     "options": (
-        "",
+        False,
         ("--include", "--request", "OPTIONS", "--max-filesize", str(MAX_BODY)),
         "OPTIONS",
     ),
@@ -40,21 +40,37 @@ VERSION_PATTERNS = {
 }
 # Gobuster 3.8 only understands --version; 3.6 and earlier only the version subcommand.
 VERSION_OPERATIONS = {"curl": ("version",), "gobuster": ("version", "version-legacy")}
+WILDCARD = re.compile(
+    r"non existing urls\.\s*(\S+)\s*=>\s*(\d{3})\s*\(Length:\s*(\d+)\)", re.IGNORECASE
+)
 
 
 @dataclass(frozen=True)
 class DirOptions:
     method: str = "HEAD"
-    threads: int = 2
+    threads: int = 10
+    delay_ms: int = 0
     extensions: tuple[str, ...] = ()
     exclude_status: tuple[int, ...] = ()
     exclude_length: tuple[int, ...] = ()
+    max_requests: int = wordlist.DEFAULT_MAX_REQUESTS
+    time_limit: int | None = None
 
     def validate(self) -> "DirOptions":
         if self.method not in ("HEAD", "GET"):
             raise ExecutionError("Gobuster method must be HEAD or GET.")
-        if not 1 <= self.threads <= 10:
-            raise ExecutionError("Gobuster threads must be between 1 and 10.")
+        if not 1 <= self.threads <= MAX_THREADS:
+            raise ExecutionError(f"Gobuster threads must be between 1 and {MAX_THREADS}.")
+        if not 0 <= self.delay_ms <= MAX_DELAY_MS:
+            raise ExecutionError(f"Gobuster delay must be between 0 and {MAX_DELAY_MS} ms.")
+        if not 1 <= self.max_requests <= wordlist.HARD_MAX_REQUESTS:
+            raise ExecutionError(
+                f"--max-requests must be between 1 and {wordlist.HARD_MAX_REQUESTS}."
+            )
+        if self.time_limit is not None and not TIME_LIMIT[0] <= self.time_limit <= TIME_LIMIT[1]:
+            raise ExecutionError(
+                f"--gobuster-timeout must be between {TIME_LIMIT[0]} and {TIME_LIMIT[1]} seconds."
+            )
         if len(self.extensions) > MAX_EXTENSIONS or not all(
             re.fullmatch(r"[A-Za-z0-9]{1,8}", item) for item in self.extensions
         ):
@@ -71,34 +87,62 @@ class DirOptions:
             raise ExecutionError("--exclude-length requires GET: HEAD responses have no body.")
         return self
 
-    def requests(self, words: bytes) -> int:
-        total = len(words.splitlines()) * (1 + len(self.extensions))
-        if total > MAX_REQUESTS:
+    def requests(self, entries: int) -> int:
+        """Upper bound of requests per origin (each extension adds one request per entry)."""
+        total = entries * (1 + len(self.extensions))
+        if total > self.max_requests:
             raise ExecutionError(
-                f"Wordlist and extensions would exceed {MAX_REQUESTS} requests per origin."
+                f"The wordlist and extensions would send {total} requests, above the limit of "
+                f"{self.max_requests} per origin; raise it with --max-requests."
             )
         return total
 
-    def timeout(self, words: bytes) -> int:
-        estimate = 120 + self.requests(words) // (self.threads * 4)
-        return min(DIR_TIMEOUT[1], max(DIR_TIMEOUT[0], estimate))
+    def timeout(self, entries: int) -> int:
+        """Seconds allowed for one Gobuster run: explicit, or estimated from the request count."""
+        if self.time_limit is not None:
+            return self.time_limit
+        seconds = self.requests(entries) * (0.2 + self.delay_ms / 1000) / self.threads
+        return int(min(AUTO_TIMEOUT[1], max(AUTO_TIMEOUT[0], 120 + seconds)))
+
+
+def _clean_base_path(path: str) -> str:
+    """Validate the optional directory of a web URL with the rules for wordlist entries."""
+    if not path or path == "/":
+        return ""
+    trailing = path.endswith("/")
+    body = path.strip("/")
+    try:
+        _, entry = wordlist.normalize(body)
+        wordlist.check_entry(entry)
+    except wordlist.Reject as exc:
+        raise ValueError(str(exc)) from exc
+    # The caller's spelling (including any percent-encoding) is kept for the request itself.
+    return "/" + body + ("/" if trailing else "")
 
 
 def endpoint(target: str, url: str) -> str:
-    """Accept only the explicitly authorized literal-IP origin, without paths or credentials."""
+    """Accept an HTTP(S) URL on the authorized literal IP, with an optional base directory.
+
+    The origin (scheme, host and port) is the security boundary. A path is allowed because
+    other paths of the same origin may be enumerated; credentials, queries and fragments are not.
+    """
     try:
         ip = ipaddress.ip_address(ip_plan(target).target)
         gobuster.validate_url(url)
         parsed = urlsplit(url)
-        if ipaddress.ip_address(parsed.hostname or "") != ip or parsed.path not in ("", "/"):
+        if ipaddress.ip_address(parsed.hostname or "") != ip:
             raise ValueError
-        if parsed.query or parsed.fragment or "%" in url or "\\" in url:
+        if parsed.query or parsed.fragment or "\\" in url or parsed.username or parsed.password:
             raise ValueError
+        if "%" in (parsed.netloc or ""):
+            raise ValueError
+        path = _clean_base_path(parsed.path)
     except (ValueError, ImportDataError) as exc:
         raise ExecutionError(
-            "Web URL must be an HTTP(S) origin on the authorized literal IP."
+            "Web URL must be an HTTP(S) URL on the authorized literal IP, without credentials, "
+            "query or fragment, and with a plain path."
         ) from exc
-    return url.rstrip("/")
+    return f"{parsed.scheme}://{parsed.netloc}{path}"
 
 
 def origin_for(target: str, scheme: str, port: int) -> str:
@@ -107,65 +151,47 @@ def origin_for(target: str, scheme: str, port: int) -> str:
     return endpoint(target, f"{scheme}://{host}" + ("" if port == default else f":{port}"))
 
 
-def _normalize_words(raw: bytes, skip_unsafe: bool) -> tuple[bytes, int]:
-    if len(raw) > MAX_WORDLIST:
-        raise ValueError("Wordlist exceeds 1 MiB.")
-    if not skip_unsafe and re.search(rb"[\x00-\x09\x0b\x0c\x0e-\x1f\x7f]", raw):
-        raise ValueError("Wordlist contains unsupported control characters.")
-    words, skipped = [], 0
-    lines = raw.replace(b"\r\n", b"\n").split(b"\n")
-    for number, line in enumerate(lines, 1):
-        if not line or line.startswith(b"#"):
-            continue
-        try:
-            word = line.decode("ascii")
-            checked = word.removesuffix("/")
-            if not WORD.fullmatch(word) or any(
-                part in ("", ".", "..") for part in checked.split("/")
-            ):
-                raise ValueError
-        except ValueError as exc:
-            if not skip_unsafe:
-                raise ValueError(
-                    f"Wordlist contains an unsafe path entry on line {number}."
-                ) from exc
-            skipped += 1
-            continue
-        words.append(word)
-    if not words or len(words) > MAX_WORDS:
-        raise ValueError(f"Wordlist must contain 1 to {MAX_WORDS} entries.")
-    return ("\n".join(words) + "\n").encode("ascii"), skipped
+def origin_of(url: str) -> str:
+    parts = urlsplit(url)
+    return f"{parts.scheme}://{parts.netloc}"
 
 
-def load_wordlist(path: Path, *, skip_unsafe: bool = False) -> tuple[bytes, int]:
-    """Return the normalized wordlist and the number of unsafe entries left out."""
-    try:
-        if path.is_symlink() or not path.is_file():
-            raise ValueError("Wordlist must be a regular file, not a symbolic link.")
-        with path.open("rb") as stream:
-            raw = stream.read(MAX_WORDLIST + 1)
-        return _normalize_words(raw, skip_unsafe)
-    except (OSError, ValueError) as exc:
-        raise ExecutionError(f"Invalid wordlist: {exc}") from exc
+def target_url(url: str, operation: str) -> str:
+    """The URL a curl operation requests."""
+    return origin_of(url) + "/robots.txt" if CURL_OPERATIONS[operation][0] else url
+
+
+def display_url(url: str, operation: str) -> str:
+    shown = target_url(url, operation)
+    return shown + "/" if not urlsplit(shown).path else shown
+
+
+def gobuster_url(url: str) -> str:
+    """Base URL for Gobuster: a directory base always ends with a slash."""
+    path = urlsplit(url).path
+    return url if not path or path == "/" else url.rstrip("/") + "/"
 
 
 def read_wordlist(path: Path) -> bytes:
-    return load_wordlist(path)[0]
+    """Strict helper: every entry must be usable. Returns the normalized entries."""
+    prepared = wordlist.prepare(path, strict=True)
+    rooted = b"".join(b"/" + line + b"\n" for line in prepared.absolute.split(b"\n")[:-1])
+    return prepared.relative + rooted
 
 
 def plan(
     tool: str,
     operation: str,
     url: str | None = None,
-    wordlist: Path | None = None,
+    words_path: Path | None = None,
     options: DirOptions | None = None,
 ) -> tuple[str, ...]:
     if tool not in {"curl", "gobuster"}:
         raise ExecutionError("Unsupported web tool.")
-    if operation in VERSION_OPERATIONS[tool] and url is None and wordlist is None:
+    if operation in VERSION_OPERATIONS[tool] and url is None and words_path is None:
         return ("--version",) if operation == "version" else ("version",)
-    if tool == "curl" and operation in CURL_OPERATIONS and url is not None and wordlist is None:
-        path, extra, _ = CURL_OPERATIONS[operation]
+    if tool == "curl" and operation in CURL_OPERATIONS and url is not None and words_path is None:
+        extra = CURL_OPERATIONS[operation][1]
         # Certificates rarely match a literal IP; trust is not asserted for HTTPS queries.
         insecure = ("--insecure",) if url.lower().startswith("https://") else ()
         return (
@@ -184,13 +210,13 @@ def plan(
             "--max-time",
             "20",
             "--",
-            url + path,
+            target_url(url, operation),
         )
     if (
         tool == "gobuster"
         and operation == "directories"
         and url is not None
-        and wordlist is not None
+        and words_path is not None
     ):
         chosen = (options or DirOptions()).validate()
         extra: list[str] = []
@@ -202,21 +228,21 @@ def plan(
             extra += ["--status-codes-blacklist", ",".join(map(str, codes))]
         if chosen.exclude_length:
             extra += ["--exclude-length", ",".join(map(str, chosen.exclude_length))]
+        if chosen.delay_ms:
+            extra += ["--delay", f"{chosen.delay_ms}ms"]
         if url.lower().startswith("https://"):
             extra.append("--no-tls-validation")
         # No --quiet: it also hides request errors, which would make gaps look like results.
         return (
             "dir",
             "--url",
-            url,
+            gobuster_url(url),
             "--wordlist",
-            str(wordlist),
+            str(words_path),
             "--threads",
             str(chosen.threads),
             "--timeout",
             "10s",
-            "--delay",
-            "100ms",
             "--no-progress",
             "--no-color",
             "--method",
@@ -224,6 +250,22 @@ def plan(
             *extra,
         )
     raise ExecutionError("Unsupported web operation.")
+
+
+def _verify_words(url: str, words: bytes) -> int:
+    """Re-check every word and prove each request URL stays on the authorized origin."""
+    origin, base = wordlist.split_base(url)
+    count = 0
+    for line in words.decode("utf-8").split("\n")[:-1]:
+        try:
+            wordlist.check_entry(line)
+        except wordlist.Reject as exc:
+            raise ExecutionError(f"Invalid wordlist entry {line[:60]!r}: {exc}") from exc
+        wordlist.request_url(origin, base + line)
+        count += 1
+    if not count:
+        raise ExecutionError("The wordlist has no entries for this URL.")
+    return count
 
 
 def run(
@@ -237,6 +279,8 @@ def run(
     tool_version: str | None = None,
     authorized: bool = False,
     options: DirOptions | None = None,
+    wordlist_info: dict | None = None,
+    rejections: bytes | None = None,
 ) -> Result:
     root = workspace_root(root)
     if tool not in {"curl", "gobuster"}:
@@ -252,21 +296,27 @@ def run(
     if (operation == "directories") != (words is not None):
         raise ExecutionError("Directory enumeration requires a validated wordlist.")
     event_id = uuid.uuid4().hex
-    inputs, snapshot = (), None
+    inputs, snapshot, entries = [], None, 0
     if words is not None:
-        try:
-            words = _normalize_words(words, False)[0]
-        except ValueError as exc:
-            raise ExecutionError(f"Invalid wordlist: {exc}") from exc
+        entries = _verify_words(url, words)
+        (options or DirOptions()).requests(entries)
         snapshot = root / "evidence" / f"gobuster-{event_id}-wordlist.txt"
-        inputs = (("wordlist", snapshot, words),)
+        inputs.append(("wordlist", snapshot, words))
+        if rejections:
+            inputs.append(
+                (
+                    "wordlist-rejections",
+                    root / "evidence" / f"gobuster-{event_id}-rejected.txt",
+                    rejections,
+                )
+            )
     arguments = plan(tool, operation, url, snapshot, options)
     if version_query:
         timeout = process.VERSION_TIMEOUT
     elif tool == "curl":
         timeout = 30
     else:
-        timeout = (options or DirOptions()).timeout(words or b"")
+        timeout = (options or DirOptions()).timeout(entries)
     return process.execute(
         root,
         tool=tool,
@@ -279,8 +329,9 @@ def run(
         tool_version=tool_version,
         authorized=authorized,
         url=url,
-        inputs=inputs,
+        inputs=tuple(inputs),
         event_id=event_id,
+        details={"wordlist": wordlist_info, "entries": entries} if words is not None else None,
     )
 
 
@@ -302,6 +353,22 @@ def request_errors(result: Result) -> int:
     return sum(line.startswith(b"[ERROR]") for line in result.stderr.splitlines())
 
 
+def wildcard_advice(result: Result, method: str) -> str | None:
+    """Explain Gobuster's wildcard stop with the exact options that would get past it."""
+    text = (result.stderr + b"\n" + result.stdout).decode("utf-8", errors="replace")
+    match = WILDCARD.search(text)
+    if not match:
+        return None
+    status, length = match[2], match[3]
+    advice = (
+        f"the server answers paths that do not exist with HTTP {status} (length {length}), so "
+        f"Gobuster cannot tell real results apart. Re-run with --exclude-status {status}"
+    )
+    if method == "GET":
+        return advice + f", or --exclude-length {length} to keep other {status} responses."
+    return advice + f", or use --gobuster-method GET with --exclude-length {length}."
+
+
 def import_result(
     root: Path,
     tool: str,
@@ -319,7 +386,7 @@ def import_result(
         if tool == "curl":
             if partial:
                 raise ExecutionError("Incomplete HTTP responses are retained, not imported.")
-            full = url + CURL_OPERATIONS[operation][0]
+            full = target_url(url, operation)
             observations = curl.parse(data, full, headers_only=operation == "headers")
             # The marker keeps OPTIONS responses out of cross-request comparisons.
             context = full + ("#OPTIONS" if operation == "options" else "")
@@ -329,10 +396,11 @@ def import_result(
             if not observations.resources:
                 return process.ImportOutcome(None, "empty")
             if method == "HEAD":
-                # Gobuster reports the length of the absent HEAD body, not the resource size.
+                # Gobuster reports the length of the absent HEAD body, not the resource size:
+                # the size is unknown, which is different from a size of zero.
                 for resource in observations.resources:
                     resource.size = None
-            context = url
+            context = gobuster_url(url)
         else:
             raise ExecutionError("Unsupported web import.")
         return process.store(

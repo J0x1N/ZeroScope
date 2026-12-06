@@ -24,9 +24,12 @@ zeroscope scan 192.0.2.10 --wordlist ./paths.txt
 ```
 
 `192.0.2.10` is a documentation placeholder; use only an address you are authorized to assess.
-`scan` shows the workspace, scope, dependencies and exact Nmap command and asks for confirmation.
-After the port inventory it lists the exact follow-up queries for the open ports and asks again.
-It ends with a dashboard and prints the commands for target details, report and audit export.
+Running the command with a target **is** the authorization: `scan` shows the workspace, scope,
+dependencies and exact commands, then runs the configured flow without asking per tool or stage.
+Safety comes from technical validation (one literal IP, a closed operation catalogue, origin
+checks on every request, no automatic scope expansion), the full audit log and `--dry-run`, not
+from repeated questions. It ends with a dashboard and prints the commands for target details,
+report and audit export.
 
 ## Requirements and installation
 
@@ -123,11 +126,13 @@ or DNS answers are recorded but never queried.
 1. **Workspace.** `-w` if given; otherwise the current directory when it is a workspace; otherwise
    `~/zeroscope/ip-TARGET` (`$ZEROSCOPE_HOME` replaces `~/zeroscope`). A new workspace is created
    only after authorization.
-2. **Preview and first confirmation.** Scope, profile, available tools, exact Nmap arguments,
-   explicitly requested queries and the catalogue of possible follow-ups.
+2. **Preview.** Scope, profile, available tools, exact Nmap arguments, explicitly requested
+   queries and the catalogue of possible follow-ups. The command itself is the authorization, which
+   is recorded in the audit log together with the displayed plan.
 3. **Port inventory** with the selected Nmap profile, imported automatically.
-4. **Follow-up selection** from ports Nmap reported `open`, shown with their exact arguments, and a
-   **second confirmation**. Declining keeps the inventory.
+4. **Follow-up selection** from ports Nmap reported `open`, shown with their exact arguments and
+   recorded as part of the authorization. There is no second question; use `--ports-only` or
+   `--skip KIND` to leave queries out.
 5. **Queries**, one at a time; each result is imported and a failure does not discard earlier ones.
 6. **Summary table, analysis and dashboard.**
 
@@ -150,7 +155,7 @@ compatibility but no longer needed.
 
 | Exit code | Meaning |
 | --- | --- |
-| 0 | Finished; includes cancelled or declined operations and skipped optional tools |
+| 0 | Finished; includes skipped optional tools |
 | 1 | A step failed or returned partial results; completed results are retained |
 | 3 | The operation ran but its audit completion could not be recorded |
 | 130 | Interrupted; completed results are retained |
@@ -199,8 +204,10 @@ outside ZeroScope can still be imported with `import nmap`.
 ## Web enumeration
 
 A web origin is `http(s)://` plus the same literal IP as the target and an optional port, without
-credentials, path, query or fragment. During `scan`, HTTP or HTTPS is decided by which one actually
-answers (the expected scheme is tried first).
+credentials, query or fragment. **The origin (scheme, host and port) is the security boundary**,
+not the directory of the URL: `--url http://192.0.2.10:8080/app/` is allowed and the wordlist can
+also reach other routes of the same origin (see below). During `scan`, HTTP or HTTPS is decided by
+which one actually answers (the expected scheme is tried first).
 
 | Operation | Request | When |
 | --- | --- | --- |
@@ -220,20 +227,50 @@ claimed.
 | Setting | Default | Limits |
 | --- | --- | --- |
 | `--gobuster-method` | `HEAD` | `HEAD` or `GET` |
-| `--threads` | 2 (with 100 ms delay, 10 s per request) | 1–10 |
+| `--threads` | 10 (Gobuster's default; 10 s per request) | 1–100 |
+| `--delay` | 0 ms | 0–10,000 ms between requests of each worker |
 | `--extensions` | none | up to 5 |
 | `--exclude-status` | only 404 hidden | up to 20 extra codes |
 | `--exclude-length` | none | up to 10; `GET` only |
-| Wordlist | — | 1 MiB, 50,000 entries, 100,000 requests per origin |
-| Operation timeout | derived from request count | 600–3,600 s |
+| `--max-requests` | 1,000,000 per origin | 1–50,000,000 |
+| `--gobuster-timeout` | derived from request count and threads | 60–172,800 s (derived: 600–43,200 s) |
+| Wordlist file | — | any readable regular file, up to 512 MiB, read in a stream |
 
-Wordlists must contain safe relative paths; blank lines and `#` comments are ignored. An entry
-with spaces, `..`, `%`, `?` or similar rejects the list unless `--skip-unsafe-words` leaves those
-entries out. The normalized list is stored as evidence with its SHA-256. Sizes are stored only for
-`GET`; with `HEAD` Gobuster reports 0. If Gobuster times out, is interrupted or reports failed
-requests, complete result lines are imported and the step is marked partial. Gobuster adds its own
-preliminary requests; a server that answers every path needs `--exclude-status` or
-`--exclude-length`. There is no virtual-host or `Host` header option.
+The wordlist is a local file anywhere on the system, for example
+`/usr/share/wordlists/dirb/common.txt`, `/usr/share/seclists/Discovery/Web-Content/common.txt` or
+`~/wordlists/custom.txt`. It is opened read-only, hashed while it is read and never modified; it
+does not need to be inside the workspace. Large lists are read progressively (no full load into
+memory) and no longer have the old 50,000-entry limit.
+
+**Entry validation** treats every line as the text of a URL path (see
+[OSCP+ compliance](docs/OSCP_COMPLIANCE.md#path-enumeration-versus-path-traversal)):
+
+- Accepted: `@`, `_`, `-`, `~`, `$`, `.svn`, `.git`, `.git/HEAD`, `.well-known/...`, hidden
+  files, extensions, nested directories, trailing slashes, names containing dots such as `..foo`
+  or `a..b`, spaces, Unicode, other valid URL characters and percent-encoding (`%41` is `A`,
+  `%20` is a space, `%25` is `%`). A leading `/` makes an entry origin-absolute.
+- Not requested, and reported with its line number and reason: an absolute URL or `//host`
+  (it would change protocol, host or port), `?` and `#` (query and fragment are not path text),
+  backslashes, control characters, NUL and encoded line breaks, invalid UTF-8, encoded `/` or `\`
+  inside a name, entries over 2,048 characters, and dot segments (`.`, `..`, `...`, also
+  encoded, double-encoded, `..;/` or fullwidth forms).
+- Blank lines and `#` comment lines, BOM, CRLF or LF line endings, and duplicates are handled and
+  counted. Unusable entries are skipped and listed; `--strict-wordlist` aborts instead.
+
+Every request URL is built with the Python URL library and its scheme, host and port are checked
+against the authorized origin before anything runs; wordlist content is never part of a command
+line and is never executed. With a base path (`/app/`), relative entries are requested below it
+and entries beginning with `/` are requested from the origin root, in at most two Gobuster runs.
+To enumerate the root of the same server, use the origin itself or origin-absolute entries.
+
+The normalized list, the rejected entries and the SHA-256 and path of the original file are stored
+as evidence of the run. Sizes are stored only for `GET`; with `HEAD` Gobuster reports 0, which is
+recorded as an unknown size, not as zero. If Gobuster times out, is interrupted or reports failed
+requests, complete result lines are imported and the step is marked partial. Gobuster runs without
+`--quiet`, so request errors stay visible. A main page that answers 403 does not stop enumeration.
+Gobuster 3.8.2 stops when the server answers nonexistent paths with a fixed response; ZeroScope
+prints the exact `--exclude-status` or `--exclude-length` choice that gets past it. There is no
+virtual-host or `Host` header option.
 
 `GET`, `HEAD` and `OPTIONS` are intended to be read-only, but a server can implement them
 incorrectly; review the target and wordlist before authorizing. Responses can contain session
@@ -270,7 +307,7 @@ whose version cannot be recognized are not used. Original output bytes are store
 including partial output after a timeout or Ctrl+C. Failed, incomplete or out-of-scope results are
 retained as evidence but not imported. Output identical to an earlier import is kept as new
 evidence and linked to that import. Only one network execution per workspace runs at a time.
-Authorization decisions, including refusals of follow-ups, are recorded.
+The explicit command that authorizes each plan is recorded with the plan.
 
 `doctor` lists tools; with `-w` (or inside a workspace) it also runs and audits their local version
 queries. `--dry-run` runs no tool, opens no connection and creates no workspace; it is recorded
@@ -288,8 +325,8 @@ bash scripts/lab/run-lab-test.sh
 
 It starts fictional HTTP, HTTPS and greeting services on `127.0.0.1` only, checks that dry-run
 creates nothing, runs the integrated scan with Gobuster, a Gobuster `GET` run, a greeting read,
-the report and the private audit export, and verifies the archive hashes and records. You answer
-the confirmations yourself. It needs `nmap`, `curl`, `gobuster`, `openssl` and `python3`. Other
+the report and the private audit export, and verifies the archive hashes and records. It asks
+no questions; read the printed plans. It needs `nmap`, `curl`, `gobuster`, `openssl` and `python3`. Other
 services already listening on `127.0.0.1` are also queried.
 
 ## Local workspaces, imports and review
@@ -388,7 +425,7 @@ the command does not start. If recording completion fails, ZeroScope reports an 
 with code 3 when the command had otherwise succeeded, and the record remains `started` or
 `audit-incomplete`. A `started` entry can also indicate a forced termination. A command that
 selects or creates its workspace is recorded there from that moment, with the whole captured
-output; refused first confirmations create no workspace and therefore no record. Commands
+output; refused targets create no workspace and therefore no record. Commands
 without an identifiable workspace cannot be associated with an audit log. Audit export is
 excluded to avoid recursion.
 

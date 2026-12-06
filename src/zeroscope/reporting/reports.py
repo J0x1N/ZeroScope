@@ -100,7 +100,13 @@ def report(root: Path, target: str | None = None, language: str = "es") -> str:
         for r in view.data["ports"]
     ]
     resources = [
-        [safe_url(r["url"]), r["status"], r["size"], safe_url(r["redirect"]), r["import_id"]]
+        [
+            safe_url(r["url"]),
+            r["status"],
+            r["size"] if r["size"] is not None else ("desconocido" if es else "unknown"),
+            safe_url(r["redirect"]),
+            r["import_id"],
+        ]
         for r in view.data["resources"]
     ]
     headers = [
