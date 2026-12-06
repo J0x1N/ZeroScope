@@ -1,7 +1,6 @@
 """Integrated flow, new integrations and regressions for failures observed on Kali."""
 
 import io
-import os
 import struct
 import subprocess
 import uuid
@@ -9,6 +8,7 @@ import zipfile
 from pathlib import Path
 
 import pytest
+from conftest import fake_binary
 from typer.testing import CliRunner
 
 from zeroscope.cli.main import app
@@ -159,7 +159,7 @@ def fake_tools(monkeypatch, xml, *, missing=(), behaviour=None):
     def which(tool):
         if tool in missing:
             return None
-        return f"{tool}.exe" if os.name == "nt" else f"/fake/{tool}"
+        return fake_binary(tool)
 
     monkeypatch.setattr("shutil.which", which)
     monkeypatch.setattr(subprocess, "Popen", Process)

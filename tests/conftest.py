@@ -1,7 +1,24 @@
+import os
 import socket
 import subprocess
+import tempfile
+from pathlib import Path
 
 import pytest
+
+# The unpatched process creator, for the few tests that run a real child process.
+REAL_POPEN = subprocess.Popen
+
+
+def fake_binary(tool: str) -> str:
+    """An absolute path that does not exist, as ``shutil.which`` would return for a tool."""
+    name = tool + (".exe" if os.name == "nt" else "")
+    return str(Path(tempfile.gettempdir()) / "zeroscope-fake-bin" / name)
+
+
+@pytest.fixture
+def real_processes(monkeypatch):
+    monkeypatch.setattr(subprocess, "Popen", REAL_POPEN)
 
 
 @pytest.fixture(autouse=True)

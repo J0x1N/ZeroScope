@@ -1,8 +1,8 @@
-import os
 import subprocess
 from pathlib import Path
 
 import pytest
+from conftest import fake_binary
 from typer.testing import CliRunner
 
 from zeroscope.cli.main import app
@@ -49,9 +49,7 @@ def fake_tools(monkeypatch, *, fail_nmap=False, fail_curl=False):
         def kill(self):
             self.returncode = -9
 
-    monkeypatch.setattr(
-        "shutil.which", lambda tool: f"{tool}.exe" if os.name == "nt" else f"/fake/{tool}"
-    )
+    monkeypatch.setattr("shutil.which", fake_binary)
     monkeypatch.setattr(subprocess, "Popen", Process)
     return calls
 

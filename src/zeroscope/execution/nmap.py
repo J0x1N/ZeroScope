@@ -2,7 +2,6 @@
 
 import ipaddress
 import json
-import os
 import shutil
 import subprocess
 import threading
@@ -19,6 +18,8 @@ from defusedxml.common import DefusedXmlException
 
 from zeroscope.core.observations import ImportDataError
 from zeroscope.core.workspace import WorkspaceError
+from zeroscope.execution import runtime
+from zeroscope.execution.runtime import ExecutionError, _bytes, _stop
 from zeroscope.parsers import nmap
 from zeroscope.reporting.audit import digest, record_event, source_snapshot
 from zeroscope.storage.database import MAX_INPUT_SIZE, save_import, workspace_root
@@ -32,11 +33,6 @@ PROFILES = {
     "tcp-full": (("-p", "1-65535"), 7200, "all 65,535 TCP ports (1-65535)"),
 }
 PROGRESS_INTERVAL = 5.0
-STOP_TIMEOUT = 10
-
-
-class ExecutionError(Exception):
-    """An operation could not safely execute or be recorded."""
 
 
 @dataclass(frozen=True)
@@ -97,27 +93,6 @@ def executable() -> str | None:
     return shutil.which("nmap")
 
 
-def _bytes(value: bytes | str | None) -> bytes:
-    if isinstance(value, bytes):
-        return value
-    return (value or "").encode("utf-8", errors="replace")
-
-
-def _stop(process) -> tuple[bytes, bytes]:
-    try:
-        process.kill()
-    except OSError:
-        pass  # The child may already have exited.
-    try:
-        # A surviving grandchild could hold the pipes open; never wait indefinitely.
-        stdout, stderr = process.communicate(timeout=STOP_TIMEOUT)
-        return _bytes(stdout), _bytes(stderr)
-    except subprocess.TimeoutExpired as exc:
-        return _bytes(exc.stdout), _bytes(exc.stderr)
-    except (OSError, ValueError):
-        return b"", b""
-
-
 def run_operation(
     root: Path,
     operation: str,
@@ -132,11 +107,7 @@ def run_operation(
         root = workspace_root(root)
     except WorkspaceError as exc:
         raise ExecutionError(f"Invalid workspace: {exc}") from exc
-    binary = executable()
-    if not binary:
-        raise ExecutionError("Nmap is not available on PATH.")
-    if os.name == "nt" and Path(binary).suffix.lower() != ".exe":
-        raise ExecutionError("On Windows Nmap must be an executable, not a command script.")
+    binary = runtime.vet(executable(), "nmap")
     if operation == "version" and target is None:
         arguments = ("--version",)
         timeout = 10
@@ -164,6 +135,7 @@ def run_operation(
                 "operation": operation,
                 "timeout_seconds": timeout,
                 "authorization": "explicit-command" if operation in PROFILES else None,
+                **runtime.identify(binary),
             },
             source_snapshot(),
         )
@@ -177,12 +149,15 @@ def run_operation(
     stop_progress = threading.Event()
     progress_thread = None
     try:
-        process = subprocess.Popen(
-            command,
-            shell=False,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+        process = runtime.Bounded(
+            subprocess.Popen(
+                command,
+                shell=False,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=runtime.clean_environment(),
+            )
         )
         if progress is not None:
 
@@ -197,7 +172,13 @@ def run_operation(
             progress_thread.start()
         stdout, stderr = process.communicate(timeout=timeout)
         stdout, stderr, code = _bytes(stdout), _bytes(stderr), process.returncode
-        if code != 0:
+        if process.overflow:
+            status = "failed"
+            failure = (
+                f"Nmap output exceeded {process.limit} bytes; the child was stopped "
+                "and the truncated output was retained."
+            )
+        elif code != 0:
             status = "failed"
     except subprocess.TimeoutExpired:
         assert process is not None

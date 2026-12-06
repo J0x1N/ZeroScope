@@ -4,6 +4,7 @@ import hashlib
 import html
 import json
 import re
+import unicodedata
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
@@ -15,6 +16,7 @@ from zeroscope.storage.views import read_view
 BEGIN = "<!-- zeroscope:begin -->"
 END = "<!-- zeroscope:end -->"
 HEADERS = {"server", "content-type", "content-length", "location", "allow"}
+HIDDEN = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 
 
 def redact(value: object) -> str:
@@ -26,9 +28,10 @@ def redact(value: object) -> str:
         text,
     )
     text = re.sub(r"(?i)(https?://)[^/@\s]+@", r"\1[REDACTED]@", text)
+    # The name may be a compound such as access_token, client_secret or PHPSESSID.
     text = re.sub(
-        r"(?i)\b(password|passwd|pwd|token|secret|api[_-]?key|session(?:id)?)"
-        r"([\"']?\s*[:=]\s*[\"']?)([^\s,;&\"']+)",
+        r"(?i)([a-z0-9_-]*(?:password|passwd|pwd|token|secret|api[_-]?key|session(?:id)?|sessid"
+        r"|credential|jwt)[a-z0-9_-]*)([\"']?\s*[:=]\s*[\"']?)([^\s,;&\"']+)",
         r"\1\2[REDACTED]",
         text,
     )
@@ -38,7 +41,9 @@ def redact(value: object) -> str:
 def md(value: object) -> str:
     """Escape untrusted values so they cannot create Markdown or HTML structure."""
     value = redact(value)
-    value = re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", value)
+    # Control and format characters (ANSI escapes, bidirectional overrides, line separators) must
+    # not reach an editor or a Markdown renderer as instructions or as visual spoofing.
+    value = "".join(" " if unicodedata.category(c) in HIDDEN else c for c in value)
     value = html.escape(value, quote=True)
     return re.sub(r"([\\`*_{}\[\]()#+.!|>~-])", r"\\\1", value)
 

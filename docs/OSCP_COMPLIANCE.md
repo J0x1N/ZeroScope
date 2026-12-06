@@ -18,6 +18,12 @@ The student must review the applicable rules and assemble the required complete 
 The exam guide currently asks for scripts and PoCs as text inside the submitted PDF; the private
 ZIP is a working audit artifact and is not itself the specified exam submission format.
 
+The [security audit](SECURITY_AUDIT.md) (phase 8) lists, for every operation, the tool, the exact
+arguments, the restriction considered and whether it was really tested, simulated or is still
+pending. It is an engineering review, not an OffSec determination. The official exam guide could
+not be retrieved verbatim by the automated check that the audit used (HTTP 403); read the current
+guide yourself and do not rely on this document for what it says.
+
 ## Network operations
 
 Network operations are limited to one explicitly authorized literal IP. Running a command with
@@ -43,8 +49,17 @@ it against the current rules like every other operation.
 
 Path enumeration with a wordlist sends many requests. It runs only when a wordlist is supplied
 and is not vulnerability detection: results are stored without interpretation. HTTP and TLS
-certificate trust is not verified. `GET`, `HEAD` and `OPTIONS` may still change state on a server
-that implements them incorrectly.
+certificate trust is not verified: the TLS handshake, curl `--insecure` and Gobuster
+`--no-tls-validation` read what the server presents, so a TLS result says nothing about whether the
+certificate is valid or belongs to the host. `GET`, `HEAD` and `OPTIONS` may still change state on
+a server that implements them incorrectly. The anonymous LDAP rootDSE read, the SMB2 `NEGOTIATE`
+and `OPTIONS` are descriptive queries whose admissibility OffSec has not confirmed. In `scan`,
+`--skip ldap` and `--skip smb` omit the first two. `OPTIONS` is part of every web follow-up of
+`scan` (together with `GET /` and `GET /robots.txt`) and of `web --get`; `--skip web` omits the
+whole web follow-up, and `web` without `--get` sends only the `HEAD` query.
+
+Port-database names from Nmap without `-sV` are labels, not identified services, and previously
+recorded results are history, not the current state of the target.
 
 ## Path enumeration versus path traversal
 
@@ -102,7 +117,11 @@ organize recorded facts. These technical limitations alone do not establish exam
 Each tool or socket query records its start before running, then exact arguments, version, timing,
 return code, output bytes and SHA-256; authorization decisions are recorded too. If completion
 cannot be recorded, ZeroScope says the execution is not fully documented and does not report
-success. Commands run outside ZeroScope, and external tools' internal behavior, are not recorded.
+success (exit code 3). Commands run outside ZeroScope, and external tools' internal behavior, are
+not recorded. The start event also names the exact binary executed (real path and SHA-256), output
+that exceeds a tool's limit is marked failed and kept truncated, and a damaged audit line is
+reported rather than hidden. The audit log is not tamper-evident, and the private archive contains
+unredacted output that may include secrets; the redacted archive is best-effort and incomplete.
 
 ### Nmap version-detection review
 

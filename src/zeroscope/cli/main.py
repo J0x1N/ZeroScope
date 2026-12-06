@@ -1,6 +1,7 @@
 """The ZeroScope command-line entry point."""
 
 import json
+import os
 from enum import StrEnum
 from importlib.metadata import version
 from pathlib import Path
@@ -345,7 +346,11 @@ def evidence(
     try:
         data = original_evidence(workspace_root(workspace), import_id)
         try:
-            with output.open("xb") as file:
+            # Original evidence can hold cookies or tokens: owner-only, never over a file or link.
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+            if output.is_symlink():
+                raise OSError("refusing to write through a symbolic link")
+            with os.fdopen(os.open(output, flags, 0o600), "wb") as file:
                 try:
                     file.write(data)
                 except OSError:

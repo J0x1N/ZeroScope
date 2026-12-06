@@ -22,6 +22,20 @@ class WorkspaceError(Exception):
     """A workspace could not be created or inspected."""
 
 
+def harden(path: Path) -> None:
+    """Make a workspace directory private to its owner (evidence can hold cookies or tokens)."""
+    if os.name != "nt" and path.is_dir() and not path.is_symlink():
+        try:
+            path.chmod(0o700)
+        except OSError:
+            pass  # Not owned by this user, or on a file system without permissions.
+
+
+def private_directory(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    harden(path)
+
+
 def init_workspace(path: Path) -> Path:
     root = path.expanduser().resolve()
     marker = root / MARKER
@@ -31,8 +45,8 @@ def init_workspace(path: Path) -> Path:
     try:
         root.mkdir(parents=True, exist_ok=True)
         for directory in WORKSPACE_DIRECTORIES:
-            (root / directory).mkdir(exist_ok=True)
-        marker.parent.mkdir(exist_ok=True)
+            private_directory(root / directory)
+        private_directory(marker.parent)
         metadata = WorkspaceMetadata(format_version=1, created_at=datetime.now(UTC))
         with marker.open("x", encoding="utf-8") as file:
             file.write(metadata.model_dump_json(indent=2) + "\n")

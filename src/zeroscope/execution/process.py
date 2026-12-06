@@ -1,8 +1,6 @@
 """Shared audited execution of one fixed external command, without a shell."""
 
-import os
 import re
-import shutil
 import subprocess
 import time
 import uuid
@@ -12,42 +10,26 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from zeroscope.core.observations import DuplicateImportError, Observations
-from zeroscope.execution.nmap import ExecutionError, Result, _bytes, _stop
+from zeroscope.execution import runtime
+from zeroscope.execution.nmap import Result
+from zeroscope.execution.runtime import (  # noqa: F401
+    DependencyError,
+    ExecutionError,
+    _bytes,
+    _stop,
+    clean_environment,
+    locate,
+)
 from zeroscope.reporting.audit import digest, record_event, source_snapshot
 from zeroscope.storage.database import save_import
 
-PROXY_VARIABLES = frozenset({"http_proxy", "https_proxy", "all_proxy", "no_proxy"})
 VERSION_TIMEOUT = 10
-
-
-class DependencyError(ExecutionError):
-    """A required external tool is not installed."""
 
 
 @dataclass(frozen=True)
 class ImportOutcome:
     identifier: int | None
     status: str  # imported, duplicate, partial or empty
-
-
-def clean_environment(extra: dict[str, str] | None = None) -> dict[str, str]:
-    """Drop variables that could redirect requests or reconfigure a client library."""
-    env = {
-        key: value
-        for key, value in os.environ.items()
-        if key.casefold() not in PROXY_VARIABLES and not key.upper().startswith("LDAP")
-    }
-    env.update(extra or {})
-    return env
-
-
-def locate(tool: str) -> str:
-    binary = shutil.which(tool)
-    if not binary:
-        raise DependencyError(f"{tool} is not available on PATH.")
-    if os.name == "nt" and Path(binary).suffix.lower() != ".exe":
-        raise ExecutionError("On Windows external tools must be executables, not command scripts.")
-    return binary
 
 
 def _first_line(*streams: bytes) -> str | None:
@@ -83,6 +65,7 @@ def execute(
     inputs: tuple[tuple[str, Path, bytes], ...] = (),
     event_id: str | None = None,
     details: dict | None = None,
+    max_output: int | None = None,
 ) -> Result:
     """Audit, run and retain the output of an argument vector built by a closed catalogue."""
     event_id = event_id or uuid.uuid4().hex
@@ -103,6 +86,7 @@ def execute(
                 "url": url,
                 "timeout_seconds": timeout,
                 "authorization": "explicit-command" if authorized else None,
+                **runtime.identify(binary),
                 **(details or {}),
             },
             source_snapshot(),
@@ -135,17 +119,26 @@ def execute(
     started = time.monotonic()
     process = None
     try:
-        process = subprocess.Popen(
-            [binary, *arguments],
-            shell=False,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=clean_environment() if env is None else env,
+        process = runtime.Bounded(
+            subprocess.Popen(
+                [binary, *arguments],
+                shell=False,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=clean_environment() if env is None else env,
+            ),
+            max_output,
         )
         stdout, stderr = process.communicate(timeout=timeout)
         stdout, stderr, code = _bytes(stdout), _bytes(stderr), process.returncode
-        if code != 0:
+        if process.overflow:
+            status = "failed"
+            failure = (
+                f"{tool} output exceeded {process.limit} bytes; the process was stopped "
+                "and the truncated output was retained."
+            )
+        elif code != 0:
             status = "failed"
     except subprocess.TimeoutExpired:
         assert process is not None

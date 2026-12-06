@@ -299,15 +299,25 @@ import the supported outputs.
 
 ## Execution, evidence and audit
 
-External tools receive a fixed argument vector built by ZeroScope, without a shell, with proxy and
-`LDAP*` environment variables removed. Before each tool or socket query a private start event and a
-source snapshot are written; if that fails, nothing is sent. The completion event records exact
-arguments, tool version, timing, status, return code, stdout, stderr and evidence hashes. Tools
-whose version cannot be recognized are not used. Original output bytes are stored in `evidence/`,
-including partial output after a timeout or Ctrl+C. Failed, incomplete or out-of-scope results are
-retained as evidence but not imported. Output identical to an earlier import is kept as new
-evidence and linked to that import. Only one network execution per workspace runs at a time.
-The explicit command that authorizes each plan is recorded with the plan.
+External tools receive a fixed argument vector built by ZeroScope, without a shell, with proxy,
+loader-injection, tool-configuration and `LDAP*` environment variables removed. A tool is run only
+from an absolute path (not a world-writable file on POSIX); the start event records its real path
+and SHA-256. Before each tool or socket query a private start event and a source snapshot are
+written; if that fails, nothing is sent. The completion event records exact arguments, tool
+version, timing, status, return code, stdout, stderr and evidence hashes. Tools whose version
+cannot be recognized are not used. Original output bytes are stored in `evidence/`, including
+partial output after a timeout or Ctrl+C. Each tool's output is capped (curl about 2.25 MiB,
+dig and ldapsearch 8 MiB, others 50 MiB); a runaway response stops the child, is marked `failed`
+and its truncated bytes are kept. Failed, incomplete or out-of-scope results are retained as
+evidence but not imported. Output identical to an earlier import is kept as new evidence and
+linked to that import. Only one network execution per workspace runs at a time. The explicit
+command that authorizes each plan is recorded with the plan.
+
+The audit log is read tolerantly: a damaged line is reported as `malformed-audit-line` and never
+makes the log unreadable. On POSIX, the workspace, audit log, evidence and archives are created
+owner-only. HTTPS and TLS queries do **not** verify certificate trust. Redaction in the shareable
+archive is best-effort. See the [security audit](docs/SECURITY_AUDIT.md) for findings, pending
+items and the per-operation compliance matrix; it does not establish OSCP+ approval.
 
 `doctor` lists tools; with `-w` (or inside a workspace) it also runs and audits their local version
 queries. `--dry-run` runs no tool, opens no connection and creates no workspace; it is recorded

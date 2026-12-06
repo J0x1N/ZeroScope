@@ -1,10 +1,10 @@
-import os
 import subprocess
 import time
 import zipfile
 from pathlib import Path
 
 import pytest
+from conftest import fake_binary
 from typer.testing import CliRunner
 
 from zeroscope.cli.main import app
@@ -46,7 +46,7 @@ def fake_process(monkeypatch, *, scan_output=XML, mode="success"):
         def kill(self):
             self.killed = True
 
-    monkeypatch.setattr(nmap, "executable", lambda: "nmap.exe" if os.name == "nt" else "/fake/nmap")
+    monkeypatch.setattr(nmap, "executable", lambda: fake_binary("nmap"))
     monkeypatch.setattr(subprocess, "Popen", Process)
     return calls
 
@@ -303,7 +303,7 @@ def test_periodic_elapsed_callback(tmp_path, monkeypatch):
             time.sleep(0.03)
             return XML, b""
 
-    monkeypatch.setattr(nmap, "executable", lambda: "nmap.exe" if os.name == "nt" else "/fake/nmap")
+    monkeypatch.setattr(nmap, "executable", lambda: fake_binary("nmap"))
     monkeypatch.setattr(subprocess, "Popen", Process)
     monkeypatch.setattr(nmap, "PROGRESS_INTERVAL", 0.002)
     nmap.run_operation(

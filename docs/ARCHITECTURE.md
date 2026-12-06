@@ -110,10 +110,28 @@ most eight follow-ups per kind. `core.workspace.default_workspace` selects the c
 or a per-address directory under `~/zeroscope` (`ZEROSCOPE_HOME`). `execution.lock` allows one
 network execution per workspace.
 
+`execution.runtime` holds the plumbing shared by every external-tool runner (Nmap included):
+`clean_environment` (drops proxy, loader-injection, tool-configuration and `LDAP*` variables),
+`vet`/`locate` (absolute path required, `.exe` on Windows, world-writable files refused on
+POSIX), `identify` (real path and SHA-256 recorded in the audit start event) and `Bounded`, a
+`Popen` wrapper that reads stdout and stderr in threads up to a per-call byte limit, stops the
+child on overflow, and keeps the truncated bytes. `core.filelock` is the small cross-platform file
+lock (`flock` / `msvcrt.locking`) used by the audit appender and the network execution lock.
+
 `execution.process` is the shared runner for curl, Gobuster, dig and ldapsearch: audit start
-before launch, no shell, no standard input, environment without proxy or `LDAP*` variables,
-timeout and interruption handling, stdout/stderr evidence with hashes, and linking of the import
-to the execution event. Versions must match a known pattern before a tool is used.
+before launch, no shell, no standard input, cleaned environment, bounded output (curl about
+2.25 MiB, dig and ldapsearch 8 MiB, default 50 MiB), timeout and interruption handling,
+stdout/stderr evidence with hashes, and linking of the import to the execution event. Versions
+must match a known pattern before a tool is used.
+
+`reporting.audit` appends one JSON record per write under a thread lock and a file lock, then
+`fsync`s it; a missing terminator from an earlier crash is repaired by starting the new record on
+a fresh line. `read_events` splits on `\n` bytes only (never on Unicode separators in tool
+output) and turns damaged lines into `malformed-audit-line` events instead of failing.
+`core.workspace.private_directory` and `harden` create or tighten sensitive directories to
+owner-only on POSIX. Archives and restored evidence are created `O_EXCL`, owner-only, never
+through a symbolic link, and a failed archive write leaves no partial file. See the
+[security audit](SECURITY_AUDIT.md).
 
 `execution.web` holds the closed curl and Gobuster catalogue. Only a literal-IP HTTP(S) origin
 matching the authorized target is accepted, optionally with a validated base path; the origin

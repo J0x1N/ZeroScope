@@ -8,7 +8,12 @@ from pathlib import Path
 
 from zeroscope.core.observations import DuplicateImportError, ImportDataError, Observations
 from zeroscope.core.provenance import service_provenance
-from zeroscope.core.workspace import WorkspaceError, inspect_workspace
+from zeroscope.core.workspace import (
+    WORKSPACE_DIRECTORIES,
+    WorkspaceError,
+    harden,
+    inspect_workspace,
+)
 
 DATABASE = Path(".zeroscope") / "zeroscope.sqlite3"
 MAX_INPUT_SIZE = 50 * 1024 * 1024
@@ -59,6 +64,9 @@ def workspace_root(path: Path) -> Path:
     root, _, missing = inspect_workspace(path)
     if missing:
         raise WorkspaceError("Workspace directories are missing: " + ", ".join(missing))
+    # Workspaces created before directories were private are tightened when they are used.
+    for name in (".zeroscope", *WORKSPACE_DIRECTORIES):
+        harden(root / name)
     return root
 
 

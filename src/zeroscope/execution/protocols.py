@@ -32,6 +32,7 @@ LABEL = r"(?!-)[A-Za-z0-9_-]{1,63}"
 DOMAIN = re.compile(rf"{LABEL}(?:\.{LABEL})*\.?\Z")
 TIMEOUT = 20
 MAX_ATTRIBUTES = 100
+OUTPUT_LIMIT = 8 * 1024 * 1024  # a rootDSE or a few DNS records are tiny
 
 
 def validate_port(port: int) -> int:
@@ -128,6 +129,7 @@ def run(
         tool_version=tool_version,
         authorized=authorized,
         env=process.clean_environment(extra),
+        max_output=OUTPUT_LIMIT,
     )
 
 

@@ -2,7 +2,9 @@
 
 import hashlib
 import json
+import os
 import sys
+import threading
 import time
 import uuid
 from contextlib import redirect_stderr, redirect_stdout
@@ -12,6 +14,8 @@ from pathlib import Path
 
 from typer.core import TyperGroup
 
+from zeroscope.core import filelock
+from zeroscope.core.workspace import private_directory
 from zeroscope.storage.database import list_rows
 
 
@@ -56,7 +60,8 @@ def fingerprint(snapshot: dict[str, bytes]) -> str:
 def record_event(root: Path, event: dict, snapshot: dict[str, bytes] | None = None) -> None:
     """Store a private event. Future execution engines may provide the same event fields."""
     directory = root / ".zeroscope" / "audit"
-    directory.mkdir(parents=True, exist_ok=True)
+    private_directory(directory.parent)
+    private_directory(directory)
     if snapshot is not None:
         identity = fingerprint(snapshot)
         archive = directory / "sources" / identity
@@ -68,20 +73,69 @@ def record_event(root: Path, event: dict, snapshot: dict[str, bytes] | None = No
             elif digest(path.read_bytes()) != digest(data):
                 raise OSError("Stored audit source snapshot failed verification")
         event["source_fingerprint"] = identity
-    with (directory / "events.jsonl").open("a", encoding="utf-8", newline="\n") as stream:
-        stream.write(json.dumps(event, ensure_ascii=False, sort_keys=True) + "\n")
+    line = json.dumps(event, ensure_ascii=False, sort_keys=True) + "\n"
+    _append(directory / "events.jsonl", line.encode("utf-8", errors="backslashreplace"))
+
+
+_APPEND = threading.Lock()
+
+
+def _append(path: Path, line: bytes) -> None:
+    """Append one record in a single write, then force it to disk.
+
+    Writers are serialized (threads and processes) so records never interleave. A previous crash
+    can leave a line without its terminator; the new record then starts on a fresh line instead
+    of being glued to the damaged one.
+    """
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0)
+    with _APPEND, path.with_name("events.lock").open("a+b") as guard:
+        filelock.acquire(guard, wait=True)
+        try:
+            descriptor = os.open(path, flags, 0o600)
+            try:
+                if os.path.getsize(path):
+                    with path.open("rb") as existing:
+                        existing.seek(-1, os.SEEK_END)
+                        if existing.read(1) != b"\n":
+                            line = b"\n" + line
+                view = memoryview(line)
+                while view:
+                    view = view[os.write(descriptor, view) :]
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+        finally:
+            filelock.release(guard)
 
 
 def read_events(root: Path) -> list[dict]:
+    """Return the recorded events; damaged lines are reported as events, never dropped silently.
+
+    Only a line feed ends a record: str.splitlines() would also split on U+2028, U+0085 and
+    similar characters that tool output may legitimately contain.
+    """
     path = root / ".zeroscope" / "audit" / "events.jsonl"
     if not path.exists():
         return []
     events = []
     pending = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if not line:
+    for number, raw in enumerate(path.read_bytes().split(b"\n"), 1):
+        if not raw.strip():
             continue
-        event = json.loads(line)
+        try:
+            event = json.loads(raw.decode("utf-8"))
+            if not isinstance(event, dict):
+                raise ValueError("not an object")
+        except ValueError:
+            events.append(
+                {
+                    "status": "malformed-audit-line",
+                    "line": number,
+                    "bytes": len(raw),
+                    "sha256": digest(raw),
+                }
+            )
+            continue
         event_id = event.get("event_id")
         if event_id and event_id in pending:
             pending[event_id].update(event)

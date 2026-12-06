@@ -17,6 +17,8 @@ from zeroscope.storage.database import workspace_root
 
 MAX_EXTENSIONS = 5
 MAX_BODY = 2 * 1024 * 1024
+# curl's own --max-filesize cannot stop a chunked body of unknown length; headers need room too.
+CURL_OUTPUT_LIMIT = MAX_BODY + 256 * 1024
 MAX_THREADS = 100
 MAX_DELAY_MS = 10_000
 TIME_LIMIT = (60, 172_800)
@@ -332,6 +334,7 @@ def run(
         inputs=tuple(inputs),
         event_id=event_id,
         details={"wordlist": wordlist_info, "entries": entries} if words is not None else None,
+        max_output=CURL_OUTPUT_LIMIT if tool == "curl" else None,
     )
 
 

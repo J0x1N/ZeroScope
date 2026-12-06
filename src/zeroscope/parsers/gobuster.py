@@ -43,7 +43,9 @@ def parse(data: bytes, base_url: str, *, allow_empty: bool = False) -> Observati
     except UnicodeError as exc:
         raise ImportDataError("Gobuster output must be UTF-8.") from exc
     observations = Observations()
-    for line in text.splitlines():
+    # Only a line feed ends a result: str.splitlines() would also split a redirect target that
+    # contains U+2028 or U+0085, which a server controls.
+    for line in text.split("\n"):
         line = line.strip().removeprefix(CLEAR_LINE).strip()
         if not line:
             continue

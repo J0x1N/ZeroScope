@@ -25,6 +25,15 @@ while exercising the CLI. Execution tests explicitly replace process creation wi
 This is a regression check, not a proof about arbitrary native libraries or future code. CI runs
 these checks on Linux, Windows, and macOS.
 
+`tests/test_security_audit.py` (phase 8) covers the audit reader and writer under hostile input,
+the output limits, binary vetting, environment cleaning, permissions, archive output, redaction
+and sanitization. Its runner tests use the `real_processes` fixture from `tests/conftest.py`,
+which restores the real `subprocess.Popen` so that actual child processes (the Python
+interpreter acting as a noisy or slow tool) exercise the timeout, overflow and exit-code paths.
+Fake tools in other tests must have absolute paths (`fake_binary`), because relative tool paths
+are refused. Three tests check POSIX file modes and are skipped on Windows; run them on Kali or
+Linux. CI also runs Python 3.14.
+
 The suite simulates external tools and sockets. `tests/test_wordlist.py` covers the entry rules
 with Kali-style (`dirb/common.txt` with `@` on line 28) and SecLists-style lists, traversal
 variants, origin changes, large and streamed lists; `tests/test_web_enumeration.py` covers the

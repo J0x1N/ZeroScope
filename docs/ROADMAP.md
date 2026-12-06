@@ -72,11 +72,26 @@
   authorization). Automated path-traversal attempts remain out of the automatic flow.
 - Loopback lab test in `scripts/lab/`. Validation of the new integrations on Kali is pending.
 
+## Phase 8: security, quality and OSCP+ compliance audit (2026-12-06)
+
+- Full review of execution, scope, files, network, untrusted data, secrets and the audit system;
+  results, severities, fixes and regression tests are in [the security audit](SECURITY_AUDIT.md).
+- Fixed: audit log broken by Unicode separators or a damaged line (High); unbounded child output
+  (High); concurrent or unsynced audit appends, unvetted and unrecorded tool binaries, Nmap
+  environment, default permissions, unsafe archive output, control characters in reports,
+  redaction misses and Gobuster record splitting (Medium); Python 3.14 in CI (Low).
+- 39 tests added (365 passing, 3 POSIX-only skipped on Windows); no test removed.
+- Per-operation compliance matrix added. Nothing was enabled: `-sV`, NSE, UDP, SNMP, SMB shares,
+  NFS/RPC, zone transfers and credential attacks stay disabled.
+- Not done in this phase: Kali re-run after the changes, `pip-audit`, real DNS/LDAP/SMB2 services,
+  reading of the official OffSec guide (the page refused automated retrieval).
+
 ## Pending
 
 - Review of `-sV` and NSE; UDP, SNMP, SMB share listing, NFS/RPC and virtual-host options remain
   disabled or unimplemented (see [OSCP+ compliance](OSCP_COMPLIANCE.md#excluded-and-disabled)).
-- Full audit of the project and redesign of output and presentation.
+- Low and informational items P-01 to P-12 of the [security audit](SECURITY_AUDIT.md#5-pending-low-and-informational-items).
+- Redesign of output and presentation.
 
 Further capabilities require explicit authorization and must account for the applicable rules.
 OSCP+ compliance and specific approval of ZeroScope remain unconfirmed.

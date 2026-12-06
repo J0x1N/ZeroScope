@@ -14,7 +14,7 @@ def safe(value: object) -> str:
     """Render terminal control and formatting characters visibly, not as instructions."""
     result = []
     for character in str(value):
-        if unicodedata.category(character) in ("Cc", "Cf", "Cs"):
+        if unicodedata.category(character) in ("Cc", "Cf", "Cs", "Zl", "Zp"):
             code = ord(character)
             result.append(f"\\x{code:02x}" if code <= 255 else f"\\u{code:04x}")
         else:
