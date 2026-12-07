@@ -7,6 +7,7 @@ name = "zeroscope"
 version = "0.1.0"
 description = "A local-first foundation for organizing security assessment work."
 readme = "README.md"
+license = "MIT"
 requires-python = ">=3.11"
 dependencies = [
     "defusedxml>=0.7.1,<1",

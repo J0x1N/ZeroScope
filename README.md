@@ -9,6 +9,8 @@ workspace, and records a private audit trail. It also imports previously collect
 Gobuster text and HTTP responses. ZeroScope does not perform exploitation, automated vulnerability
 detection, credential attacks, or AI/API integration.
 
+ZeroScope is licensed under the [MIT License](LICENSE).
+
 > **OSCP+ compliance is not confirmed.** The user reports an OffSec response dated 3 December
 > 2026 allowing custom tools and recognition automation under stated conditions, while forbidding
 > automated exploitation. This is not a specific approval of ZeroScope; the use of AI assistance
