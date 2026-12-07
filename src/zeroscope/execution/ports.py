@@ -72,6 +72,15 @@ def spell(ranges: Iterable[tuple[int, int]], limit: int | None = None) -> str:
     return ",".join(items)
 
 
+def parse(text: str) -> Ranges:
+    """Read back what ``spell`` wrote without a limit; empty text is no port."""
+    items = []
+    for item in filter(None, text.split(",")):
+        first, _, last = item.partition("-")
+        items.append((int(first), int(last or first)))
+    return check(tuple(items)) if items else ()
+
+
 def split(ranges: Ranges, size: int) -> list[Ranges]:
     """Cut one range list into blocks of at most ``size`` ports each."""
     blocks: list[Ranges] = []

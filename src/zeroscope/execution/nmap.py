@@ -2,6 +2,7 @@
 
 import ipaddress
 import json
+import os
 import shutil
 import subprocess
 import threading
@@ -18,8 +19,8 @@ from defusedxml.common import DefusedXmlException
 
 from zeroscope.core.observations import ImportDataError
 from zeroscope.core.workspace import WorkspaceError
+from zeroscope.execution import nmapdata, runtime, sensitive
 from zeroscope.execution import ports as port_ranges
-from zeroscope.execution import runtime
 from zeroscope.execution.runtime import ExecutionError, _bytes, _stop
 from zeroscope.parsers import nmap
 from zeroscope.reporting.audit import digest, record_event, source_snapshot
@@ -45,24 +46,22 @@ MAX_RATE = 500
 PARALLELISM_RANGE = (1, 256)
 RATE_RANGE = (1, 5000)
 
-# Version detection (-sV) runs on ports already found open. It also runs the NSE scripts of the
-# "version" category, which Nmap offers no way to switch off; see docs/OSCP_COMPLIANCE.md.
+# Version detection (-sV) and the UDP profile run with ZeroScope's reduced data directory
+# (execution.nmapdata): no NSE script is available to them and only reviewed probes are sent.
 SERVICE_DETECTION = "service-detection"
 SERVICE_TIMEOUT = 3600
 MAX_PROBED_PORTS = 200
-# Left unprobed: 102 (the one version script marked intrusive), 1883/8883 (the version script
-# subscribes to the broker and reads messages), 9100-9107 (printers print what they receive).
-UNPROBED_PORTS = frozenset({102, 1883, 8883, *range(9100, 9108)})
-VERSION_SCRIPTS = frozenset(
-    """allseeingeye-info amqp-info bacnet-info cccam-version db2-das-info docker-version drda-info
-    enip-info fingerprint-strings fox-info freelancer-info hnap-info http-server-header
-    http-trane-info https-redirect iax2-version iec61850-mms ike-version jdwp-version maxdb-info
-    mcafee-epo-agent mikrotik-routeros-version mqtt-subscribe murmur-version ndmp-version
-    netbus-version omron-info openlookup-info oracle-tns-version ovs-agent-version pptp-version
-    quake1-info quake3-info rfc868-time rpc-grind rpcinfo s7-info skypev2-version snmp-info
-    stun-version teamspeak2-version tftp-version ubiquiti-discovery ventrilo-info vmware-version
-    wdb-version weblogic-t3-info xmpp-info""".split()
-)
+UNPROBED_PORTS = frozenset(sensitive.PORTS)
+UDP = "udp-common"
+UDP_PORTS = (
+    53, 67, 69, 88, 111, 123, 135, 137, 138, 161, 162, 389, 445, 464, 500, 514, 520, 623, 1434,
+    1900, 4500, 5353,
+)  # fmt: skip
+UDP_TIMEOUT = 900
+UDP_MAX_RATE = 100
+CONTROLLED = (SERVICE_DETECTION, UDP)
+SCRIPT_CHECK = "script-check"  # local: proves the data directory offers Nmap no version script
+DATADIR = "<ZeroScope data directory>"  # shown in plans before the workspace exists
 
 
 @dataclass(frozen=True)
@@ -106,9 +105,10 @@ def plan(
     *,
     ports: port_ranges.Ranges | None = None,
     limits: Limits | None = None,
+    datadir: str | None = None,
 ) -> Plan:
     """Accept only one literal IP; no hostnames, networks, zones or option syntax."""
-    if profile not in PROFILES and profile != SERVICE_DETECTION:
+    if profile not in PROFILES and profile not in CONTROLLED:
         raise ExecutionError("Unsupported scan profile.")
     if not isinstance(target, str) or "%" in target:
         raise ExecutionError("Target must be one IPv4 or IPv6 address without a zone.")
@@ -133,8 +133,11 @@ def plan(
         selection = ("-p", port_ranges.spell(ports))
     elif profile == SERVICE_DETECTION:
         raise ExecutionError("Service detection needs the open ports to query.")
+    elif profile == UDP:
+        selection = ("-p", ",".join(map(str, UDP_PORTS)))
     else:
         selection = PROFILES[profile][0]
+    rate = min(limits.max_rate, UDP_MAX_RATE) if profile == UDP else limits.max_rate
     normalized = str(address)
     ipv6 = ("-6",) if address.version == 6 else ()
     return Plan(
@@ -145,12 +148,13 @@ def plan(
             "-n",
             "-Pn",
             "--disable-arp-ping",
-            "-sT",
+            "-sU" if profile == UDP else "-sT",
             *(("-sV",) if profile == SERVICE_DETECTION else ()),
+            *(("--datadir", datadir or DATADIR) if profile in CONTROLLED else ()),
             "--max-parallelism",
             str(limits.max_parallelism),
             "--max-rate",
-            str(limits.max_rate),
+            str(rate),
             *selection,
             "-oX",
             "-",
@@ -161,7 +165,9 @@ def plan(
 
 
 def timeout_for(profile: str) -> int:
-    return SERVICE_TIMEOUT if profile == SERVICE_DETECTION else PROFILES[profile][1]
+    if profile == SERVICE_DETECTION:
+        return SERVICE_TIMEOUT
+    return UDP_TIMEOUT if profile == UDP else PROFILES[profile][1]
 
 
 def executable() -> str | None:
@@ -185,18 +191,35 @@ def run_operation(
     except WorkspaceError as exc:
         raise ExecutionError(f"Invalid workspace: {exc}") from exc
     binary = runtime.vet(executable(), "nmap")
+    data = None
     if operation == "version" and target is None:
         arguments = ("--version",)
         timeout = 10
+    elif operation == SCRIPT_CHECK and target is None:
+        data = nmapdata.prepare(root, binary)
+        arguments = ("--datadir", str(data.path), "--script-help", "version")
+        timeout = 30
     elif (
-        (operation in PROFILES or operation == SERVICE_DETECTION)
+        (operation in PROFILES or operation in CONTROLLED)
         and target is not None
         and authorized is True
     ):
-        arguments = plan(target, operation, ports=ports, limits=limits).arguments
+        # Validate the request before anything is prepared or started.
+        plan(target, operation, ports=ports, limits=limits)
+        if operation in CONTROLLED:
+            _check_no_scripts(root, tool_version)
+            data = nmapdata.prepare(root, binary)
+        arguments = plan(
+            target,
+            operation,
+            ports=ports,
+            limits=limits,
+            datadir=str(data.path) if data else None,
+        ).arguments
         timeout = timeout_for(operation)
     else:
         raise ExecutionError("Unsupported operation, target or missing explicit authorization.")
+    local = operation in ("version", SCRIPT_CHECK)
     command = [binary, *arguments]
     event_id = uuid.uuid4().hex
     start = datetime.now(UTC).isoformat()
@@ -215,7 +238,8 @@ def run_operation(
                 "workspace": str(root),
                 "operation": operation,
                 "timeout_seconds": timeout,
-                "authorization": None if operation == "version" else "explicit-command",
+                "authorization": None if local else "explicit-command",
+                **({"nmap_data": data.summary()} if data else {}),
                 **runtime.identify(binary),
             },
             source_snapshot(),
@@ -259,7 +283,8 @@ def run_operation(
                 f"Nmap output exceeded {process.limit} bytes; the child was stopped "
                 "and the truncated output was retained."
             )
-        elif code != 0:
+        elif code != 0 and operation != SCRIPT_CHECK:
+            # For the script check a failure is the wanted answer: nothing matched "version".
             status = "failed"
     except subprocess.TimeoutExpired:
         assert process is not None
@@ -317,19 +342,57 @@ def run_operation(
     return Result(stdout, stderr, code, status, event_id, tuple(files))
 
 
+def _check_no_scripts(root: Path, tool_version: str | None) -> None:
+    """Ask Nmap, without any traffic, which version scripts the data directory gives it."""
+    result = run_operation(root, SCRIPT_CHECK, tool_version=tool_version)
+    if b"Categories:" in result.stdout:
+        raise ExecutionError(
+            "Nmap still finds version scripts despite ZeroScope's data directory; version "
+            "detection and UDP scanning were not started."
+        )
+
+
+def needs_privileges(result: Result) -> bool:
+    """Nmap refused a raw-socket scan. ZeroScope never elevates itself."""
+    return result.return_code != 0 and b"requires root privileges" in (
+        result.stderr + result.stdout
+    )
+
+
+def privilege_note(binary: str) -> str:
+    """What can be known about raw-socket rights without sending anything."""
+    if os.name == "nt":
+        return "needs Npcap and enough rights; confirmed only when the scan runs"
+    if os.geteuid() == 0:
+        return "running as root; raw sockets are available"
+    try:
+        with open(binary, "rb") as stream:
+            launcher = b"--privileged" in stream.read(4096)
+    except OSError:
+        launcher = False
+    if launcher:
+        return (
+            "not root; the nmap launcher asks for --privileged and relies on file capabilities; "
+            "confirmed only when the scan runs"
+        )
+    return "not root; Nmap refuses -sU without file capabilities, and ZeroScope never uses sudo"
+
+
 def detected_version(result: Result) -> str:
     if result.return_code != 0 or not result.stdout:
         raise ExecutionError("Unable to determine Nmap version; see audit evidence.")
     return result.stdout.decode("utf-8", errors="replace").splitlines()[0]
 
 
-def _recorded_ports(xml: bytes, expected_count: int) -> set[int]:
-    """Validate the scaninfo recorded by Nmap for the selected TCP profile."""
+def _recorded_ports(
+    xml: bytes, expected_count: int, protocol: str = "tcp", kind: str = "connect"
+) -> set[int]:
+    """Validate the scaninfo recorded by Nmap for the selected profile."""
     try:
         root = ElementTree.fromstring(xml, forbid_entities=True, forbid_external=True)
         rows = root.findall("scaninfo")
-        if len(rows) != 1 or rows[0].get("protocol") != "tcp" or rows[0].get("type") != "connect":
-            raise ValueError("missing TCP connect scaninfo")
+        if len(rows) != 1 or rows[0].get("protocol") != protocol or rows[0].get("type") != kind:
+            raise ValueError(f"missing {protocol.upper()} {kind} scaninfo")
         if rows[0].get("numservices") != str(expected_count):
             raise ValueError(f"expected {expected_count} ports")
         ports: set[int] = set()
@@ -366,8 +429,13 @@ def import_result(root: Path, selected: Plan, result: Result) -> int:
     try:
         observations = nmap.parse(result.stdout)
         probed = selected.profile == SERVICE_DETECTION
+        transport = "udp" if selected.profile == UDP else "tcp"
         if probed and selected.ports:
             allowed = port_ranges.expand(selected.ports)
+        elif selected.profile == UDP:
+            allowed = _recorded_ports(result.stdout, len(UDP_PORTS), "udp", "udp")
+            if allowed != set(UDP_PORTS):
+                raise ExecutionError("Invalid profile scaninfo: not the UDP ports requested.")
         elif selected.profile not in PROFILES:
             raise ExecutionError("Unsupported scan profile.")
         elif selected.profile == "tcp-basic":
@@ -388,7 +456,7 @@ def import_result(root: Path, selected: Plan, result: Result) -> int:
             # Version scripts report on ports; they never produce host results.
             if host.scripts or (not probed and any(port.scripts for port in host.ports)):
                 raise ExecutionError("Unexpected NSE script data in Nmap output.")
-            if any(port.protocol != "tcp" or port.number not in allowed for port in host.ports):
+            if any(port.protocol != transport or port.number not in allowed for port in host.ports):
                 raise ExecutionError("Nmap XML contains a port outside the selected profile.")
             if not probed and any(port.product or port.version for port in host.ports):
                 raise ExecutionError("Unexpected product or version data in Nmap output.")
@@ -435,17 +503,11 @@ def import_result(root: Path, selected: Plan, result: Result) -> int:
         raise ExecutionError(f"Nmap output could not be imported: {exc}") from exc
 
 
-def unreviewed_scripts(xml: bytes) -> list[str]:
-    """Script output from a version scan whose script is not in the reviewed list."""
+def script_names(xml: bytes) -> list[str]:
+    """Scripts that reported output, although ZeroScope gives Nmap none to run."""
     observations = nmap.parse(xml)
     return sorted(
-        {
-            name
-            for host in observations.hosts
-            for port in host.ports
-            for name, _ in port.scripts
-            if name not in VERSION_SCRIPTS
-        }
+        {name for host in observations.hosts for port in host.ports for name, _ in port.scripts}
     )
 
 

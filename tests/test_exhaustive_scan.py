@@ -447,9 +447,8 @@ def test_version_detection_output_stays_within_what_was_asked(root):
         nmap_execution.import_result(root, selected, run_result(root, host_script))
     scripted = version_xml("22", {22: probed("ssh") + '<script id="rpcinfo" output="declared"/>'})
     assert nmap_execution.import_result(root, selected, run_result(root, scripted))
-    assert nmap_execution.unreviewed_scripts(scripted) == []
-    odd = scripted.replace(b'id="rpcinfo"', b'id="brand-new-script"')
-    assert nmap_execution.unreviewed_scripts(odd) == ["brand-new-script"]
+    # ZeroScope gives Nmap no script to run, so any output here is reported to the user.
+    assert nmap_execution.script_names(scripted) == ["rpcinfo"]
     # A discovery run must not carry version or script data.
     block = nmap_execution.plan(TARGET, "tcp-full", ports=((22, 22),))
     with pytest.raises(ExecutionError):
@@ -486,6 +485,7 @@ def test_the_service_that_answered_wins_over_the_port_number():
         ("greeting", 80, None, False),
         ("greeting", 2222, None, False),
         ("smb", 9000, None, False),
+        ("netbios", 137, None, False),  # one node status request, because SMB answered
     ]
 
 
@@ -776,5 +776,5 @@ def test_the_overview_puts_open_ports_and_gaps_first(root, monkeypatch, answerin
     first = text.split("PORTS AND SERVICES")[0]
     assert "2222 SSH" in first and "3000 http" in first and "INCOMPLETE COVERAGE" in first
     assert text.index("PORTS AND SERVICES") < text.index("KEY HIGHLIGHTS")
-    assert "sudo nmap -sU" in text
+    assert f"zeroscope udp {TARGET}" in text
     assert overview_ui.HIGHLIGHTS_SHOWN == 10

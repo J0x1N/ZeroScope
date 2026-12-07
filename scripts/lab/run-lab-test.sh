@@ -2,7 +2,8 @@
 # End-to-end ZeroScope check against fictional services bound to 127.0.0.1 only.
 # Each command is its own authorization and asks no questions; read the printed plans.
 # The default scan examines all 65,535 ports at no more than 500 probes per second, so the
-# script takes several minutes.
+# script takes several minutes. measure.py compares each run with the known inventory.
+# DNS, LDAP, SMB, NetBIOS and RPC against real daemons: real-services.sh (disposable system).
 #
 # Usage: bash scripts/lab/run-lab-test.sh [NEW_OUTPUT_DIRECTORY]
 # Set ZEROSCOPE_LAB_DIRB=1 to also run Kali's real /usr/share/wordlists/dirb/common.txt against
@@ -103,6 +104,8 @@ if [ ! -d "$WS" ]; then
 fi
 step "Services on usual and unusual ports were found" \
     found_ports 2121 2222 3000 8080 8443 61234
+# The interpreter ZeroScope is installed in, which measure.py needs to read the workspace.
+PYTHON=$(head -n 1 "$(command -v zeroscope)" | sed 's/^#!//')
 step "Web enumeration with Gobuster GET" \
     zeroscope web "$TARGET" --url "http://$TARGET:8080" --wordlist "$WORDS" \
     --gobuster-method GET -w "$WS"
@@ -130,7 +133,30 @@ step "Audit package integrity and expected tools" \
     nmap curl gobuster python-ssl python-socket
 
 kill "$server" 2>/dev/null
+wait "$server" 2>/dev/null
 server=""
+step "Measured against the known inventory" \
+    "$PYTHON" "$REPO/scripts/lab/measure.py" "$WS" main --stats "$LAB/services.log"
+
+start "$LAB/protocols.log" --protocols
+server=$started
+PROTOCOLS="$LAB/protocols"
+step "Protocol services: mail upgrade, RDP, portal and awkward ones" \
+    zeroscope scan "$TARGET" --wordlist "$WORDS" -w "$PROTOCOLS"
+step "Stored pages show forms and unverified references" \
+    expect 0 "referenced, unverified" zeroscope summary -w "$PROTOCOLS" --all
+step "Cookie values are not shown" \
+    sh -c '! zeroscope summary -w "$0" --all | grep -q fictional-secret-value' "$PROTOCOLS"
+step "Windows view claims nothing from ports" \
+    expect 0 "do not establish" zeroscope windows -w "$PROTOCOLS"
+step "A second run reports what changed" \
+    expect 0 "SINCE THE PREVIOUS RUN" zeroscope scan "$TARGET" --skip web -w "$PROTOCOLS"
+kill "$server" 2>/dev/null
+wait "$server" 2>/dev/null
+server=""
+step "Measured against the known inventory" \
+    "$PYTHON" "$REPO/scripts/lab/measure.py" "$PROTOCOLS" protocols --stats "$LAB/protocols.log"
+
 start "$LAB/stress.log" --stress
 stress=$started
 step "A slow server is waited for" \
@@ -145,6 +171,9 @@ step "Ctrl+C during a full scan keeps the finished blocks and says what is missi
     expect 130 "Their state is unknown, not closed" \
     timeout --preserve-status --signal=INT 40 \
     zeroscope scan "$TARGET" --ports-only -w "$LAB/interrupted"
+step "--resume examines only what was missing" \
+    expect 0 "65535 of 65535 ports examined" \
+    zeroscope scan "$TARGET" --ports-only --resume -w "$LAB/interrupted"
 
 printf '\nResults (private, review before sharing): %s\n' "$LAB"
 if [ "$failures" -ne 0 ]; then

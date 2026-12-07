@@ -35,15 +35,47 @@ arguments. This is the complete catalogue; no command accepts free-form tool arg
 | Operation | Traffic |
 | --- | --- |
 | Nmap `tcp-full` (default), `tcp-common`, `tcp-basic` | TCP connect scan at no more than 500 probes/s and 32 outstanding (configurable); no NSE, UDP or OS detection |
-| Nmap service identification | `-sT -sV` on the open ports only, with the `version` category scripts that `-sV` runs ([review](#nmap-version-detection-review)); on by default except for `tcp-basic` and `--ports-only` |
+| Nmap service identification | `-sT -sV --datadir` on the open ports only: reviewed probes, no NSE script ([review](#nmap-version-detection-review)); on by default except for `tcp-basic` and `--ports-only` |
+| Nmap UDP profile (only with `--udp` or `udp`) | `-sU --datadir` on 22 fixed ports, at most 100 probes/s; reviewed payloads, no `-sV`, no NSE |
 | curl | `HEAD /`, `GET /`, `GET /robots.txt`, `OPTIONS /`; no redirects |
-| Gobuster `dir` | `HEAD` or `GET` of the paths in a wordlist (dirb `common.txt` by default in `scan`), on the authorized origin only; 5 threads by default, optional delay |
+| Gobuster `dir` | `HEAD` or `GET` of the paths in a wordlist (dirb `common.txt` by default in `scan`), on the authorized origin only; 5 threads by default |
 | Python TLS | one handshake; certificate not verified |
 | Greeting read | TCP connection; nothing sent. Also on open ports whose service is not recognised, followed by the web queries if the server stays silent |
+| Mail and FTP upgrade | `EHLO client.invalid` / `CAPA` / `CAPABILITY` / `FEAT`, then `STARTTLS`, `STLS` or `AUTH TLS` when offered, and the TLS handshake |
 | Health check | one TCP connection to up to three ports already found open; nothing sent |
 | SMB2 | one `NEGOTIATE`; no session, authentication or share access |
+| NetBIOS | one node status request to UDP 137 when 139 or 445 is open |
+| RDP | X.224 negotiation request; when TLS or CredSSP is selected, only the TLS handshake |
+| RPC | one portmapper `DUMP` call |
 | dig | reverse lookup of the target, optional `SOA`/`NS` of a user-supplied zone; no recursion or transfer |
-| ldapsearch | anonymous base-scope read of the rootDSE; fixed attributes |
+| ldapsearch | anonymous base-scope read of the rootDSE, cleartext or LDAPS (certificate not verified); fixed attributes |
+
+Ports 102, 502, 1883, 8883, 9100-9107, 20000 and 44818, and ports where an industrial, broker or
+raw-printing service answered, receive no version probe and no follow-up query. They are still
+listed as open (a connect scan touches them).
+
+## Protocol coverage
+
+"Real" means exercised against the distribution's own daemon in a disposable Kali container;
+"fictional" means a stand-in written for the lab; "unit" means only prepared bytes in tests. All
+review is the developer's engineering review, not an OffSec determination.
+
+| Protocol | Information collected | Operation | Possible side effects | Tested |
+| --- | --- | --- | --- | --- |
+| SSH | version banner | greeting read; `NULL` and generic probes | a connection in the server log | fictional |
+| FTP | greeting, features, certificate | greeting, `FEAT`, `AUTH TLS` | logged connection; no login | unit |
+| SMTP | greeting, capabilities, certificate | `EHLO`, `STARTTLS` | logged; no mail transaction, no `VRFY`/`EXPN` | fictional |
+| POP3 / IMAP | greeting, capabilities, certificate | `CAPA`/`CAPABILITY`, upgrade | logged; no login | unit |
+| DNS | PTR; SOA and NS of a named zone | `dig`, no recursion | query log; no transfer | real (dnsmasq) |
+| SMB / NetBIOS | dialect, signing; names, roles, MAC | `NEGOTIATE`; node status | logged; no session | real (Samba) |
+| LDAP / LDAPS | rootDSE attributes | anonymous base search | logged anonymous bind | real (OpenLDAP); Active Directory not tested |
+| Kerberos | whether a KDC answers | Nmap `Kerberos` probe: an AS-REQ for a principal that does not exist | a failed request in the KDC log | not tested against a KDC |
+| RPC / NFS | registered programs | portmapper `DUMP` | logged | real (rpcbind); NFS export listing disabled |
+| RDP | security layer, certificate | negotiation and handshake | logged connection; no logon | fictional; Windows not tested |
+| WinRM | HTTP headers, authentication offered | web queries without enumeration | logged | unit; Windows not tested |
+| SNMP | agent presence over UDP | SNMPv3 discovery payload or empty datagram | none beyond the datagram | not tested against an agent; queries disabled |
+| Databases | product/version when a probe matches | Nmap probes (for example Redis `INFO`, memcached `stats`, MongoDB status, MS SQL pre-login, Oracle TNS version) | logged connection; these read server status without credentials | not tested against real databases |
+| TLS | protocol, cipher, certificate | one handshake | logged | real (OpenLDAP) and fictional |
 
 The LDAP rootDSE read uses an anonymous bind. It returns server description attributes and no
 directory entries; it is listed in the plan and can be omitted with `--skip ldap`. Review
@@ -57,7 +89,8 @@ certificate trust is not verified: the TLS handshake, curl `--insecure` and Gobu
 certificate is valid or belongs to the host. `GET`, `HEAD` and `OPTIONS` may still change state on
 a server that implements them incorrectly. The anonymous LDAP rootDSE read, the SMB2 `NEGOTIATE`
 and `OPTIONS` are descriptive queries whose admissibility OffSec has not confirmed. In `scan`,
-`--skip ldap` and `--skip smb` omit the first two. `OPTIONS` is part of every web follow-up of
+`--skip ldap` and `--skip smb` omit the first two; `--skip starttls`, `netbios`, `rdp` and
+`rpc` omit the others added since. `OPTIONS` is part of every web follow-up of
 `scan` (together with `GET /` and `GET /robots.txt`) and of `web --get`; `--skip web` omits the
 whole web follow-up, and `web` without `--get` sends only the `HEAD` query.
 
@@ -104,14 +137,15 @@ attack or test credentials, spoof or poison, generate payloads, or integrate AI 
 
 | Disabled | Reason |
 | --- | --- |
-| NSE script scans (`-sC`, `--script`) | Nmap documents that the default set includes intrusive scripts; no script is selected by ZeroScope |
-| `-sV` on ports 102, 1883, 8883 and 9100-9107 | see the version-detection review |
-| UDP scanning | not implemented or reviewed (slow, ambiguous results, raw-socket privileges); the overview prints the manual command |
+| NSE scripts, including the `version` category | selection by ZeroScope is not possible for `version`; none is available to the run |
+| Nmap probes outside the fixed list | some ask a server to compile, print, list jobs or log in; the rest were not reviewed |
+| Version probes and queries on sensitive ports and services | printers print what they receive; controllers and brokers can be disturbed or disclose messages |
+| UDP version detection and UDP outside the 22-port set | not reviewed; Nmap's default UDP payloads include the SNMP community `public` |
 | SNMP queries | require a community string; supplying or guessing one is credential testing |
-| SMB shares, users, anonymous sessions | access to potentially sensitive data through a session |
+| SMB shares, users, anonymous sessions; NTLM or CredSSP messages | access through a session, or authentication |
 | FTP or other logins, including anonymous | authentication |
 | DNS zone transfer | bulk retrieval of zone data |
-| NFS exports, RPC enumeration | not reviewed; `rpcinfo` has no version query to record |
+| NFS export listing | not reviewed |
 
 Disabled means ZeroScope does not run them; it does not state that the rules forbid them.
 Previously imported NSE output remains unclassified text. Deterministic rules and highlights only
@@ -155,7 +189,7 @@ behaviour** on purpose:
 | Change | Traffic | Safeguard |
 | --- | --- | --- |
 | `tcp-full` is the default | 65,535 connection attempts instead of 16 | rate and parallelism ceilings, blocks, health checks |
-| `-sV` after discovery | service probes and `version` scripts on open ports | port exclusions, 200-port limit, `--no-service-detection` |
+| `-sV` after discovery | service probes on open ports (its `version` scripts were removed later, see below) | port exclusions, 200-port limit, `--no-service-detection` |
 | Queries on unrecognised open ports | one greeting read, then HTTP/HTTPS if silent | at most 32 such ports |
 | Default web wordlist in `scan` | about 4,600 requests per web origin | 5 threads, stop on errors or rate limiting, `--no-wordlist` |
 | Longer request timeouts | none extra | 10 s connect, 30 s per request |
@@ -169,6 +203,22 @@ exploitation, no credential testing, no vulnerability scanner, no AI, no free-fo
 complete audit and `--dry-run`. Being exhaustive about discovery is not automated exploitation,
 and nothing above interprets a result as a vulnerability. **Whether these defaults are admissible
 in an exam is the candidate's determination**; each one can be turned off.
+
+## Advanced reconnaissance review
+
+This review **changed network behaviour**:
+
+| Change | Traffic | Safeguard |
+| --- | --- | --- |
+| Version detection without NSE | fewer packets than before | reduced data directory, preflight |
+| New pre-authentication queries (mail upgrade, RDP, RPC, NetBIOS, LDAPS rootDSE) | a few packets per matching port | fixed bytes, `--skip KIND`, sensitive ports excluded |
+| Optional UDP profile | 22 ports, once, on request | no elevation, 100 probes/s, reviewed payloads |
+| Load budget and `--load low` | lower on request | one tool at a time |
+| `--resume` | only what was missing | read from the audit record of the earlier run |
+
+The analysis of stored pages, the Windows view and the history comparison send nothing. Nothing
+added here exploits, tests credentials, scans for vulnerabilities, spoofs or uses AI, and no
+observation is classified as a vulnerability.
 
 ## Documentation obligations
 
@@ -184,46 +234,43 @@ unredacted output that may include secrets; the redacted archive is best-effort 
 ### Nmap version-detection review
 
 The [Nmap version-detection manual](https://nmap.org/book/man-version-detection.html) describes
-`-sV` as active probing and response matching to identify the service, product and possibly
-version. Even then, identification may be incomplete or incorrect. Without `-sV`, the service
-names in the current profiles are port-database labels, not confirmed service identities.
+`-sV` as active probing and response matching. Without it, service names are port-database labels.
 
 [Nmap's NSE documentation](https://nmap.org/book/nse-vscan.html) states that `-sV` also runs the
-applicable NSE `version` scripts automatically, even without `-sC`; no documented option turns that
-off. [Nmap's script documentation](https://nmap.org/book/nse-usage.html) describes `version` as
-exempt from the usual `safe`/`intrusive` categorization, so the category alone does not restrict
-behaviour. `--version-intensity` and `--version-light` change which probes are sent, not whether
-the scripts run.
+applicable `version` scripts, even without `-sC`, and
+[its script documentation](https://nmap.org/book/nse-usage.html) exempts that category from the
+usual `safe`/`intrusive` meaning. Reading the installed scripts (46 in Nmap 7.94 on Windows, 48 in
+7.991 on Kali) showed that excluding port numbers does not control which scripts run: several start
+on whatever port a service is recognised, and `skypev2-version` and `rpc-grind` start on **any**
+open port. No documented option disables them.
 
-**Review of the installed scripts** (read from the script database and script sources of Nmap
-7.94 on Windows, 46 scripts, and Nmap 7.991 on Kali, 48 scripts):
+**What ZeroScope does instead.** Nmap reads its data files from `--datadir` first. For `-sV` and
+`-sU`, ZeroScope builds a directory in the workspace holding an empty `scripts/script.db` and a
+reduced copy of the installed `nmap-service-probes`: its header (including `Exclude`) and only the
+probes in a fixed list (40 TCP, 13 UDP). Before each run it asks `nmap --datadir D --script-help
+version`, which sends nothing, and refuses to continue if any script is listed. The audit records
+the directory, the hash of the source file and the probes kept and removed. If the XML nevertheless
+contains script output, ZeroScope warns.
 
-| Finding | Decision |
-| --- | --- |
-| No `version` script is in the `exploit`, `brute`, `auth` or `dos` categories | `-sV` is enabled on open ports |
-| [iec61850-mms](https://nmap.org/nsedoc/scripts/iec61850-mms.html) (Kali) is also `intrusive` and targets TCP 102 | port 102 is never probed |
-| [wdb-version](https://nmap.org/nsedoc/scripts/wdb-version.html) is also `vuln`; it only targets UDP 17185 | cannot run: ZeroScope scans TCP only |
-| `mqtt-subscribe` subscribes to the broker and records the messages it receives (TCP 1883, 8883) | ports 1883 and 8883 are never probed |
-| Nmap warns that probes can make printers print, and excludes TCP 9100-9107 by default | ports 9100-9107 are never probed |
-
-ZeroScope compares the script names in the XML with the reviewed list and warns about any other,
-but only after that script has run; an updated or modified Nmap installation needs a new review.
-Version detection sends more than a connect scan and can disturb fragile services. Use
-`--no-service-detection` to keep the earlier behaviour.
+Limits of this control: it relies on Nmap's documented data-file lookup; an installation that
+ignores `--datadir` is detected by the preflight for scripts, not for probes. A new Nmap version
+can change what a probe with a reviewed name sends; review it again after upgrading. Identification
+is narrower than a plain `-sV`: some services stay unidentified. Probes still send data and can
+disturb fragile services; `--no-service-detection` sends none.
 
 For externally collected Nmap XML, `table` and `probed` are values reported by the source, not a
-guarantee that the data is correct. The stored confidence is Nmap's scale, not a probability, and
-the XML does not establish which specific probes or scripts produced a given result. Importing
-such XML does not execute its scripts. Do not infer vulnerabilities from versions or labels.
+guarantee. The stored confidence is Nmap's scale, not a probability. Importing such XML does not
+execute its scripts. Do not infer vulnerabilities from versions or labels.
+
+### Official sources
 
 The [OffSec exam guide](https://help.offsec.com/hc/en-us/articles/360040165632-OSCP-Exam-Guide)
-**could not be retrieved** for this review (HTTP 403). A third-party copy, undated and not
-authoritative ([mirror](https://github.com/verylazytech/OSCP-Resources/blob/main/Syllabus/OSCP-Exam-Guide.md)),
-lists Nmap among allowed tools and prohibits spoofing, commercial tools, automatic exploitation
-tools, mass vulnerability scanners, AI chatbots and features of other tools with similar functions.
-General permission for Nmap is not approval of every option, script or use of it. **Read the
-current official guide yourself** before relying on any default. No approval of ZeroScope and no
-clarification about AI-assisted development is inferred.
+and [exam FAQ](https://help.offsec.com/hc/en-us/articles/4412170923924-OSCP-Exam-FAQ) **could not
+be retrieved** by the automated review (HTTP 403), so nothing here is confirmed against their
+current text, and unofficial copies are not treated as confirmation. General permission for a tool
+is not approval of every option or use of it. **Read the current official pages yourself** before
+relying on any default. No approval of ZeroScope and no clarification about AI-assisted
+development is inferred.
 
 Before any exam use, consult the current official exam rules and obtain the necessary
 confirmation from OffSec. Future features require separate authorization and review.

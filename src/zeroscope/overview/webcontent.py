@@ -1,0 +1,368 @@
+"""Local, deterministic reading of responses that are already stored.
+
+Nothing here sends traffic, runs JavaScript, submits a form or follows a link. A path found inside
+a page is only *referenced*; it counts as *observed* when a response for it is recorded. Cookie
+values are never kept.
+"""
+
+import re
+from dataclasses import dataclass, field
+from html import unescape
+from html.parser import HTMLParser
+from urllib.parse import parse_qsl, urljoin, urlsplit
+
+# Bytes of each response that are analysed. The stored evidence always stays complete.
+MAX_ANALYZED = 256 * 1024
+MAX_COMMENT = 160
+SKIPPED_SCHEMES = ("javascript:", "mailto:", "data:", "tel:", "#", "about:", "blob:")
+STRING_REFERENCE = re.compile(
+    r"""["'`]((?:https?:)?//[A-Za-z0-9\[][^"'`\s<>\\]{2,200}|/[A-Za-z0-9_\-.~][^"'`\s<>\\]{0,200})["'`]"""
+)
+API_PATH = re.compile(
+    r"(?i)(?:/(?:api|graphql|rest|swagger|openapi|wsdl|v\d{1,2})(?:[/.?-]|$)"
+    r"|/xmlrpc\.php|\.(?:json|wsdl)(?:\?|$))"
+)
+VERSIONED_SCRIPT = re.compile(
+    r"(?i)/(jquery|jquery-ui|bootstrap|angular|vue|react|lodash|moment)[-./@]"
+    r"v?(\d+\.\d+(?:\.\d+)?)(?:[./-]|$)"
+)
+# Default cookie names; the cookie suggests the technology, it does not prove it.
+COOKIE_HINTS = (
+    ("phpsessid", "PHP"),
+    ("jsessionid", "Java servlet container"),
+    ("asp.net_sessionid", "ASP.NET"),
+    (".aspnetcore.", "ASP.NET Core"),
+    ("aspsessionid", "classic ASP"),
+    ("laravel_session", "Laravel"),
+    ("connect.sid", "Express (Node.js)"),
+    ("wordpress_", "WordPress"),
+    ("wp-settings", "WordPress"),
+    ("csrftoken", "Django"),
+    ("cfid", "ColdFusion"),
+    ("cftoken", "ColdFusion"),
+)
+PATH_HINTS = (
+    ("/wp-content/", "WordPress"),
+    ("/wp-includes/", "WordPress"),
+    ("/_next/static/", "Next.js"),
+    ("/_nuxt/", "Nuxt"),
+    ("/sites/default/files/", "Drupal"),
+    ("/media/jui/", "Joomla"),
+    ("/components/com_", "Joomla"),
+)
+
+
+@dataclass(frozen=True)
+class Response:
+    """One stored answer of an origin."""
+
+    url: str
+    status: int
+    content_type: str
+    body: bytes
+    truncated: bool = False
+    headers: tuple[tuple[str, str], ...] = ()
+
+
+@dataclass(frozen=True)
+class Reference:
+    value: str  # path (with query) on the same origin, or a full URL elsewhere
+    page: str  # where it was seen first
+    observed: str | None = None  # status of a recorded response for that path
+
+
+@dataclass(frozen=True)
+class Form:
+    page: str
+    method: str
+    action: str
+    fields: tuple[tuple[str, str], ...]  # (name, type)
+
+    @property
+    def asks_password(self) -> bool:
+        return any(kind == "password" for _, kind in self.fields)
+
+
+@dataclass
+class Content:
+    pages: int = 0  # responses whose body was analysed
+    truncated: int = 0  # of those, how many only in part
+    metadata: list[tuple[str, str]] = field(default_factory=list)
+    comments: list[tuple[str, str]] = field(default_factory=list)  # page, text
+    indications: list[tuple[str, str]] = field(default_factory=list)  # technology, evidence
+    cookies: list[tuple[str, str]] = field(default_factory=list)  # name, attributes
+    links: list[Reference] = field(default_factory=list)
+    scripts: list[Reference] = field(default_factory=list)
+    api: list[Reference] = field(default_factory=list)
+    external: list[Reference] = field(default_factory=list)  # other origins; never contacted
+    forms: list[Form] = field(default_factory=list)
+    parameters: list[str] = field(default_factory=list)
+    hostnames: list[tuple[str, str]] = field(default_factory=list)  # name, where it appears
+
+    def __bool__(self) -> bool:
+        return bool(
+            self.metadata
+            or self.comments
+            or self.indications
+            or self.cookies
+            or self.links
+            or self.scripts
+            or self.api
+            or self.external
+            or self.forms
+            or self.parameters
+            or self.hostnames
+        )
+
+
+class _Page(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.base: str | None = None
+        self.links: list[str] = []
+        self.scripts: list[str] = []
+        self.resources: list[str] = []
+        self.inline: list[str] = []
+        self.comments: list[str] = []
+        self.metadata: list[tuple[str, str]] = []
+        self.forms: list[tuple[str, str, list[tuple[str, str]]]] = []
+        self.markers: list[tuple[str, str]] = []
+        self._form: list[tuple[str, str]] | None = None
+        self._script = False
+
+    def handle_starttag(self, tag, attrs):
+        values = {name: value or "" for name, value in attrs}
+        if "ng-version" in values:
+            self.markers.append(("Angular " + values["ng-version"][:20], "ng-version attribute"))
+        if "data-reactroot" in values:
+            self.markers.append(("React", "data-reactroot attribute"))
+        if tag == "base" and values.get("href") and self.base is None:
+            self.base = values["href"]
+        elif tag in ("a", "area") and values.get("href"):
+            self.links.append(values["href"])
+        elif tag == "link" and values.get("href"):
+            self.resources.append(values["href"])
+        elif tag in ("iframe", "frame", "img", "embed") and values.get("src"):
+            (self.links if tag in ("iframe", "frame") else self.resources).append(values["src"])
+        elif tag == "script":
+            self._script = True
+            if values.get("src"):
+                self.scripts.append(values["src"])
+        elif tag == "meta":
+            self._meta(values)
+        elif tag == "form":
+            self._form = []
+            method = values.get("method", "get").strip().upper() or "GET"
+            self.forms.append((method[:10], values.get("action", ""), self._form))
+        elif tag in ("input", "select", "textarea", "button") and self._form is not None:
+            name = values.get("name", "").strip()
+            if name:
+                kind = values.get("type", "") if tag in ("input", "button") else tag
+                self._form.append((name[:80], (kind or "text").lower()[:20]))
+
+    def _meta(self, values: dict[str, str]) -> None:
+        content = " ".join(values.get("content", "").split())[:160]
+        name = (values.get("name") or values.get("property") or "").strip().lower()[:60]
+        if name in ("generator", "author", "application-name", "framework", "version") and content:
+            self.metadata.append((name, content))
+        if values.get("http-equiv", "").lower() == "refresh" and "=" in content:
+            self.links.append(content.split("=", 1)[1].strip(" '\""))
+
+    def handle_endtag(self, tag):
+        if tag == "script":
+            self._script = False
+        elif tag == "form":
+            self._form = None
+
+    def handle_data(self, data):
+        if self._script:
+            self.inline.append(data)
+
+    def handle_comment(self, data):
+        text = " ".join(data.split())
+        if text and not text.startswith(("[if", "<![endif")):
+            self.comments.append(text[:MAX_COMMENT])
+
+
+def _origin_key(url: str) -> tuple[str, str, int] | None:
+    try:
+        parts = urlsplit(url)
+        port = parts.port or {"http": 80, "https": 443}.get(parts.scheme)
+    except ValueError:
+        return None
+    if parts.scheme not in ("http", "https") or not parts.hostname or port is None:
+        return None
+    return parts.scheme, parts.hostname.lower(), port
+
+
+def _local(parts) -> str:
+    return (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+
+
+class _Collector:
+    def __init__(self, origin: str, target: str, observed: dict[str, str]) -> None:
+        self.origin = _origin_key(origin)
+        self.target = target.lower()
+        self.observed = observed
+        self.content = Content()
+        self.seen: dict[str, set] = {}
+
+    def add(self, bucket: str, key, item) -> None:
+        keys = self.seen.setdefault(bucket, set())
+        if key not in keys:
+            keys.add(key)
+            getattr(self.content, bucket).append(item)
+
+    def host(self, url: str, where: str) -> None:
+        key = _origin_key(url)
+        if key and key[1] != self.target:
+            self.add("hostnames", key[1], (key[1], where))
+
+    def indicate(self, technology: str, evidence: str) -> None:
+        self.add("indications", technology, (technology, evidence))
+
+    def path_hints(self, path: str) -> None:
+        for marker, technology in PATH_HINTS:
+            if marker in path:
+                self.indicate(technology, f"referenced path {marker}")
+
+    def reference(self, bucket: str, raw: str, base: str, page: str) -> None:
+        raw = raw.strip()
+        if not raw or len(raw) > 500 or raw.lower().startswith(SKIPPED_SCHEMES):
+            return
+        try:
+            url = urljoin(base, raw)
+            parts = urlsplit(url)
+        except ValueError:
+            return
+        key = _origin_key(url)
+        if key is None:
+            return
+        self.path_hints(parts.path)
+        if match := VERSIONED_SCRIPT.search(parts.path):
+            self.indicate(f"{match[1].lower()} {match[2]}", f"file name {parts.path[-60:]}")
+        for name, _ in parse_qsl(parts.query, keep_blank_values=True):
+            if key == self.origin and 0 < len(name) <= 80:
+                self.add("parameters", name, name)
+        if key != self.origin:
+            self.host(url, f"URL on {page}")
+            shown = url.split("#", 1)[0]
+            self.add("external", shown, Reference(shown, page))
+            return
+        value = _local(parts)
+        item = Reference(value, page, self.observed.get(parts.path or "/"))
+        if API_PATH.search(value):
+            self.add("api", value, item)
+        elif bucket != "resources":
+            self.add(bucket, value, item)
+
+    def strings(self, text: str, base: str, page: str) -> None:
+        """Quoted addresses inside script text. They are read, never evaluated."""
+        for match in STRING_REFERENCE.finditer(text):
+            value = match[1]
+            self.path_hints(value)
+            if value.startswith(("//", "http")) or API_PATH.search(value):
+                self.reference("links", value, base, page)
+
+    def headers(self, response: Response, page: str) -> None:
+        for name, value in response.headers:
+            lowered = name.lower()
+            if lowered == "set-cookie":
+                self.cookie(value)
+            elif lowered in ("location", "content-location"):
+                self.reference("links", value, response.url, page)
+
+    def cookie(self, header: str) -> None:
+        first, *rest = header.split(";")
+        name = first.split("=", 1)[0].strip()[:80]
+        if not name:
+            return
+        flags = {}
+        for part in rest:
+            key, _, value = part.strip().partition("=")
+            flags[key.lower()] = value.strip()[:60]
+        described = [label for label in ("HttpOnly", "Secure") if label.lower() in flags]
+        described += [
+            f"no {label}" for label in ("HttpOnly", "Secure") if label.lower() not in flags
+        ]
+        described += [
+            f"{label}={flags[label.lower()]}"
+            for label in ("SameSite", "Domain", "Path")
+            if flags.get(label.lower())
+        ]
+        self.add("cookies", name, (name, "; ".join(described)))
+        for marker, technology in COOKIE_HINTS:
+            if name.lower().startswith(marker):
+                self.indicate(technology, f"cookie name {name}")
+
+    def body(self, response: Response, page: str) -> None:
+        data = response.body
+        if not data or b"\x00" in data[:1024]:
+            return
+        kind = response.content_type.lower()
+        path = urlsplit(response.url).path.lower()
+        text = data.decode("utf-8", errors="replace")
+        script = "javascript" in kind or path.endswith(".js")
+        markup = not script and ("html" in kind or text.lstrip()[:1] == "<")
+        if not (script or markup or "json" in kind):
+            return
+        self.content.pages += 1
+        self.content.truncated += response.truncated
+        if not markup:
+            self.strings(text, response.url, page)
+            return
+        parsed = _Page()
+        try:
+            parsed.feed(text)
+            parsed.close()
+        except Exception:  # malformed markup: keep what was read before it
+            pass
+        try:
+            base = urljoin(response.url, parsed.base) if parsed.base else response.url
+        except ValueError:
+            base = response.url
+        for bucket in ("scripts", "links", "resources"):
+            for value in getattr(parsed, bucket):
+                self.reference(bucket, value, base, page)
+        for chunk in parsed.inline:
+            self.strings(chunk, base, page)
+        for name, value in parsed.metadata:
+            self.add("metadata", (name, value), (name, value))
+        for comment in parsed.comments:
+            self.add("comments", comment, (page, unescape(comment)))
+        for technology, evidence in parsed.markers:
+            self.indicate(technology, evidence)
+        for method, action, fields in parsed.forms:
+            self.form(method, action, tuple(dict.fromkeys(fields)), base, page)
+
+    def form(self, method: str, action: str, fields: tuple, base: str, page: str) -> None:
+        try:
+            url = urljoin(base, action.strip())
+            parts = urlsplit(url)
+        except ValueError:
+            return
+        key = _origin_key(url)
+        shown = _local(parts) if key == self.origin else url[:300]
+        if key and key != self.origin:
+            self.host(url, f"form action on {page}")
+        item = Form(page, method, shown, fields)
+        self.add("forms", (method, shown, fields), item)
+        for name, _ in fields:
+            self.add("parameters", name, name)
+
+
+def analyze(
+    origin: str, target: str, responses: list[Response], observed: dict[str, str]
+) -> Content:
+    """Everything the stored responses of one origin mention, without duplicates.
+
+    ``observed`` maps each path with a recorded response to its status.
+    """
+    collector = _Collector(origin, target, observed)
+    for response in responses:
+        page = _local(urlsplit(response.url))
+        collector.headers(response, page)
+        # robots.txt is a list of directives, read separately.
+        if urlsplit(response.url).path != "/robots.txt":
+            collector.body(response, page)
+    return collector.content

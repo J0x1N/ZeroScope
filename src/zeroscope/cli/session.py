@@ -10,7 +10,7 @@ from rich.text import Text
 
 from zeroscope.core.observations import ImportDataError
 from zeroscope.core.workspace import WorkspaceError
-from zeroscope.execution import probes, protocols, web
+from zeroscope.execution import probes, protocols, selection, web
 from zeroscope.execution import tls as tls_execution
 from zeroscope.execution.nmap import ExecutionError
 from zeroscope.execution.process import DependencyError, ImportOutcome
@@ -45,6 +45,28 @@ def show_files(files) -> None:
         say(f"{item['type']}: {item['path']} SHA-256 {item['sha256']}")
 
 
+def label_of(kind: str, port: int) -> str:
+    return f"{kind} {'udp' if kind == 'netbios' else 'tcp'}/{port}"
+
+
+def settle(records: list["Record"]) -> tuple[str, str]:
+    """One status for an operation from the records of its requests."""
+    statuses = [record.status for record in records]
+    reason = next((r.detail for r in records if r.status != "completed" and r.detail), "")
+    done = "completed" in statuses
+    for status in ("interrupted", "partial"):
+        if status in statuses:
+            return status, reason
+    if "failed" in statuses:
+        return ("partial" if done else "failed"), reason
+    if done:
+        return "completed", ""
+    for status in ("no response", "skipped", "not run"):
+        if status in statuses:
+            return status, reason
+    return "pending", reason
+
+
 def describe(
     step: Step,
     target: str,
@@ -54,7 +76,7 @@ def describe(
     options: web.DirOptions | None = None,
 ) -> list[str]:
     """Spell out exactly what a selected step will do before it is authorized."""
-    prefix = f"{step.kind} tcp/{step.port}: "
+    prefix = label_of(step.kind, step.port) + ": "
     if step.kind == "web":
         scheme = step.scheme or "http"
         origin = web.origin_for(target, scheme, step.port)
@@ -88,9 +110,22 @@ def describe(
         ]
     if step.kind == "smb":
         return [prefix + "one SMB2 NEGOTIATE message; no session, login or share access"]
-    operations = (
-        ["rootdse"] if step.kind == "ldap" else ["reverse", *(["soa", "ns"] if domain else [])]
-    )
+    if step.kind == "starttls":
+        protocol = step.scheme or selection.mail_protocol(step.port)
+        return [
+            prefix + f"{protocol.upper()} greeting and capability list; if offered, the protocol's "
+            "TLS upgrade to read the certificate; no login"
+        ]
+    if step.kind == "netbios":
+        return [prefix + "one NetBIOS node status request (names the host declares)"]
+    if step.kind == "rdp":
+        return [
+            prefix + "one RDP connection request; if TLS is selected, a handshake to read the "
+            "certificate; no logon"
+        ]
+    if step.kind == "rpc":
+        return [prefix + "portmapper DUMP: registered RPC programs; no mount or file access"]
+    operations = _query_operations(step, domain)
     tool = protocols.TOOLS[step.kind]
     return [
         prefix
@@ -101,6 +136,12 @@ def describe(
         )
         for operation in operations
     ]
+
+
+def _query_operations(step: Step, domain: str | None) -> list[str]:
+    if step.kind == "ldap":
+        return ["rootdse-tls" if step.scheme == "ldaps" else "rootdse"]
+    return ["reverse", *(["soa", "ns"] if domain else [])]
 
 
 class Session:
@@ -121,11 +162,25 @@ class Session:
         self.discovery = None  # what the port scan of this run examined (cli.discovery)
         self.greeted: set[int] = set()  # ports whose server spoke first
         self.throttled: set[str] = set()  # web origins that asked to be queried less
+        self.operations: dict[tuple[str, int], dict] = {}  # what applies to which port
+        self.udp: dict | None = None  # coverage of the optional UDP scan
+        self.budget = None  # the load budget of a scan (execution.budget)
+        self.pause = 0.0  # seconds between follow-ups under a reduced load budget
         self._versions: dict[str, str | Exception] = {}
 
     @property
     def seconds(self) -> float:
         return time.monotonic() - self.clock
+
+    def operation(self, kind: str, port: int, status: str, reason: str = "") -> None:
+        """Keep the state of one applicable operation, for coverage and for resuming."""
+        self.operations[(kind, port)] = {
+            "kind": kind,
+            "port": port,
+            "transport": "udp" if kind == "netbios" else "tcp",
+            "status": status,
+            "reason": reason[:200],
+        }
 
     def detail(self, text: str) -> None:
         """Lines that repeat what the step result already says; shown unless compact."""
@@ -403,12 +458,23 @@ class Session:
         return self.attempt(f"TLS tcp/{port}", action, required=required)
 
     def probe(
-        self, probe: str, port: int, *, required: bool = True, tentative: bool = False
+        self,
+        probe: str,
+        port: int,
+        *,
+        required: bool = True,
+        tentative: bool = False,
+        variant: str | None = None,
     ) -> bool:
         def action():
             self.detail(f"Running {probe} query on {self.target}:{port}...")
-            result = probes.run(self.root, self.target, port, probe, authorized=True)
+            result = probes.run(
+                self.root, self.target, port, probe, authorized=True, variant=variant
+            )
             self.files(result["files"])
+            if result.get("certificate_import_id"):
+                self.imports.append(result["certificate_import_id"])
+                self.detail(f"  certificate import #{result['certificate_import_id']}")
             for name, value in result["attributes"]:
                 self.detail(f"  {name}: {value}")
             if result["import_status"] == "empty":
@@ -420,16 +486,24 @@ class Session:
             self.note = "; ".join(
                 v if probe == "greeting" else f"{n.replace('_', ' ')}: {v}" for n, v in shown
             )[:90]
-            return self.keep_direct(result)
+            status, detail = self.keep_direct(result)
+            if result.get("warning"):
+                warn(f"{label_of(probe, port)}: {result['warning']}")
+                return "partial", f"{detail}; {result['warning']}"
+            return status, detail
 
-        return self.attempt(f"{probe} tcp/{port}", action, required=required, tentative=tentative)
+        return self.attempt(label_of(probe, port), action, required=required, tentative=tentative)
 
     def query(
-        self, protocol: str, port: int, *, domain: str | None = None, required: bool = True
+        self,
+        protocol: str,
+        port: int,
+        *,
+        domain: str | None = None,
+        required: bool = True,
+        scheme: str | None = None,
     ) -> None:
-        operations = (
-            ["rootdse"] if protocol == "ldap" else ["reverse", *(["soa", "ns"] if domain else [])]
-        )
+        operations = _query_operations(Step(protocol, port, scheme), domain)
         tool = protocols.TOOLS[protocol]
         for operation in operations:
 
@@ -486,7 +560,16 @@ class Session:
         for operation in ("root", "robots", "options"):
             self.curl(origin, operation, required=False)
         if words is not None:
-            self.gobuster(origin, words, options, required=False)
+            if step.port in selection.WINRM_PORTS:
+                self.records.append(
+                    Record(
+                        f"gobuster {origin}",
+                        "skipped",
+                        "WinRM endpoint: paths are not enumerated",
+                    )
+                )
+            else:
+                self.gobuster(origin, words, options, required=False)
         return origin
 
     def follow_up(
@@ -497,6 +580,33 @@ class Session:
         options: web.DirOptions,
         domain: str | None,
         tls_after_https: bool = False,
+    ) -> str | None:
+        """Run one selected step and keep its resulting state."""
+        start = len(self.records)
+        interrupted = False
+        try:
+            return self._follow_up(
+                step,
+                words=words,
+                options=options,
+                domain=domain,
+                tls_after_https=tls_after_https,
+            )
+        except KeyboardInterrupt:
+            interrupted = True
+            raise
+        finally:
+            status, reason = settle(self.records[start:])
+            self.operation(step.kind, step.port, "interrupted" if interrupted else status, reason)
+
+    def _follow_up(
+        self,
+        step: Step,
+        *,
+        words: Wordlist | None,
+        options: web.DirOptions,
+        domain: str | None,
+        tls_after_https: bool,
     ) -> str | None:
         if step.kind == "web":
             if step.tentative and step.port in self.greeted:
@@ -511,8 +621,14 @@ class Session:
             return origin
         if step.kind == "tls":
             self.tls(step.port, required=False)
-        elif step.kind in ("greeting", "smb"):
+        elif step.kind in ("greeting", "smb", "rdp", "rpc"):
             self.probe(step.kind, step.port, required=False, tentative=step.tentative)
+        elif step.kind == "netbios":
+            # Silence to a UDP request says nothing about the host.
+            self.probe(step.kind, step.port, required=False, tentative=True)
+        elif step.kind == "starttls":
+            protocol = step.scheme or selection.mail_protocol(step.port)
+            self.probe(step.kind, step.port, required=False, variant=protocol)
         else:
-            self.query(step.kind, step.port, domain=domain, required=False)
+            self.query(step.kind, step.port, domain=domain, required=False, scheme=step.scheme)
         return None

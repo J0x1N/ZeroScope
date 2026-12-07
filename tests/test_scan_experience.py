@@ -101,7 +101,15 @@ def test_the_run_summary_records_what_ran_and_what_did_not(root, monkeypatch):
     assert invoke(["scan", TARGET, "-w", str(root)]).exit_code == 0
     summary = run_summary(root)
     assert summary["outcome"] == "completed" and summary["profile"] == "tcp-basic"
-    assert summary["target"] == TARGET and summary["not_applicable"] == ["tls", "smb", "ldap"]
+    assert summary["target"] == TARGET and summary["not_applicable"] == [
+        "tls",
+        "starttls",
+        "smb",
+        "netbios",
+        "ldap",
+        "rdp",
+        "rpc",
+    ]
     assert summary["duration_seconds"] >= 0 and datetime.fromisoformat(summary["started_at"])
     recorded = steps(summary)
     assert recorded["nmap tcp-basic"]["status"] == "completed"

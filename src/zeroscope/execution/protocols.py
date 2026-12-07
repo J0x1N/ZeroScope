@@ -22,7 +22,14 @@ DNS_OPERATIONS = ("reverse", "soa", "ns")
 LDAP_ATTRIBUTES = (
     "namingContexts",
     "defaultNamingContext",
+    "rootDomainNamingContext",
     "dnsHostName",
+    "serverName",
+    "ldapServiceName",
+    "domainFunctionality",
+    "forestFunctionality",
+    "domainControllerFunctionality",
+    "isGlobalCatalogReady",
     "supportedLDAPVersion",
     "supportedSASLMechanisms",
     "vendorName",
@@ -69,13 +76,16 @@ def plan(
             return (*common, "-x", target)
         if operation in ("soa", "ns") and domain:
             return (*common, validate_domain(domain), operation.upper())
-    if protocol == "ldap" and operation == "rootdse":
+    if protocol == "ldap" and operation in ("rootdse", "rootdse-tls"):
         host = f"[{target}]" if ":" in target else target
+        secure = operation == "rootdse-tls"
         return (
             "-x",
             "-LLL",
             "-H",
-            f"ldap://{host}:{port}",
+            f"{'ldaps' if secure else 'ldap'}://{host}:{port}",
+            # The certificate is recorded by the TLS step; it is not used to trust anything.
+            *(("-o", "TLS_REQCERT=never") if secure else ()),
             "-s",
             "base",
             "-b",

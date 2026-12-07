@@ -567,7 +567,12 @@ def test_integrated_scan_from_any_directory(tmp_path, monkeypatch):
         ["nmap", "curl", "curl", "curl", "curl", "gobuster", "greeting", "smb", "ldap", "dns"]
     )
     # Every request stays on the authorized address, without proxies or client LDAP settings.
-    assert {item[1] for item in log if item[0] == "connect"} == {(TARGET, 22), (TARGET, 445)}
+    # 137 is the NetBIOS node status request that goes with an open SMB port.
+    assert {item[1] for item in log if item[0] == "connect"} == {
+        (TARGET, 22),
+        (TARGET, 137),
+        (TARGET, 445),
+    }
     for command, options in calls:
         assert options["shell"] is False and "outside.test" not in " ".join(command)
         if Path(command[0]).stem != "nmap":
@@ -583,7 +588,9 @@ def test_integrated_scan_from_any_directory(tmp_path, monkeypatch):
     assert all(e["plan"] for e in approvals)
     for event in events:
         if event.get("tool") not in (None, "ZeroScope"):
-            assert event["status"] == "completed" and event["arguments"], event
+            # The NetBIOS request gets no answer from the double; silence is not a failed scan.
+            expected = "timeout" if event.get("operation") == "netbios" else "completed"
+            assert event["status"] == expected and event["arguments"], event
             for entry in event["generated_files"]:
                 assert digest(Path(entry["path"]).read_bytes()) == entry["sha256"]
     view = read_view(root, TARGET)

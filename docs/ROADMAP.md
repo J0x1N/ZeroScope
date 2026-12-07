@@ -147,17 +147,26 @@ Requested after a default scan missed an open port 3000 on an authorized machine
 - Behaviour changed on purpose: default traffic is much larger and a default scan takes minutes.
   `--profile tcp-basic --no-wordlist` is close to the previous default.
 
+## Advanced reconnaissance engine (2026-12-07)
+
+- Done: version detection without NSE and with reviewed probes only; sensitive ports and services
+  excluded from probes and follow-ups; coverage ledger and `--resume`; optional UDP profile; load
+  budget and `--load low`; STARTTLS, RDP, RPC, NetBIOS and LDAPS metadata; local analysis of stored
+  pages; Windows and directory view; history comparison; local lab with known inventory, real
+  daemons and measurements.
+- Behaviour changed on purpose: fewer probes than before, new follow-up queries, and a 10 ms
+  Gobuster delay derived from the shared rate.
+
 ## Pending
 
-- UDP: not scanned. Manual command and import are documented. Kali's launcher grants `nmap` the
-  raw-socket capability, so a small opt-in UDP profile is feasible there after its own review.
-- NSE script scans, SNMP, SMB share listing, NFS/RPC enumeration, virtual hosts and DNS zone
+- NSE scripts, SNMP queries, SMB share listing, NFS export listing, virtual hosts and DNS zone
   transfer remain disabled or unimplemented (see
   [OSCP+ compliance](OSCP_COMPLIANCE.md#excluded-and-disabled)).
-- TLS on protocols that upgrade in-band (STARTTLS) and LDAPS rootDSE are not queried.
-- A paused scan cannot be resumed: rerun it; earlier results stay in the workspace.
+- Not tested against Windows, Active Directory, a Kerberos KDC, SNMP agents or real databases.
+- Identification is narrower than a plain `-sV`; reviewing more probes is the way to widen it.
+- The probe list is reviewed by name: review it again after upgrading Nmap.
 - Ceilings and stop thresholds were measured on local services only; real VPN paths may need a
-  lower `--max-rate`.
+  lower `--max-rate` or `--load low`.
 - Low and informational items P-01 to P-12 of the [security audit](SECURITY_AUDIT.md#5-pending-low-and-informational-items).
 - Validation on a real Kali machine (VPN, real targets with authorization, `ldapsearch` and `dig`
   against real servers, terminal rendering).

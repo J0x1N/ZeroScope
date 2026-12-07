@@ -68,6 +68,18 @@ probes, 32 instead of 8 follow-ups per kind, and a TLS handshake after HTTPS ans
 port. `tests/conftest.py` keeps tests independent of wordlists installed on the machine, of the
 user's lock directory and of the health-check pause.
 
+The advanced reconnaissance engine added `tests/test_engine.py` (reduced probe file and
+preflight, sensitive services, UDP states and privileges, protocol parsers, ledger, budget, resume,
+history, page analysis and the Windows view). `tests/conftest.py` supplies a fictional
+`nmap-service-probes`, so no test depends on an installed Nmap. Three expectations of earlier tests
+changed with the behaviour: the NetBIOS query joins SMB follow-ups, four new kinds are listed as
+not applicable, and the UDP hint now names `zeroscope udp`.
+
+The lab has three parts: `scripts/lab/services.py` (fictional services and their inventory),
+`scripts/lab/real-services.sh` (real daemons, disposable system only) and
+`scripts/lab/measure.py` (compares a workspace with the inventory). `scripts/lab/syn_meter.py`
+counts connection attempts packet by packet.
+
 `python scripts/benchmark.py [--scale 0.1]` prints the time of the local data paths on synthetic
 fictional data (wordlist, parsing, SQLite imports, analysis, views, report and audit export). Run
 it before and after touching those paths and keep the comparison in the pull request. It sends

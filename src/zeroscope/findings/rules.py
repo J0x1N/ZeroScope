@@ -446,6 +446,10 @@ SERVICE_TITLES = {
     "greeting": "Server greeting recorded",
     "smb2-negotiate": "SMB2 negotiation recorded",
     "ldap-rootdse": "LDAP rootDSE recorded",
+    "starttls": "STARTTLS answer recorded",
+    "rdp-negotiate": "RDP negotiation recorded",
+    "rpc-dump": "RPC program list recorded",
+    "netbios-status": "NetBIOS node status recorded",
 }
 
 

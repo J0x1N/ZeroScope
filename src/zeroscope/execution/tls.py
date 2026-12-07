@@ -25,6 +25,47 @@ def validate(target: str, port: int) -> tuple[str, int]:
     return ip, port
 
 
+def store_certificate(
+    root: Path,
+    event_id: str,
+    target: str,
+    port: int,
+    protocol: str,
+    cipher: str,
+    certificate: bytes,
+    files: list[dict],
+) -> tuple[int, str, dict]:
+    """Keep the certificate as evidence and as a TLS observation; append its file to ``files``."""
+    if not certificate or len(certificate) > 1024 * 1024:
+        raise ExecutionError("TLS peer certificate is missing or exceeds 1 MiB.")
+    certificate_hash = digest(certificate)
+    path = root / "evidence" / f"tls-{event_id}-certificate.der"
+    with path.open("xb") as stream:
+        stream.write(certificate)
+    files.append({"type": "certificate", "path": str(path), "sha256": certificate_hash})
+    metadata = {
+        "target": target,
+        "port": port,
+        "protocol": protocol,
+        "cipher": cipher,
+        "certificate_sha256": certificate_hash,
+        "certificate_verification": False,
+    }
+    context_key = json.dumps(metadata, sort_keys=True, separators=(",", ":"))
+    try:
+        identifier = save_import(
+            root,
+            "tls",
+            path,
+            certificate,
+            context_key,
+            Observations(tls=[TLSObservation(target, port, protocol, cipher, certificate_hash)]),
+        )
+    except DuplicateImportError as exc:
+        return exc.existing_id, "duplicate", metadata
+    return identifier, "imported", metadata
+
+
 def run(root: Path, target: str, port: int, *, authorized: bool = False) -> dict:
     """Record one handshake, retaining the server's public DER certificate as evidence."""
     root = workspace_root(root)
@@ -75,36 +116,9 @@ def run(root: Path, target: str, port: int, *, authorized: bool = False) -> dict
                 protocol = connection.version() or "unknown"
                 cipher = connection.cipher()
                 cipher_name = cipher[0] if cipher else "unknown"
-        if not certificate or len(certificate) > 1024 * 1024:
-            raise ExecutionError("TLS peer certificate is missing or exceeds 1 MiB.")
-        certificate_hash = digest(certificate)
-        path = root / "evidence" / f"tls-{event_id}-certificate.der"
-        with path.open("xb") as stream:
-            stream.write(certificate)
-        files.append({"type": "certificate", "path": str(path), "sha256": certificate_hash})
-        metadata = {
-            "target": target,
-            "port": port,
-            "protocol": protocol,
-            "cipher": cipher_name,
-            "certificate_sha256": certificate_hash,
-            "certificate_verification": False,
-        }
-        context_key = json.dumps(metadata, sort_keys=True, separators=(",", ":"))
-        try:
-            identifier = save_import(
-                root,
-                "tls",
-                path,
-                certificate,
-                context_key,
-                Observations(
-                    tls=[TLSObservation(target, port, protocol, cipher_name, certificate_hash)]
-                ),
-            )
-            import_status = "imported"
-        except DuplicateImportError as exc:
-            identifier, import_status = exc.existing_id, "duplicate"
+        identifier, import_status, metadata = store_certificate(
+            root, event_id, target, port, protocol, cipher_name, certificate, files
+        )
     except KeyboardInterrupt:
         status, error = "interrupted", "TLS handshake interrupted."
     except TimeoutError:

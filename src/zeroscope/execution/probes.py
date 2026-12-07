@@ -1,4 +1,8 @@
-"""Minimal descriptive socket queries: a passive greeting read and SMB2 negotiation."""
+"""Fixed descriptive socket queries, each audited with the exact bytes sent and received.
+
+A passive greeting read, SMB2 negotiation and the pre-authentication exchanges of
+``execution.metadata``.
+"""
 
 import ipaddress
 import socket
@@ -15,7 +19,9 @@ from zeroscope.core.observations import (
     Observations,
     ServiceObservation,
 )
+from zeroscope.execution import metadata
 from zeroscope.execution.nmap import ExecutionError, plan
+from zeroscope.execution.tls import store_certificate
 from zeroscope.reporting.audit import digest, record_event, source_snapshot
 from zeroscope.storage.database import save_import, workspace_root
 
@@ -24,7 +30,17 @@ GREETING_LIMIT = 4096
 SMB_LIMIT = 64 * 1024
 SMB_DIALECTS = {0x0202: "SMB 2.0.2", 0x0210: "SMB 2.1", 0x0300: "SMB 3.0", 0x0302: "SMB 3.0.2"}
 SMB_HEADER = struct.Struct("<4sHHIHHIIQIIQ16s")
-PROBES = ("greeting", "smb")
+PROBES = ("greeting", "smb", "starttls", "rdp", "rpc", "netbios")
+# Name each query is recorded under.
+NAMES = {
+    "greeting": "greeting",
+    "smb": "smb2-negotiate",
+    "starttls": "starttls",
+    "rdp": "rdp-negotiate",
+    "rpc": "rpc-dump",
+    "netbios": "netbios-status",
+}
+DATAGRAM = frozenset({"netbios"})
 
 
 def validate(target: str, port: int) -> tuple[str, int]:
@@ -113,16 +129,47 @@ def _read_exact(sock, size: int, received: bytearray) -> None:
         remaining -= len(chunk)
 
 
-def run(root: Path, target: str, port: int, probe: str, *, authorized: bool = False) -> dict:
+def _converse(connection, probe: str, variant: str | None, exchange) -> None:
+    if probe == "greeting":
+        exchange.response.extend(_read_greeting(connection))
+    elif probe == "smb":
+        exchange.send(connection, smb_request(uuid.uuid4().bytes))
+        _read_exact(connection, 4, exchange.response)
+        length = int.from_bytes(exchange.response[1:4], "big")
+        if exchange.response[0] != 0 or not 64 <= length <= SMB_LIMIT:
+            raise ExecutionError("Invalid SMB transport header.")
+        _read_exact(connection, length, exchange.response)
+    elif probe == "starttls":
+        metadata.starttls(exchange, connection, variant)
+    elif probe == "rdp":
+        metadata.rdp(exchange, connection)
+    elif probe == "rpc":
+        metadata.rpc(exchange, connection, uuid.uuid4().int & 0xFFFFFFFF)
+    else:
+        transaction = uuid.uuid4().int & 0xFFFF
+        exchange.send(connection, metadata.netbios_request(transaction))
+        exchange.receive(connection)
+        exchange.attributes = metadata.parse_netbios(bytes(exchange.response), transaction)
+
+
+def run(
+    root: Path,
+    target: str,
+    port: int,
+    probe: str,
+    *,
+    authorized: bool = False,
+    variant: str | None = None,
+) -> dict:
     """Perform one fixed query, retaining the exact bytes sent and received."""
     root = workspace_root(root)
     target, port = validate(target, port)
-    if probe not in PROBES:
+    if probe not in PROBES or (probe == "starttls") != (variant in metadata.MAIL):
         raise ExecutionError("Unsupported socket query.")
     if authorized is not True:
         raise ExecutionError("Explicit authorization is required.")
     event_id = uuid.uuid4().hex
-    arguments = [probe, target, str(port)]
+    arguments = [probe, target, str(port), *([variant] if variant else [])]
     try:
         record_event(
             root,
@@ -146,31 +193,25 @@ def run(root: Path, target: str, port: int, probe: str, *, authorized: bool = Fa
         raise ExecutionError(f"Cannot initialize audit; {probe} was not started: {exc}") from exc
     started = time.monotonic()
     status, error, identifier, import_status = "completed", None, None, "empty"
-    request, response, attributes = b"", bytearray(), []
+    exchange = metadata.Exchange()
+    attributes: list[tuple[str, str]] = []
     try:
         version = ipaddress.ip_address(target).version
         family = socket.AF_INET if version == 4 else socket.AF_INET6
-        with socket.socket(family, socket.SOCK_STREAM) as connection:
+        kind = socket.SOCK_DGRAM if probe in DATAGRAM else socket.SOCK_STREAM
+        with socket.socket(family, kind) as connection:
             connection.settimeout(TIMEOUT)
             connection.connect((target, port))
-            if probe == "greeting":
-                response.extend(_read_greeting(connection))
-            else:
-                request = smb_request(uuid.uuid4().bytes)
-                connection.sendall(request)
-                _read_exact(connection, 4, response)
-                length = int.from_bytes(response[1:4], "big")
-                if response[0] != 0 or not 64 <= length <= SMB_LIMIT:
-                    raise ExecutionError("Invalid SMB transport header.")
-                _read_exact(connection, length, response)
+            _converse(connection, probe, variant, exchange)
     except KeyboardInterrupt:
         status, error = "interrupted", f"{probe} query interrupted."
     except TimeoutError:
         status, error = "timeout", f"{probe} query timed out."
     except Exception as exc:
         status, error = "failed", f"{probe} query failed: {exc}"
-    files = []
-    response = bytes(response)
+    files: list[dict] = []
+    request, response = bytes(exchange.request), bytes(exchange.response)
+    certificate_import = None
     try:
         for label, data in (("request", request), ("response", response)):
             path = root / "evidence" / f"{probe}-{event_id}-{label}.bin"
@@ -181,23 +222,43 @@ def run(root: Path, target: str, port: int, probe: str, *, authorized: bool = Fa
         status, error = "failed", f"Cannot save {probe} evidence: {exc}"
     if error is None and response:
         try:
-            parser = parse_greeting if probe == "greeting" else parse_smb
-            attributes = parser(response)
-            kind = "greeting" if probe == "greeting" else "smb"
-            name = "greeting" if probe == "greeting" else "smb2-negotiate"
+            if probe in ("greeting", "smb"):
+                attributes = (parse_greeting if probe == "greeting" else parse_smb)(response)
+            else:
+                attributes = exchange.attributes
+            name = NAMES[probe]
             identifier = save_import(
                 root,
-                kind,
+                probe,
                 Path(files[-1]["path"]),
                 response,
                 f"zeroscope:{name}:{target}:{port}",
-                Observations(services=[ServiceObservation(target, port, name, attributes)]),
+                Observations(
+                    services=[
+                        ServiceObservation(
+                            target,
+                            port,
+                            name,
+                            attributes,
+                            "udp" if probe in DATAGRAM else "tcp",
+                        )
+                    ]
+                ),
             )
             import_status = "imported"
         except DuplicateImportError as exc:
             identifier, import_status = exc.existing_id, "duplicate"
         except (ImportDataError, OSError) as exc:
             status, error = "failed", f"{probe} response could not be imported: {exc}"
+    if error is None and exchange.tls:
+        try:
+            certificate_import, certificate_status, _ = store_certificate(
+                root, event_id, target, port, *exchange.tls, files
+            )
+            if certificate_status != "imported":
+                certificate_import = None
+        except (ExecutionError, ImportDataError, OSError) as exc:
+            exchange.error = f"certificate not stored: {exc}"
     try:
         record_event(
             root,
@@ -212,6 +273,8 @@ def run(root: Path, target: str, port: int, probe: str, *, authorized: bool = Fa
                 "import_id": identifier,
                 "import_status": import_status,
                 "result": [f"{name}: {value}" for name, value in attributes],
+                "certificate_import_id": certificate_import,
+                "warning": exchange.error,
                 "error": error,
             },
         )
@@ -226,4 +289,6 @@ def run(root: Path, target: str, port: int, probe: str, *, authorized: bool = Fa
         "import_status": import_status,
         "attributes": attributes,
         "files": files,
+        "certificate_import_id": certificate_import,
+        "warning": exchange.error,
     }

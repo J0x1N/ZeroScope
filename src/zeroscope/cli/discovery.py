@@ -9,16 +9,18 @@ import time
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from rich.text import Text
 
 from zeroscope.cli.session import ERRORS, Record, Session, say, warn
 from zeroscope.core.observations import Observations
-from zeroscope.execution import health, selection
+from zeroscope.execution import health, selection, sensitive
 from zeroscope.execution import nmap as nmap_execution
 from zeroscope.execution import ports as port_ranges
 from zeroscope.overview import nmapinfo
 from zeroscope.parsers import nmap
+from zeroscope.storage.database import original_evidence
 from zeroscope.ui import live
 from zeroscope.ui.terminal import console, error_console, safe
 
@@ -47,6 +49,7 @@ class Discovery:
     tool_version: str | None = None
     detection: dict | None = None
     identified: dict[int, str] = field(default_factory=dict)  # port -> service that answered
+    detections: list[int] = field(default_factory=list)  # every identification import
 
     @property
     def examined_count(self) -> int:
@@ -75,7 +78,9 @@ class Discovery:
             "imports": list(self.imports),
             "gave_up": self.gave_up,
             "stopped": self.stopped,
-            "service_detection": self.detection,
+            "service_detection": {**(self.detection or {}), "imports": list(self.detections)}
+            if self.detection or self.detections
+            else None,
         }
 
 
@@ -93,6 +98,32 @@ def blocks(profile: str) -> list[port_ranges.Ranges | None]:
     if profile == "tcp-full":
         return list(port_ranges.split(port_ranges.ALL, nmap_execution.BLOCK_SIZE))
     return [None]
+
+
+def restore(root: Path, target: str, previous: dict) -> Discovery:
+    """Continue from what an earlier run recorded: its imports, open ports and identifications."""
+    found = new(previous["profile"])
+    try:
+        found.examined = list(port_ranges.parse(previous.get("examined_ports") or ""))
+    except ValueError as exc:
+        raise nmap_execution.ExecutionError(f"The earlier run record is unreadable: {exc}") from exc
+    found.imports = [int(item) for item in previous.get("imports") or ()]
+    for identifier in found.imports:
+        observations = nmap.parse(original_evidence(root, identifier))
+        found.open.update(dict(selection.open_tcp_ports(observations, target)))
+    detection = previous.get("service_detection") or {}
+    single = [detection["import"]] if detection.get("import") else []
+    found.detections = [int(item) for item in detection.get("imports") or single]
+    for identifier in found.detections:
+        found.identified.update(identified_services(original_evidence(root, identifier)))
+    return found
+
+
+def remaining(found: Discovery) -> list[port_ranges.Ranges | None]:
+    """The Nmap runs still needed: only ports without a reliable answer."""
+    if found.profile == "tcp-full":
+        return list(port_ranges.split(found.pending, nmap_execution.BLOCK_SIZE))
+    return [] if found.complete else [None]
 
 
 def _progress(compact: bool, limit: int, what: str = "") -> Callable[[float], None]:
@@ -140,9 +171,15 @@ def _list_ports(observations: Observations) -> None:
         console.print(f"{len(ports) - len(listed)} closed ports are retained in the inventory.")
 
 
-def run(session: Session, target: str, profile: str, limits: nmap_execution.Limits) -> Discovery:
+def run(
+    session: Session,
+    target: str,
+    profile: str,
+    limits: nmap_execution.Limits,
+    previous: dict | None = None,
+) -> Discovery:
     """Examine the ports of a profile. Failures are recorded, never discard finished blocks."""
-    found = new(profile)
+    found = restore(session.root, target, previous) if previous else new(profile)
     session.discovery = found
     label = f"nmap {profile}"
     started = time.monotonic()
@@ -154,8 +191,14 @@ def run(session: Session, target: str, profile: str, limits: nmap_execution.Limi
         )
         found.tool_version = version
         say(f"Running {profile} with {version}...")
-        planned = blocks(profile)
-        if len(planned) > 1:
+        planned = remaining(found) if previous else blocks(profile)
+        if previous:
+            live.note(
+                console,
+                f"Resuming: {found.examined_count} of {found.count} ports were already examined; "
+                f"{len(planned)} Nmap runs left.",
+            )
+        elif len(planned) > 1:
             live.note(
                 console,
                 f"All {found.count} ports in {len(planned)} blocks of "
@@ -360,7 +403,8 @@ def identify(
 ) -> None:
     """Run version detection on the open ports; without it follow-ups rely on port numbers."""
     excluded = sorted(set(found.open) & nmap_execution.UNPROBED_PORTS)
-    candidates = sorted(set(found.open) - nmap_execution.UNPROBED_PORTS)
+    # A resumed run does not probe again what already answered.
+    candidates = sorted(set(found.open) - nmap_execution.UNPROBED_PORTS - set(found.identified))
     asked = candidates[: nmap_execution.MAX_PROBED_PORTS]
     excess = candidates[nmap_execution.MAX_PROBED_PORTS :]
     found.detection = {
@@ -370,10 +414,9 @@ def identify(
         "import": None,
     }
     if excluded:
-        say(
-            "Version detection leaves these ports alone (see docs/OSCP_COMPLIANCE.md): "
-            + ", ".join(f"tcp/{port}" for port in excluded)
-        )
+        say("ZeroScope leaves these ports alone (no version probe, no follow-up query):")
+        for port in excluded:
+            say(f"  tcp/{port}: {sensitive.reason(port)}")
     if excess:
         warn(
             f"{len(excess)} open ports above the limit of {nmap_execution.MAX_PROBED_PORTS} were "
@@ -389,7 +432,10 @@ def identify(
         target, nmap_execution.SERVICE_DETECTION, ports=ranges, limits=limits
     )
     authorize(["nmap " + " ".join(selected.arguments)])
-    say(f"Identifying the services on {len(asked)} open ports (nmap -sV)...")
+    say(
+        f"Identifying the services on {len(asked)} open ports "
+        "(nmap -sV: reviewed probes only, no NSE script)..."
+    )
     started = time.monotonic()
     try:
         result = nmap_execution.run_operation(
@@ -423,13 +469,16 @@ def identify(
         )
         raise
     seconds = time.monotonic() - started
-    found.identified = identified_services(result.stdout)
+    found.identified.update(identified_services(result.stdout))
     found.detection.update(status="completed", **{"import": import_id})
-    unreviewed = nmap_execution.unreviewed_scripts(result.stdout)
-    if unreviewed:
+    if import_id not in found.detections:
+        found.detections.append(import_id)
+    scripts = nmap_execution.script_names(result.stdout)
+    if scripts:
         warn(
-            "Your Nmap ran version scripts that ZeroScope has not reviewed: "
-            + ", ".join(unreviewed)
+            "Nmap reported script output although ZeroScope gave it no script to run: "
+            + ", ".join(scripts)
+            + ". Check the Nmap installation."
         )
     if nmap_execution.gave_up(result):
         warn("Nmap stopped retransmitting during identification; some services may be missing.")
@@ -444,3 +493,86 @@ def identify(
             live.note(console, f"  tcp/{port}  " + " ".join(item for item in words if item))
         else:
             live.note(console, f"  tcp/{port}  not identified")
+
+
+UDP_LABEL = "nmap udp-common"
+UDP_STATES = ("open", "open|filtered", "filtered", "closed")
+MANUAL_UDP = "sudo nmap -sU --top-ports 100 -oX udp.xml {target}"
+
+
+def udp(
+    session: Session,
+    target: str,
+    limits: nmap_execution.Limits,
+    authorize: Callable[[list[str]], None],
+) -> dict:
+    """Scan the bounded UDP port set once. No version detection, no elevation of privileges.
+
+    The returned coverage keeps the four states apart: silence is ``open|filtered``, never closed.
+    """
+    asked = port_ranges.spell(port_ranges.from_ports(nmap_execution.UDP_PORTS))
+    coverage = {"ports": asked, "status": "not run", "import": None, "states": {}, "open": []}
+    selected = nmap_execution.plan(target, nmap_execution.UDP, limits=limits)
+    authorize(["nmap " + " ".join(selected.arguments)])
+    say(
+        f"Scanning {len(nmap_execution.UDP_PORTS)} UDP ports (nmap -sU, reviewed payloads only; "
+        "no version detection)..."
+    )
+    started = time.monotonic()
+
+    def record(status: str, detail: str) -> None:
+        coverage["status"] = status
+        seconds = time.monotonic() - started
+        coverage["seconds"] = round(seconds, 1)
+        session.records.append(Record(UDP_LABEL, status, detail, seconds))
+        live.step(console, status, UDP_LABEL, detail, seconds)
+
+    try:
+        version = session.version(
+            "nmap",
+            lambda: nmap_execution.detected_version(
+                nmap_execution.run_operation(session.root, "version")
+            ),
+        )
+        result = nmap_execution.run_operation(
+            session.root,
+            nmap_execution.UDP,
+            target=target,
+            tool_version=version,
+            authorized=True,
+            progress=_progress(session.compact, nmap_execution.UDP_TIMEOUT),
+            limits=limits,
+        )
+        session.files(result.files)
+        if nmap_execution.needs_privileges(result):
+            command = MANUAL_UDP.format(target=target)
+            record(
+                "skipped",
+                f"UDP needs raw-socket privileges; ZeroScope does not elevate. Run: {command}",
+            )
+            return coverage
+        coverage["import"] = nmap_execution.import_result(session.root, selected, result)
+    except ERRORS as exc:
+        interrupted = getattr(exc, "status", None) == "interrupted"
+        record("interrupted" if interrupted else "failed", str(exc))
+        if interrupted:
+            warn(str(exc))
+            raise KeyboardInterrupt from exc
+        warn(f"UDP scan failed: {exc}")
+        return coverage
+    except KeyboardInterrupt:
+        record("interrupted", "")
+        raise
+    session.imports.append(coverage["import"])
+    ports = [
+        port
+        for host in nmap.parse(result.stdout).hosts
+        for port in host.ports
+        if port.protocol == "udp"
+    ]
+    states = {state: sum(port.state == state for port in ports) for state in UDP_STATES}
+    coverage["states"] = {state: count for state, count in states.items() if count}
+    coverage["open"] = sorted(port.number for port in ports if port.state == "open")
+    counted = ", ".join(f"{count} {state}" for state, count in coverage["states"].items())
+    record("completed", f"{counted}; import #{coverage['import']}")
+    return coverage

@@ -26,6 +26,7 @@ NARROW = 64  # below this tables become stacked lines
 HIGHLIGHTS_SHOWN = 10
 OPEN_PORTS_LISTED = 24
 WEB_ROWS_SHOWN = 12
+WEB_CONTENT_SHOWN = 6
 
 UNICODE = {"ok": "✔", "fail": "✖", "warn": "▲", "dot": "●", "sep": "·", "arrow": "→", "skip": "○"}
 UNICODE |= {"half": "◐", "ask": "?", "more": "…"}
@@ -244,6 +245,9 @@ def cards(look: Look, data: Overview, total: int) -> None:
     earlier = sum(row.earlier for row in data.open_ports)
     if earlier:
         scanned = f"{earlier} from earlier"
+    udp = sum(row.protocol == "udp" for row in data.open_ports)
+    if udp:
+        scanned = f"{len(data.open_ports) - udp} tcp {look.g['sep']} {udp} udp"
     not_open = f"{stats.filtered} filtered"
     if stats.other:
         not_open += f" {look.g['sep']} {stats.other} other"
@@ -417,6 +421,100 @@ def inventory(look: Look, data: Overview, show_all: bool = False) -> None:
         )
     for note in data.footnotes:
         look.out(Text(look.fit("* " + note), style="yellow"))
+    _udp_line(look, data)
+
+
+def _udp_line(look: Look, data: Overview) -> None:
+    """UDP states are kept apart: silence is open|filtered, which is not closed."""
+    rows = [row for row in data.ports if row.protocol == "udp"]
+    if not rows:
+        return
+    states: dict[str, list[int]] = {}
+    for row in rows:
+        states.setdefault(row.state, []).append(row.number)
+    parts = [f"{len(rows)} ports asked"]
+    for state in ("open", "closed", "filtered", "open|filtered"):
+        numbers = states.pop(state, [])
+        if numbers:
+            listed = "" if state == "closed" else f" ({', '.join(map(str, sorted(numbers)))})"
+            parts.append(f"{len(numbers)} {state}{listed}")
+    parts += [f"{len(numbers)} {state}" for state, numbers in sorted(states.items())]
+    look.out(Text(look.fit("UDP: " + f" {look.g['sep']} ".join(parts))))
+    if any(row.state == "open|filtered" for row in rows):
+        look.out(Text("  open|filtered means no answer arrived; it is not closed.", style="dim"))
+
+
+def changes(look: Look, data: Overview) -> None:
+    if data.changes is None:
+        return
+    section(look, "Since the previous run")
+    if not data.changes:
+        look.out(Text("Same open TCP ports and identifications; no new web answers.", style="dim"))
+    for line in data.changes[:12]:
+        look.out(Text(look.fit("  " + line)))
+    if len(data.changes) > 12:
+        look.out(Text(f"  {len(data.changes) - 12} more differences", style="dim"))
+
+
+def windows_summary(look: Look, data: Overview) -> None:
+    found = data.windows
+    if found is None:
+        return
+    section(look, "Windows / directory services", "from recorded evidence only")
+    look.out(Text(look.fit(found.statement)))
+    rows = [
+        ("domain names", ", ".join(fact.value for fact in found.domains[:4])),
+        ("computer names", ", ".join(fact.value for fact in found.computers[:4])),
+        ("SMB", "; ".join(f"{name}: {value}" for name, value in found.smb[:3])),
+        ("pending", f"{len(found.pending)} items to verify" if found.pending else ""),
+    ]
+    for label, value in rows:
+        if value:
+            look.out(_pair(label, Text(look.fit(value)), 16))
+    look.out(Text(f"Full view: zeroscope windows --target {data.target}", style="dim"))
+
+
+def render_windows(console: Console, data: Overview) -> None:
+    look = Look(console)
+    header(look, "recorded")
+    look.out(Rule(style="dim", characters="─" if look.g is UNICODE else "-"))
+    look.out(_pair("Target", Text(look.fit(data.target), style="bold")))
+    found = data.windows
+    if found is None:
+        look.out(Text("Nothing recorded points to a Windows or directory service.", style="dim"))
+        return
+    look.out(Text(look.fit(found.statement)))
+    sections = (
+        ("Protocols", [(f"tcp/{port} {use}", text) for port, use, text in found.protocols]),
+        ("Domain names (declared)", [(f.value, f.source) for f in found.domains]),
+        ("Computer names (declared)", [(f.value, f.source) for f in found.computers]),
+        ("LDAP rootDSE", found.directory),
+        ("SMB negotiation", found.smb),
+        ("RDP, WinRM and NetBIOS", found.other),
+        ("DNS records", [(f.source, f.value) for f in found.dns]),
+        ("Certificates", [(f.source, f.value) for f in found.certificates]),
+    )
+    for title, rows in sections:
+        if not rows:
+            continue
+        section(look, title)
+        grid = Table.grid(padding=(0, 2))
+        grid.add_column(style="dim", overflow="fold")
+        grid.add_column(ratio=1, overflow="fold")
+        for name, value in rows:
+            grid.add_row(Text(look.fit(name)), Text(look.fit(value)))
+        look.out(grid)
+    if found.pending:
+        section(look, "Pending verification")
+        for text in found.pending:
+            look.out(Text(look.fit("  " + text)))
+    if found.domains and not found.dns and any(port == 53 for port, _, _ in found.protocols):
+        look.out(
+            Text(
+                look.fit(f"  zeroscope dns {data.target} --domain {found.domains[0].value}"),
+                style="dim",
+            )
+        )
 
 
 def _code(status: str) -> Text:
@@ -448,6 +546,61 @@ def _web_table(look: Look, rows: list[WebRow]) -> None:
             Text(f"{row.tool} " + ", ".join(f"#{n}" for n in row.imports[:3]), style="dim"),
         )
     look.out(table)
+
+
+def _form_text(form) -> str:
+    fields = ", ".join(f"{name}:{kind}" for name, kind in form.fields) or "no names"
+    return f"{form.method} {form.action} ({fields})"
+
+
+def _web_content(look: Look, item: WebOrigin, show_all: bool) -> None:
+    """What the stored responses mention. Referenced is not the same as observed."""
+    content = item.content
+    if not content:
+        return
+    references = [*content.api, *content.links, *content.scripts]
+    unseen = [r.value for r in references if r.observed is None]
+    seen = [f"{r.value} ({r.observed})" for r in references if r.observed is not None]
+    groups = (
+        ("indications", [f"{name} ({why})" for name, why in content.indications]),
+        (
+            "metadata",
+            [
+                f"{name}: {value}"
+                for name, value in content.metadata
+                if f"{name}: {value}" not in item.technologies
+            ],
+        ),
+        ("cookies", [f"{name} [{flags}]" for name, flags in content.cookies]),
+        ("forms", [_form_text(form) for form in content.forms]),
+        ("parameters", content.parameters),
+        ("API references", [r.value for r in content.api]),
+        ("referenced, unverified", unseen),
+        ("referenced and observed", seen),
+        ("other origins", [r.value for r in content.external]),
+        ("host names", [name for name, _ in content.hostnames]),
+        ("comments", [f"{page}: {text}" for page, text in content.comments]),
+    )
+    grid = Table.grid(padding=(0, 2))
+    grid.add_column(style="dim", no_wrap=True)
+    grid.add_column(ratio=1, overflow="fold")
+    hidden = False
+    for label, values in groups:
+        if not values:
+            continue
+        shown = values if show_all else values[:WEB_CONTENT_SHOWN]
+        text = Text(look.fit("; ".join(shown)))
+        if len(values) > len(shown):
+            hidden = True
+            text.append(f"  (+{len(values) - len(shown)})", style="dim")
+        grid.add_row("  " + label, text)
+    look.out(grid)
+    note = f"  read from {plural(content.pages, 'stored response')}; nothing executed or followed"
+    if content.truncated:
+        note += f"; {content.truncated} analysed only in part"
+    if hidden:
+        note += "; all values: zeroscope summary --all"
+    look.out(Text(look.fit(note), style="dim"))
 
 
 def web(look: Look, origins: list[WebOrigin], show_all: bool) -> None:
@@ -487,6 +640,7 @@ def web(look: Look, origins: list[WebOrigin], show_all: bool) -> None:
                     style="dim",
                 )
             )
+        _web_content(look, item, show_all)
 
 
 def protocols(look: Look, blocks: list[Block]) -> None:
@@ -494,7 +648,7 @@ def protocols(look: Look, blocks: list[Block]) -> None:
         return
     section(look, "Other protocols", "values supplied by the server")
     for block in blocks:
-        title = Text(look.fit(f"{block.protocol} tcp/{block.port}"), style="bold")
+        title = Text(look.fit(f"{block.protocol} {block.transport}/{block.port}"), style="bold")
         title.append(look.fit(f"  {look.g['sep']} {block.source}"), style="dim")
         look.out(title)
         grid = Table.grid(padding=(0, 2))
@@ -541,6 +695,18 @@ def coverage(look: Look, data: Overview) -> None:
             ),
         )
     look.out(grid)
+    unfinished: dict[tuple[str, str], list[str]] = {}
+    for item in data.run.operations:
+        if item.get("status") != "completed":
+            key = (str(item.get("status")), str(item.get("reason") or ""))
+            unfinished.setdefault(key, []).append(
+                f"{item.get('kind')} {item.get('transport', 'tcp')}/{item.get('port')}"
+            )
+    if unfinished:
+        look.out(Text("Applicable operations that did not complete:", style="yellow"))
+        for (status, reason), names in unfinished.items():
+            text = f"  {status}: {', '.join(names)}" + (f" ({reason})" if reason else "")
+            look.out(Text(look.fit(text), style="dim"))
     if data.not_applicable:
         look.out(
             Text(
@@ -576,10 +742,7 @@ def evidence(look: Look, data: Overview) -> None:
     ):
         look.out(_pair(label, Text(look.fit(command), style="dim"), 8))
     if data.run.profile and not any(row.protocol == "udp" for row in data.ports):
-        command = (
-            f"sudo nmap -sU --top-ports 100 -oX udp.xml {data.target} && "
-            f"zeroscope import nmap udp.xml -w {quoted}"
-        )
+        command = f"zeroscope udp {data.target} -w {quoted}"
         look.out(_pair("UDP", Text(look.fit(command), style="dim"), 8))
 
 
@@ -598,9 +761,11 @@ def render(
     warnings_panel(look, data)
     cards(look, data, len(data.highlights))
     inventory(look, data)
+    changes(look, data)
     highlights(look, data, show_all)
     web(look, data.web, show_all)
     protocols(look, data.blocks)
+    windows_summary(look, data)
     coverage(look, data)
     evidence(look, data)
 

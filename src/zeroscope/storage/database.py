@@ -17,7 +17,7 @@ from zeroscope.core.workspace import (
 
 DATABASE = Path(".zeroscope") / "zeroscope.sqlite3"
 MAX_INPUT_SIZE = 50 * 1024 * 1024
-SERVICE_KINDS = frozenset({"greeting", "smb", "dns", "ldap"})
+SERVICE_KINDS = frozenset({"greeting", "smb", "dns", "ldap", "starttls", "rdp", "rpc", "netbios"})
 
 SCHEMA = (
     """CREATE TABLE imports (

@@ -45,6 +45,15 @@ def inventory(
     overview_ui.render_inventory(console, _overview(workspace, target))
 
 
+def windows(
+    workspace: WorkspaceOption = Path("."),
+    target: TargetOption = None,
+) -> None:
+    """Windows and Active Directory inventory from recorded evidence. Sends no traffic."""
+    overview_ui.render_windows(console, _overview(workspace, target))
+
+
 def register(app: typer.Typer) -> None:
     app.command()(summary)
     app.command()(inventory)
+    app.command()(windows)

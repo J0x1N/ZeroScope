@@ -2,6 +2,7 @@
 
 import shutil
 import ssl
+import time
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -15,8 +16,18 @@ from rich.text import Text
 
 from zeroscope.cli import discovery
 from zeroscope.cli.common import show_error
-from zeroscope.cli.session import ERRORS, TOOLS, Record, Session, describe, say, warn
+from zeroscope.cli.session import (
+    ERRORS,
+    TOOLS,
+    Record,
+    Session,
+    describe,
+    label_of,
+    say,
+    warn,
+)
 from zeroscope.core.workspace import MARKER, default_workspace, init_workspace
+from zeroscope.execution import budget as budgets
 from zeroscope.execution import health, probes, protocols, selection
 from zeroscope.execution import nmap as nmap_execution
 from zeroscope.execution import tls as tls_execution
@@ -25,7 +36,12 @@ from zeroscope.execution import wordlist as wordlists
 from zeroscope.execution.lock import execution_lock, target_lock
 from zeroscope.findings.engine import analyze as analyze_findings
 from zeroscope.overview.build import build as build_overview
-from zeroscope.reporting.audit import attach_command_audit, record_event, source_snapshot
+from zeroscope.reporting.audit import (
+    attach_command_audit,
+    read_events,
+    record_event,
+    source_snapshot,
+)
 from zeroscope.storage.database import DATABASE, workspace_root
 from zeroscope.storage.views import read_view
 from zeroscope.ui import live
@@ -38,8 +54,9 @@ MAX_SILENT_STEPS = 3  # follow-ups without any answer before the target itself i
 DISABLED = (
     "Disabled by design: NSE script scans (-sC, --script), exploitation, password attacks, "
     "vulnerability scanning, SNMP queries (community strings), SMB share and user listing, "
-    "FTP/SMB login attempts, DNS zone transfers, NFS export listing. UDP is not scanned. "
-    "Version detection (-sV, with Nmap's 'version' scripts) runs by default on open ports."
+    "FTP/SMB login attempts, DNS zone transfers, NFS export listing, NTLM or CredSSP exchanges. "
+    "Version detection (-sV) runs by default on open ports with a reviewed probe set and no NSE "
+    "script. UDP is scanned only on request (scan --udp, or the udp command)."
 )
 
 TargetArgument = Annotated[str, typer.Argument(help="One explicitly authorized IP address.")]
@@ -332,6 +349,9 @@ def _record_run(session: Session, outcome: str) -> None:
             "workspace": str(session.root),
             "profile": session.profile,
             "discovery": session.discovery.summary() if session.discovery else None,
+            "udp": session.udp,
+            "operations": list(session.operations.values()),
+            "load": session.budget.summary() if session.budget else None,
             "outcome": outcome,
             "started_at": session.started.isoformat(),
             "duration_seconds": round(session.seconds, 1),
@@ -351,9 +371,10 @@ def _finish(
     session: Session, *, outcome: str, report_count: bool = True, overview: bool = False
 ) -> None:
     """Analyze whatever was imported and show it, even after failures or cancellation."""
-    if overview:
+    # A UDP scan on its own is coverage too: record what it asked and what did not answer.
+    if overview or session.udp is not None:
         _record_run(session, outcome)
-    else:
+    if not overview:
         _show_summary(session)
     if not (session.root / DATABASE).exists():
         if overview:
@@ -414,10 +435,13 @@ def _follow_ups(
     probe_unknown: bool,
     explicit_list: bool,
     no_paths_reason: str | None,
+    done: frozenset[tuple[str, int]] = frozenset(),
 ) -> None:
     for kind in selection.KINDS:
         if kind in skip:
             session.records.append(Record(kind, "skipped", f"--skip {kind}"))
+    _note_omissions(session, ports, skip=skip, identified=identified, probe_unknown=probe_unknown)
+    covered = covered | done
     if not ports:
         console.print("No open ports; no follow-up queries.")
         session.not_applicable = [kind for kind in selection.KINDS if kind not in skip]
@@ -430,8 +454,12 @@ def _follow_ups(
         kind for kind in selection.KINDS if kind not in skip and kind not in handled
     ]
     for step in omitted:
-        say(f"Not selected (per-protocol limit): {step.kind} tcp/{step.port}; run it explicitly.")
-        session.records.append(Record(f"{step.kind} tcp/{step.port}", "not run", "limit"))
+        label = label_of(step.kind, step.port)
+        say(f"Not selected (per-protocol limit): {label}; run it explicitly.")
+        session.records.append(Record(label, "not run", "limit"))
+        session.operation(step.kind, step.port, "omitted", "per-protocol limit")
+    for step in steps:
+        session.operation(step.kind, step.port, "pending")
     if not steps:
         console.print("No additional descriptive queries apply to the open ports.")
         return
@@ -440,7 +468,7 @@ def _follow_ups(
         + (f": {len(steps)} steps" if session.compact else ":")
     )
     if session.compact:
-        live.note(console, " · ".join(f"{step.kind} tcp/{step.port}" for step in steps))
+        live.note(console, " · ".join(label_of(step.kind, step.port) for step in steps))
     with_tls = {step.port for step in steps if step.kind == "tls"}
     with_tls |= {port for kind, port in covered if kind == "tls"}
 
@@ -454,7 +482,7 @@ def _follow_ups(
             lines.append(f"web tcp/{step.port}: if HTTPS answers, one TLS handshake")
         tool = TOOLS.get(step.kind)
         if tool and not shutil.which(tool):
-            say(f"  {step.kind} tcp/{step.port}: will be skipped; {tool} is not available.")
+            say(f"  {label_of(step.kind, step.port)}: will be skipped; {tool} is not available.")
         if not session.compact:
             for line in lines:
                 say("  " + line)
@@ -465,7 +493,9 @@ def _follow_ups(
     session.indent = 2
     try:
         for index, step in enumerate(steps, 1):
-            live.counter(console, index, len(steps), f"{step.kind} tcp/{step.port}")
+            if session.pause and index > 1:
+                time.sleep(session.pause)
+            live.counter(console, index, len(steps), label_of(step.kind, step.port))
             before = len(session.records)
             if session.follow_up(
                 step,
@@ -490,18 +520,18 @@ def _follow_ups(
                         Record("target health", "failed", "stopped answering during follow-ups")
                     )
                     for rest in steps[index:]:
+                        label = label_of(rest.kind, rest.port)
                         session.records.append(
-                            Record(
-                                f"{rest.kind} tcp/{rest.port}",
-                                "not run",
-                                "the target stopped answering",
-                            )
+                            Record(label, "not run", "the target stopped answering")
+                        )
+                        session.operation(
+                            rest.kind, rest.port, "not run", "the target stopped answering"
                         )
                     break
     except KeyboardInterrupt:
         for rest in steps[index:]:
             session.records.append(
-                Record(f"{rest.kind} tcp/{rest.port}", "not run", "interrupted before it started")
+                Record(label_of(rest.kind, rest.port), "not run", "interrupted before it started")
             )
         raise
     finally:
@@ -512,14 +542,56 @@ def _follow_ups(
         session.records.append(Record("gobuster paths", "not run", no_paths_reason))
 
 
+def _note_omissions(
+    session: Session,
+    ports: list[tuple[int, str]],
+    *,
+    skip: frozenset[str],
+    identified: dict[int, str],
+    probe_unknown: bool,
+) -> None:
+    """Record what applies to the open ports and is deliberately not done."""
+    for number, why in selection.left_alone(ports, identified):
+        session.operation("any query", number, "omitted", why)
+        session.records.append(Record(f"queries tcp/{number}", "skipped", why))
+    if skip:
+        applicable, _ = selection.select(ports, identified=identified, probe_unknown=probe_unknown)
+        for step in applicable:
+            if step.kind in skip:
+                session.operation(step.kind, step.port, "omitted", f"--skip {step.kind}")
+
+
 CATALOGUE = {
     "web": "curl HEAD, GET /, GET /robots.txt, OPTIONS on HTTP(S) ports",
     "tls": "one TLS handshake on TLS ports",
     "greeting": "passive server greeting read (FTP, SSH, SMTP, POP3, IMAP and similar)",
+    "starttls": "FTP, SMTP, POP3, IMAP capability list and TLS upgrade; no login",
     "smb": "SMB2 NEGOTIATE on 445",
-    "ldap": "anonymous LDAP rootDSE read",
+    "netbios": "one NetBIOS node status request (UDP 137) when 139 or 445 is open",
+    "ldap": "anonymous LDAP rootDSE read (LDAP and LDAPS)",
     "dns": "DNS reverse lookup on the target with recursion disabled",
+    "rdp": "RDP security negotiation and certificate; no logon",
+    "rpc": "portmapper list of RPC programs",
 }
+
+
+def _previous_run(root: Path, target: str, profile: str) -> dict:
+    """The latest recorded scan of this target, which --resume continues."""
+    runs = [
+        event
+        for event in read_events(root)
+        if event.get("operation") == "run-summary"
+        and event.get("target") == target
+        and event.get("discovery")
+    ]
+    if not runs:
+        raise nmap_execution.ExecutionError("--resume: no earlier scan of this target here.")
+    if runs[-1]["discovery"].get("profile") != profile:
+        raise nmap_execution.ExecutionError(
+            f"--resume: the earlier scan used {runs[-1]['discovery'].get('profile')}; "
+            "pass the same --profile."
+        )
+    return runs[-1]
 
 
 def _plan_lines(
@@ -533,14 +605,20 @@ def _plan_lines(
     follow_words: wordlists.Wordlist | None,
     detect: bool,
     probe_unknown: bool,
+    udp: bool = False,
 ) -> list[str]:
     """What the command will do, in a few words. The exact commands are in --dry-run."""
     lines = [
-        "Nmap TCP connect inventory, then -sV on the open ports (Nmap's 'version' scripts run "
-        "with it; no -sC, no --script)"
+        "Nmap TCP connect inventory, then -sV on the open ports (reviewed probes only; no NSE "
+        "script)"
         if detect
         else "Nmap TCP connect inventory; no -sV, no NSE: service names stay port labels"
     ]
+    if udp:
+        lines.append(
+            f"UDP: {len(nmap_execution.UDP_PORTS)} common ports (reviewed payloads; no version "
+            "detection)"
+        )
     if origin:
         extra = " + GET /, GET /robots.txt, OPTIONS" if get else ""
         gobuster = f" + gobuster ({words.entries} entries)" if words is not None else ""
@@ -613,26 +691,50 @@ def scan(
         ),
     ] = None,
     max_rate: Annotated[
-        int,
+        int | None,
         typer.Option(
             "--max-rate",
             min=nmap_execution.RATE_RANGE[0],
             max=nmap_execution.RATE_RANGE[1],
-            help="Ceiling of Nmap port probes per second; Nmap still slows down by itself.",
+            help="Ceiling of probes and requests per second for every tool (default 500).",
         ),
-    ] = nmap_execution.MAX_RATE,
+    ] = None,
     max_parallelism: Annotated[
-        int,
+        int | None,
         typer.Option(
             "--max-parallelism",
             min=nmap_execution.PARALLELISM_RANGE[0],
             max=nmap_execution.PARALLELISM_RANGE[1],
-            help="Ceiling of Nmap probes waiting for an answer at once.",
+            help="Ceiling of Nmap probes waiting for an answer at once (default 32).",
         ),
-    ] = nmap_execution.MAX_PARALLELISM,
+    ] = None,
+    load: Annotated[
+        str,
+        typer.Option("--load", help="Load budget for all tools: normal or low (fragile hosts)."),
+    ] = "normal",
+    max_connections: Annotated[
+        int | None,
+        typer.Option(
+            "--max-connections", min=1, help="Most connections open at once, for every tool."
+        ),
+    ] = None,
+    udp: Annotated[
+        bool,
+        typer.Option(
+            "--udp",
+            help=f"Also scan {len(nmap_execution.UDP_PORTS)} common UDP ports (needs privileges).",
+        ),
+    ] = False,
+    resume: Annotated[
+        bool,
+        typer.Option(
+            "--resume",
+            help="Continue the last scan: only unexamined ports and unfinished queries.",
+        ),
+    ] = False,
     skip: Annotated[
         list[str] | None,
-        typer.Option("--skip", help="Follow-up kind to omit: web, tls, greeting, smb, ldap, dns."),
+        typer.Option("--skip", help="Follow-up kind to omit: " + ", ".join(selection.KINDS) + "."),
     ] = None,
     domain: Annotated[
         str | None,
@@ -655,8 +757,19 @@ def scan(
         typer.Option("--no-wordlist", help="Do not enumerate web paths with the default list."),
     ] = False,
     gobuster_method: Method = "HEAD",
-    threads: Threads = web_execution.DEFAULT_THREADS,
-    delay: Delay = 0,
+    threads: Annotated[
+        int | None,
+        typer.Option("--threads", min=1, max=100, help="Gobuster workers (default 5)."),
+    ] = None,
+    delay: Annotated[
+        int | None,
+        typer.Option(
+            "--delay",
+            min=0,
+            max=60000,
+            help="Gobuster wait per worker in ms (default: keeps within --max-rate).",
+        ),
+    ] = None,
     extensions: Extensions = None,
     exclude_status: ExcludeStatus = None,
     exclude_length: ExcludeLength = None,
@@ -670,7 +783,15 @@ def scan(
     try:
         if profile not in nmap_execution.PROFILES:
             raise nmap_execution.ExecutionError("Unsupported scan profile.")
-        limits = nmap_execution.Limits(max_rate, max_parallelism).validate()
+        budget = budgets.resolve(
+            load,
+            rate=max_rate,
+            parallelism=max_parallelism,
+            threads=threads,
+            delay_ms=delay,
+            connections=max_connections,
+        )
+        limits = budget.limits
         selected = nmap_execution.plan(target, profile, limits=limits)
         skipped = frozenset(skip or ())
         if not skipped <= set(selection.KINDS):
@@ -689,14 +810,17 @@ def scan(
         if tls_port is not None:
             tls_execution.validate(selected.target, tls_port)
         root, exists = _select_workspace(workspace, selected.target, echo=False)
+        if resume and not exists:
+            raise nmap_execution.ExecutionError("--resume needs the workspace of an earlier scan.")
+        previous = _previous_run(root, selected.target, selected.profile) if resume else None
         live.banner(console, "dry run" if dry_run else "running")
         default, source = None, "turned off by --no-wordlist"
         if not no_wordlist and not ports_only and "web" not in skipped:
             default, source = wordlists.default_path()
         inputs = {
             "method": gobuster_method,
-            "threads": threads,
-            "delay": delay,
+            "threads": budget.threads,
+            "delay": budget.delay_ms,
             "extensions": extensions,
             "exclude_status": exclude_status,
             "exclude_length": exclude_length,
@@ -705,6 +829,10 @@ def scan(
             "strict": strict_wordlist,
             "echo": False,
         }
+        if wordlist is None and default is None:
+            # No list to run: keep the operator's own values so unusable options are still refused.
+            inputs["threads"] = web_execution.DEFAULT_THREADS if threads is None else threads
+            inputs["delay"] = delay or 0
         words, options = _dir_inputs(wordlist=wordlist or default, **inputs)
         # A list named together with --web-url is for that origin; the others get the default.
         follow_words = words
@@ -746,14 +874,12 @@ def scan(
     limit = f"timeout {timeout}s"
     if len(runs) > 1:
         limit += f" for each of {len(runs)} blocks"
-    load = f"nmap at most {max_rate} probes/s and {max_parallelism} waiting for an answer"
-    if words is not None or follow_words is not None:
-        load += f"; gobuster {options.threads} workers"
+    load_text = budget.describe(paths=words is not None or follow_words is not None)
     rows: list[tuple[str, Text | str]] = [
         ("Target", f"{selected.target}  one literal IP; no other address is contacted"),
         ("Workspace", f"{root} ({'existing' if exists else 'will be created'})"),
         ("Profile", f"{selected.profile} · {description} · {limit}"),
-        ("Load", load + "; one tool at a time"),
+        ("Load", load_text + "; one tool at a time"),
         ("Tools", live.tools(console, found)),
     ]
     shown_words = words if words is not None else follow_words
@@ -776,6 +902,7 @@ def scan(
                     follow_words=follow_words,
                     detect=detect,
                     probe_unknown=probe_unknown,
+                    udp=udp,
                 )
             ),
         )
@@ -802,6 +929,9 @@ def scan(
             say("Planned command, if ports are open: nmap " + " ".join(probe))
         else:
             console.print("Service names are port-based guesses; no NSE or version probes are run.")
+        if udp:
+            datagrams = nmap_execution.plan(selected.target, nmap_execution.UDP, limits=limits)
+            say("Planned command (UDP): nmap " + " ".join(datagrams.arguments))
         if not ports_only:
             console.print("Follow-ups on open ports only, shown exactly before they run:")
             for kind, text in CATALOGUE.items():
@@ -822,13 +952,30 @@ def scan(
         show_error(exc)
     session = Session(root, selected.target, compact=not verbose)
     session.profile = selected.profile
+    session.budget = budget
+    session.pause = budget.pause
     explicit = bool(origin) or tls_port is not None
+    done = frozenset(
+        (item["kind"], item["port"])
+        for item in (previous or {}).get("operations") or ()
+        if item.get("status") in ("completed", "no response")
+    )
 
     def authorize(lines: list[str]) -> None:
         _record_authorization(session.root, session.target, lines)
 
     def work() -> bool:
-        result = discovery.run(session, selected.target, selected.profile, limits)
+        if previous:
+            for item in previous.get("operations") or ():
+                if (item.get("kind"), item.get("port")) in done:
+                    session.operation(item["kind"], item["port"], item["status"], "earlier run")
+        result = discovery.run(
+            session,
+            selected.target,
+            selected.profile,
+            limits,
+            previous["discovery"] if previous else None,
+        )
         ports = sorted(result.open.items()) if result.imports or result.open else None
         if detect and result.open and not result.silent:
             discovery.identify(session, result, selected.target, limits, authorize)
@@ -839,6 +986,11 @@ def scan(
             session.tls(tls_port)
         if ports_only:
             session.records.append(Record("follow-ups", "skipped", "--ports-only"))
+            applicable, _ = selection.select(
+                ports or [], identified=result.identified, probe_unknown=probe_unknown
+            )
+            for step in applicable:
+                session.operation(step.kind, step.port, "omitted", "--ports-only")
         elif result.silent:
             session.records.append(Record("follow-ups", "not run", "the target stopped answering"))
         elif ports is not None:
@@ -863,7 +1015,14 @@ def scan(
                 probe_unknown=probe_unknown,
                 explicit_list=wordlist is not None and not origin,
                 no_paths_reason=no_paths,
+                done=done,
             )
+        if udp and result.silent:
+            session.records.append(
+                Record(discovery.UDP_LABEL, "not run", "the target stopped answering")
+            )
+        elif udp:
+            session.udp = discovery.udp(session, selected.target, limits, authorize)
         return not result.imports
 
     _execute(session, work, report_count=explicit, overview=True)
@@ -993,6 +1152,44 @@ def _socket_command(
         show_error(exc)
 
 
+def udp_command(
+    target: TargetArgument,
+    workspace: SelectedWorkspace = None,
+    dry_run: DryRun = False,
+    max_rate: Annotated[
+        int,
+        typer.Option(
+            "--max-rate",
+            min=1,
+            max=nmap_execution.UDP_MAX_RATE,
+            help="Ceiling of UDP probes per second.",
+        ),
+    ] = nmap_execution.UDP_MAX_RATE,
+) -> None:
+    """Scan a bounded set of common UDP ports: no version detection, no elevation."""
+    try:
+        limits = nmap_execution.Limits(max_rate, nmap_execution.MAX_PARALLELISM).validate()
+        selected = nmap_execution.plan(target, nmap_execution.UDP, limits=limits)
+
+        def work(session: Session) -> None:
+            session.udp = discovery.udp(
+                session,
+                selected.target,
+                limits,
+                lambda lines: _record_authorization(session.root, session.target, lines),
+            )
+
+        _single(
+            selected.target,
+            workspace,
+            dry_run,
+            lambda: _planned(["nmap " + " ".join(selected.arguments)]),
+            work,
+        )
+    except ERRORS as exc:
+        show_error(exc)
+
+
 def banner_command(
     target: TargetArgument,
     port: Annotated[int, typer.Option("--port", min=1, max=65535, help="Authorized TCP port.")],
@@ -1090,6 +1287,7 @@ def doctor(workspace: SelectedWorkspace = None) -> None:
             except ERRORS as exc:
                 warn(str(exc))
     say(f"TLS, greeting and SMB negotiation: Python ssl/socket; {ssl.OPENSSL_VERSION}")
+    say(f"UDP scan (optional): {nmap_execution.privilege_note(binary)}")
     words, source = wordlists.default_path()
     shown = words if words is not None and words.is_file() else "not available"
     say(f"Default web wordlist: {shown} ({source})")
@@ -1105,5 +1303,6 @@ def register(app: typer.Typer) -> None:
     app.command("tls")(tls_command)
     app.command("banner")(banner_command)
     app.command("smb")(smb_command)
+    app.command("udp")(udp_command)
     app.command("dns")(dns_command)
     app.command("ldap")(ldap_command)

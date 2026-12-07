@@ -356,7 +356,7 @@ The compliance matrix above describes the phase 8 operations. These changed afte
 | Operation | Tool | Executed arguments | Restriction considered | Verification |
 | --- | --- | --- | --- | --- |
 | Discovery block | `nmap` | `[-6] -n -Pn --disable-arp-ping -sT --max-parallelism 32 --max-rate 500 -p A-B -oX - T`; 7,200 s | TCP connect only; ceilings, no minimum rate | real, loopback (Kali container) |
-| Service identification | `nmap` | same prefix with `-sT -sV`, `-p` open ports; 3,600 s | open ports only; ports 102, 1883, 8883, 9100-9107 excluded; at most 200 | real, loopback; script review in [OSCP+ compliance](OSCP_COMPLIANCE.md#nmap-version-detection-review) |
+| Service identification (superseded in section 10) | `nmap` | same prefix with `-sT -sV`, `-p` open ports; 3,600 s | open ports only; ports 102, 1883, 8883, 9100-9107 excluded; at most 200 | real, loopback; script review in [OSCP+ compliance](OSCP_COMPLIANCE.md#nmap-version-detection-review) |
 | HTTP queries | `curl` | as before with `--connect-timeout 10 --max-time 30` | one request at a time; stop on 429 | real, loopback |
 | Path enumeration | `gobuster` | as before with `--threads 5` | stopped on errors, 429 or 503 | real, loopback |
 | Health check | Python socket | connect to up to three open ports; 5 s | nothing sent; audited | simulated; real, loopback |
@@ -407,3 +407,46 @@ real servers, and `pip-audit`.
 
 On Kali, after installing, run: `pipx install --force .`, `python -m pytest` (the three POSIX tests
 must pass, not skip), `ruff check .`, `ruff format --check .`, and `bash scripts/lab/run-lab-test.sh`.
+
+## 10. Advanced reconnaissance engine addendum (2026-12-07)
+
+| Operation | Executed form | Restriction considered | Verification |
+| --- | --- | --- | --- |
+| Service identification | `nmap [-6] -n -Pn --disable-arp-ping -sT -sV --datadir D --max-parallelism 32 --max-rate 500 -p open -oX - T` | no NSE script available; probes limited to a fixed list; preflight without traffic | real (Kali container and Windows loopback) |
+| UDP profile | same prefix with `-sU --datadir D`, 22 fixed ports, rate at most 100 | reviewed payloads; no `-sV`; no elevation | real (dnsmasq, rpcbind, Samba) |
+| Mail/FTP upgrade, RDP, RPC, NetBIOS | Python socket, fixed bytes | before authentication; response size and time bounded; evidence kept | real (rpcbind, Samba); fictional (SMTP, RDP); POP3, IMAP, FTP unit only |
+| LDAPS rootDSE | `ldapsearch -x -H ldaps://T:P -o TLS_REQCERT=never ...` | anonymous base read; trust not verified | real (OpenLDAP) |
+
+Properties reviewed: the data directory is written only inside the workspace from the installed
+probe file; port lists come from fixed constants or validated integers; parsers of network input
+are length-bounded; page analysis uses the standard HTML parser on at most 256 KiB, executes
+nothing and keeps no cookie value; host names found in pages or certificates are displayed and
+never resolved, contacted or added to the scope.
+
+Residual risks: the control over `-sV` depends on Nmap honouring `--datadir`; probes with reviewed
+names could change in a later Nmap; Nmap's rate ceiling is an average and was exceeded once for
+about a second during a full run; `ldapsearch` and the TLS handshake accept any certificate.
+
+Verification record of this review (local environments only; no public system was contacted):
+
+| Check | Result |
+| --- | --- |
+| `pytest`, Windows 11, Python 3.13.7 | 613 passed, 3 skipped (POSIX-only) |
+| `pytest`, Kali container, Python 3.14.10 | 616 passed |
+| `ruff check .`, `ruff format --check .` | passed |
+| Wheel build and clean install (Kali) | `pip check` clean; version and `scan --udp --dry-run` run |
+| Controlled `-sV` on Windows loopback (Nmap 7.94) | SSH stand-in identified in 1.1 s |
+| `scripts/lab/run-lab-test.sh` (Nmap 7.991, Gobuster 3.8.2) | all steps OK |
+| Fictional inventory, main mode | 6/6 ports; none identified wrongly; 4/5 known web paths observed; 222 s; at most 6 connections open and 38 per second at the services |
+| Fictional inventory, protocol mode | 6/6 ports; 3 identified and 3 rightly left unidentified; 245 s; at most 6 open and 39 per second |
+| Real dnsmasq, slapd, Samba, rpcbind | 6/6 TCP services identified; UDP 53, 111, 137 open; 152 s; all stored imports verified |
+| Connection attempts (packet capture) | one block: at most 501 in a second with ceiling 500, 101 with 100; full run: one second with 1,001, 550/s over the busiest 10 s |
+
+Found by testing against real daemons and fixed: SMB was not queried when Nmap named Samba on port
+445 `netbios-ssn` (present since the exhaustiveness review); the Windows view denied directory
+metadata that a plain LDAP server had returned; UDP ports were mixed into TCP counts.
+
+Not verified: Windows or Active Directory targets, a Kerberos KDC, SNMP agents, real databases,
+real mail or RDP servers, POP3, IMAP and FTP upgrades against any server, latency, packet loss, a
+VPN or any remote target, and `pip-audit`.
+

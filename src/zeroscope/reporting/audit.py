@@ -284,7 +284,7 @@ def attach_command_audit(root: Path) -> None:
 
 
 # These commands may select or create their workspace after argument parsing.
-SELECTING_COMMANDS = frozenset({"scan", "web", "tls", "banner", "smb", "dns", "ldap"})
+SELECTING_COMMANDS = frozenset({"scan", "web", "tls", "banner", "smb", "dns", "ldap", "udp"})
 AUDIT_FAILURE_EXIT = 3
 
 

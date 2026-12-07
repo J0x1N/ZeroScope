@@ -241,10 +241,12 @@ only reads, `summary` and `inventory` also work on workspaces filled by manual i
 | `overview.banner` | Names a greeting only when it is self-describing (SSH, FTP, SMTP, POP3, IMAP, RFB/VNC, Telnet option negotiation, MySQL/MariaDB handshake); the product and version are the words the server printed |
 | `overview.webinfo` | Title, `generator`, `X-Powered-By`, `robots.txt` entries, `Allow` from a bounded body; repeats declared values, requests nothing |
 | `overview.nmapinfo` | `extraports` and `scaninfo` from the stored Nmap XML, to say how much of the port space a run covered (defusedxml, bounded ranges) |
+| `overview.webcontent` | Local reading of stored bodies and headers (stdlib HTML parser, no execution): references, forms, parameters, API paths, cookies without values, host names, technology indications with their evidence; referenced versus observed |
+| `overview.windows` | Windows and directory inventory from recorded answers; a directory-controller statement only from rootDSE attributes |
 | `overview.certificate` | Bounded DER reader (size, depth, element count): subject, issuer, validity, key, names, SHA-256. Descriptive only |
 | `ui.overview` | Rich renderer; chooses a layout from the terminal width and a Unicode or ASCII symbol set |
 | `ui.live` | One-line step output for `scan` (`step`, `counter`, `facts`, `tools`, `note`) |
-| `cli.summary` | The `summary` and `inventory` commands |
+| `cli.summary` | The `summary`, `inventory` and `windows` commands |
 
 **Provenance, not scores.** Every value carries one of five words: *confirmed* (ZeroScope sent a
 query and the server answered in that protocol), *declared* (the server or page states it about
@@ -258,7 +260,8 @@ only when they come from a banner or an imported probe, and they are shown as de
 banners (declared product and version; hidden without `--all` when the port table already says
 it), contradictions between sources, web resources found, web
 statuses, redirects (never followed), authentication challenges (never answered),
-`robots.txt` entries (never requested), response headers, TLS certificate facts, a path whose
+`robots.txt` entries (never requested), forms with a password field, other host names,
+referenced paths without a recorded answer, response headers, TLS certificate facts, a path whose
 recorded answers differ, other protocol answers and incomplete results. Inside a kind they are
 sorted by port and a stable key, so the same workspace always yields the same list. The terminal
 shows the first ten; `summary --all` shows the rest.
@@ -274,7 +277,7 @@ marked as such and do not raise warnings. Counts of closed, filtered and unexami
 the latest run (all its blocks), or a file imported by hand after it. An open port the latest run
 did not examine is shown as `open (earlier)`. The overview opens with the open ports and, when
 something must not be assumed, an "incomplete coverage" box. Follow-up kinds without a matching
-open port are listed as not applicable, UDP as not run, and a workspace without a recorded run
+open port are listed as not applicable, UDP as not run unless it was scanned, and a workspace without a recorded run
 says so instead of inventing one. A page title is taken only from a `GET /` answered with 2xx.
 
 **Terminal safety.** All server-supplied text goes through one sanitizer: control characters,
@@ -293,6 +296,27 @@ not apply and every step (`status`, detail up to 300 characters, seconds; steps 
 are listed as `not run`). The authorization events are unchanged: exactly one `explicit-command`
 per stage. Console output is also copied into the audit by `AuditedGroup`, so progress is printed
 as lines, never with live-updating widgets.
+
+### Reconnaissance engine (advanced review)
+
+| Module | Role |
+| --- | --- |
+| `execution.nmapdata` | Builds the Nmap data directory: empty script database, probe file reduced to reviewed names |
+| `execution.sensitive` | One list of ports and answering services that get no probe and no query |
+| `execution.metadata` | Fixed pre-authentication exchanges (mail upgrade, RDP, RPC, NetBIOS) and their bounded parsers |
+| `execution.selection` | Chooses queries by what answered, else by port number; the extension point for a new protocol family |
+| `execution.budget` | One load budget from which Nmap and Gobuster take their ceilings |
+
+A new protocol family needs a fixed operation (no free arguments), a parser with bounds, a
+selection rule, a side-effect entry in the compliance matrix and a test against a stand-in and,
+where possible, a real daemon.
+
+**Coverage ledger.** `Session.operation(kind, port, status, reason)` keeps one state per applicable
+query: pending, completed, partial, failed, no response, skipped, omitted, not run or interrupted.
+It is written into the `run-summary` event together with the port coverage, the UDP states and the
+load budget. `--resume` reads the latest such event: examined port ranges, discovery and
+identification imports and completed queries are not repeated. The overview compares the two
+latest scans of a target; a port that the newer run did not examine is not reported as closed.
 
 ### Performance (phase 9)
 

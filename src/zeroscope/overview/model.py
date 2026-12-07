@@ -6,6 +6,9 @@ vocabulary (``PROVENANCE``) that the documentation explains one term at a time.
 
 from dataclasses import dataclass, field
 
+from zeroscope.overview.webcontent import Content
+from zeroscope.overview.windows import Inventory
+
 # How a value reached ZeroScope. The words are shown to the user; they are not ranks.
 PROVENANCE = {
     "confirmed": "ZeroScope sent a query and the server answered in that protocol",
@@ -25,6 +28,9 @@ HIGHLIGHT_ORDER = (
     "redirect",
     "auth",
     "robots",
+    "form",
+    "hostname",
+    "reference",
     "header",
     "cert",
     "variant",
@@ -103,6 +109,7 @@ class WebOrigin:
     allow: str | None = None
     total_paths: int = 0  # answers recorded by enumeration
     unique_paths: int = 0  # distinct paths with any recorded answer
+    content: Content = field(default_factory=Content)  # read from stored responses
 
 
 @dataclass
@@ -113,6 +120,7 @@ class Block:
     port: int
     lines: list[tuple[str, str]]
     source: str
+    transport: str = "tcp"
 
 
 @dataclass(frozen=True)
@@ -140,6 +148,7 @@ class RunInfo:
     outcome: str | None  # completed, partial, failed, interrupted
     scope: str  # how the target was authorized, in words
     discovery: dict | None = None  # which ports the latest run examined, from the audit trail
+    operations: tuple[dict, ...] = ()  # applicable operations and their state
 
 
 @dataclass
@@ -159,6 +168,8 @@ class Overview:
     latest_import: str | None
     footnotes: list[str] = field(default_factory=list)
     warnings: tuple[str, ...] = ()  # what the latest run does not know
+    windows: Inventory | None = None
+    changes: tuple[str, ...] | None = None  # None: there is no earlier run to compare
 
     @property
     def open_ports(self) -> list[PortRow]:

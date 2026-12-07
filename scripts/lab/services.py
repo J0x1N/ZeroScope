@@ -8,15 +8,26 @@ a web application on 3000 and another on 61234.
 With --stress, instead: a slow web server on 8010, one that rate limits on 8011 and one that
 accepts connections and never answers on 8012.
 
+With --protocols, instead: an SMTP-like service with STARTTLS on 2525, an RDP-like negotiation on
+3389, a web portal with links and a form on 8081, and three awkward services: one that answers
+nonsense (40001), one that resets every connection (40002) and one that greets late (40003).
+
+INVENTORY lists what each mode really exposes; measure.py compares ZeroScope's records with it.
+On exit every mode prints a STATS line: connections accepted, the most open at once and the most
+accepted within one second.
+
 Stop with Ctrl+C or SIGTERM. All content is fictional and temporary.
 """
 
 import functools
 import http.server
+import json
 import shutil
 import signal
+import socket
 import socketserver
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -28,6 +39,9 @@ HOST = "127.0.0.1"
 HTTP_PORT, HTTPS_PORT, GREETING_PORT = 8080, 8443, 2121
 SSH_PORT, APP_PORT, HIGH_PORT = 2222, 3000, 61234
 SLOW_PORT, LIMITED_PORT, SILENT_PORT = 8010, 8011, 8012
+SMTP_PORT, RDP_PORT, PORTAL_PORT = 2525, 3389, 8081
+NOISE_PORT, RESET_PORT, LATE_PORT = 40001, 40002, 40003
+LATE_SECONDS = 4.0
 SLOW_SECONDS = 2.0
 ALLOWED_REQUESTS = 20  # then the limited server answers 429
 FILES = {
@@ -40,6 +54,178 @@ FILES = {
     ".well-known/security.txt": "Contact: fictional\n",
     "@/index.html": "<html><body>Fictional directory named with an at sign</body></html>\n",
 }
+
+
+# port -> protocol that really answers there; None when nothing identifiable does, so the
+# correct result is "not identified".
+INVENTORY = {
+    "main": {
+        "ports": {
+            GREETING_PORT: None,
+            SSH_PORT: "ssh",
+            APP_PORT: "http",
+            HTTP_PORT: "http",
+            HTTPS_PORT: "https",
+            HIGH_PORT: "http",
+        },
+        "web": {HTTP_PORT: ["/", "/robots.txt", "/admin/", "/notes.txt", "/app/"]},
+    },
+    "protocols": {
+        "ports": {
+            SMTP_PORT: "smtp",
+            RDP_PORT: "rdp",
+            PORTAL_PORT: "http",
+            NOISE_PORT: None,
+            RESET_PORT: None,
+            LATE_PORT: None,
+        },
+        "web": {PORTAL_PORT: ["/", "/portal/login", "/api/v1/status", "/static/app.js"]},
+    },
+    # Started by real-services.sh with the distribution's own daemons.
+    "real": {
+        "ports": {53: "dns", 111: "rpcbind", 139: "smb", 389: "ldap", 445: "smb", 636: "ldap"},
+        "udp_open": [53, 111, 137],
+        "web": {},
+    },
+}
+
+
+class Counting:
+    """Server mix-in that measures the load it receives."""
+
+    lock = threading.Lock()
+    accepted: list[float] = []
+    active = 0
+    peak = 0
+
+    def process_request_thread(self, request, client_address):
+        with Counting.lock:
+            Counting.accepted.append(time.monotonic())
+            Counting.active += 1
+            Counting.peak = max(Counting.peak, Counting.active)
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            with Counting.lock:
+                Counting.active -= 1
+
+    @staticmethod
+    def statistics() -> dict:
+        times = sorted(Counting.accepted)
+        busiest, start = 0, 0
+        for end, moment in enumerate(times):
+            while moment - times[start] > 1.0:
+                start += 1
+            busiest = max(busiest, end - start + 1)
+        return {"connections": len(times), "peak_open": Counting.peak, "peak_per_second": busiest}
+
+
+class Web(Counting, http.server.ThreadingHTTPServer):
+    daemon_threads = True
+
+
+class SmtpLike(socketserver.BaseRequestHandler):
+    """Greeting, EHLO capabilities and a real STARTTLS upgrade; no mail is accepted."""
+
+    context: ssl.SSLContext
+
+    def handle(self):
+        connection = self.request
+        connection.settimeout(10)
+        try:
+            connection.sendall(b"220 mail.lab.test ESMTP Postfix\r\n")
+            while True:
+                line = connection.recv(1024)
+                command = line[:8].upper()
+                if command.startswith((b"EHLO", b"HELO")):
+                    connection.sendall(b"250-mail.lab.test\r\n250-STARTTLS\r\n250 SIZE 10240\r\n")
+                elif command.startswith(b"STARTTLS"):
+                    connection.sendall(b"220 2.0.0 Ready to start TLS\r\n")
+                    connection = self.context.wrap_socket(connection, server_side=True)
+                    connection.recv(1024)
+                    return
+                elif command.startswith(b"QUIT") or not line:
+                    return
+                else:
+                    connection.sendall(b"502 5.5.2 Error: command not recognized\r\n")
+        except OSError:
+            pass
+
+
+class RdpLike(socketserver.BaseRequestHandler):
+    """Answers the X.224 negotiation selecting TLS, then performs the handshake."""
+
+    context: ssl.SSLContext
+
+    def handle(self):
+        self.request.settimeout(10)
+        try:
+            request = self.request.recv(1024)
+            if not request.startswith(b"\x03\x00") or len(request) < 11:
+                return
+            self.request.sendall(bytes.fromhex("030000130ed000001234000200080001000000"))
+            with self.context.wrap_socket(self.request, server_side=True) as secure:
+                secure.recv(1024)
+        except OSError:
+            pass
+
+
+class Noise(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.request.sendall(b"\x00\x17??ok maybe\x00\n")
+
+
+class Reset(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.request.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        self.request.close()
+
+
+class Late(socketserver.BaseRequestHandler):
+    def handle(self):
+        time.sleep(LATE_SECONDS)
+        try:
+            self.request.sendall(b"hello after a while\r\n")
+        except OSError:
+            pass
+
+
+PORTAL = b"""<!doctype html><html><head><title>Fictional portal</title>
+<meta name="generator" content="FictionalCMS 2.3">
+<script src="/static/app.js"></script></head><body>
+<!-- staging copy lives under /old/backup -->
+<a href="/portal/login">Sign in</a> <a href="/old/backup">old</a>
+<a href="http://intranet.lab.test/wiki">wiki</a>
+<form method="post" action="/portal/login">
+<input name="username"><input type="password" name="password"></form>
+</body></html>
+"""
+
+
+class Portal(http.server.BaseHTTPRequestHandler):
+    server_version = "FictionalPortal/2.3"
+    sys_version = ""
+
+    def log_message(self, format, *args):
+        pass
+
+    def do_GET(self):
+        pages = {
+            "/": ("text/html", PORTAL),
+            "/portal/login": ("text/html", b"<html><body>Fictional sign in</body></html>\n"),
+            "/api/v1/status": ("application/json", b'{"fictional": true}\n'),
+            "/static/app.js": ("application/javascript", b"fetch('/api/v1/status')\n"),
+        }
+        kind, body = pages.get(self.path.split("?")[0], ("text/plain", b"not here\n"))
+        self.send_response(200 if self.path.split("?")[0] in pages else 404)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Set-Cookie", "PHPSESSID=fictional-secret-value; Path=/; HttpOnly")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    do_HEAD = do_GET
 
 
 class Greeting(socketserver.BaseRequestHandler):
@@ -106,12 +292,10 @@ class Application(http.server.BaseHTTPRequestHandler):
 
 def application(port: int, **settings):
     handler = type("Handler", (Application,), settings)
-    server = http.server.ThreadingHTTPServer((HOST, port), handler)
-    server.daemon_threads = True
-    return server
+    return Web((HOST, port), handler)
 
 
-class Threaded(socketserver.ThreadingTCPServer):
+class Threaded(Counting, socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
 
@@ -146,6 +330,7 @@ def serve(servers, ready: str) -> None:
         for server in servers:
             server.shutdown()
             server.server_close()
+        print("STATS " + json.dumps(Counting.statistics()), flush=True)
 
 
 def main() -> None:
@@ -161,6 +346,25 @@ def main() -> None:
             f"READY slow {SLOW_PORT} limited {LIMITED_PORT} silent {SILENT_PORT}",
         )
         return
+    if sys.argv[1:] == ["--protocols"]:
+        with tempfile.TemporaryDirectory(prefix="zeroscope-lab-") as temporary:
+            cert, key = certificate(Path(temporary))
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(cert, key)
+            SmtpLike.context = RdpLike.context = context
+            serve(
+                (
+                    Threaded((HOST, SMTP_PORT), SmtpLike),
+                    Threaded((HOST, RDP_PORT), RdpLike),
+                    Web((HOST, PORTAL_PORT), Portal),
+                    Threaded((HOST, NOISE_PORT), Noise),
+                    Threaded((HOST, RESET_PORT), Reset),
+                    Threaded((HOST, LATE_PORT), Late),
+                ),
+                f"READY smtp {SMTP_PORT} rdp {RDP_PORT} portal {PORTAL_PORT} noise {NOISE_PORT} "
+                f"reset {RESET_PORT} late {LATE_PORT}",
+            )
+        return
     with tempfile.TemporaryDirectory(prefix="zeroscope-lab-") as temporary:
         base = Path(temporary)
         site = base / "site"
@@ -169,8 +373,8 @@ def main() -> None:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text, encoding="utf-8")
         handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(site))
-        plain = http.server.ThreadingHTTPServer((HOST, HTTP_PORT), handler)
-        secure = http.server.ThreadingHTTPServer((HOST, HTTPS_PORT), handler)
+        plain = Web((HOST, HTTP_PORT), handler)
+        secure = Web((HOST, HTTPS_PORT), handler)
         cert, key = certificate(base)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(cert, key)
