@@ -17,7 +17,8 @@ import re
 import stat
 import unicodedata
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
@@ -45,6 +46,11 @@ REASONS = {
 CONTROL = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 SCHEME_URL = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://")
 SEPARATORS = re.compile(r"[/\\]")
+# See normalize(): text that cannot hide anything except a dot-only segment.
+PLAIN_ENTRY = re.compile(r"/?[A-Za-z0-9._~-][A-Za-z0-9._~/-]*")
+DOT_SEGMENT = re.compile(r"(?:^|/)\.+(?=/|$)")
+# Characters that urllib.parse.quote() leaves alone in a path, so the URL is origin + path.
+UNQUOTED_PATH = re.compile(r"/[A-Za-z0-9._~/-]*")
 
 
 class Reject(Exception):
@@ -91,7 +97,25 @@ def _check_deep(text: str) -> None:
 
 
 def normalize(line: str) -> tuple[bool, str]:
-    """Return (origin-absolute, decoded entry) for one wordlist line, or raise Reject."""
+    """Return (origin-absolute, decoded entry) for one wordlist line, or raise Reject.
+
+    Almost every real entry is plain: letters, digits and ``. _ ~ -`` with ``/`` between names.
+    Such text has no percent-encoding, no backslash, query, fragment, scheme, control character,
+    whitespace, non-ASCII character or ``;`` to decode or inspect, so the only rule left to check
+    is the dot-only segment. Anything else takes the complete checks in ``_normalize_slow``, which
+    is the reference these shortcuts are tested against.
+    """
+    text = line.strip()
+    if (
+        len(text) <= MAX_ENTRY_CHARS
+        and PLAIN_ENTRY.fullmatch(text)
+        and not DOT_SEGMENT.search(text)
+    ):
+        return (True, text[1:]) if text[0] == "/" else (False, text)
+    return _normalize_slow(line)
+
+
+def _normalize_slow(line: str) -> tuple[bool, str]:
     text = line.strip()
     if len(text) > MAX_ENTRY_CHARS:
         raise Reject("length")
@@ -133,8 +157,28 @@ def check_entry(entry: str) -> None:
     _check_deep(entry)
 
 
+@lru_cache(maxsize=64)
+def _origin_keeps_plain_paths(origin: str) -> bool:
+    """True when the full origin checks pass for a plain path, which then holds for all of them.
+
+    The scheme, host, port and absence of credentials depend on the origin string and on where
+    the path starts, never on which unreserved characters follow the leading slash.
+    """
+    try:
+        _request_url_slow(origin, "/a")
+    except ExecutionError:
+        return False
+    return True
+
+
 def request_url(origin: str, path: str) -> str:
     """Build the request URL with urllib and prove it stays on the authorized origin."""
+    if UNQUOTED_PATH.fullmatch(path) and _origin_keeps_plain_paths(origin):
+        return origin + path
+    return _request_url_slow(origin, path)
+
+
+def _request_url_slow(origin: str, path: str) -> str:
     if not path.startswith("/"):
         raise ExecutionError("Internal error: request path must be origin-absolute.")
     url = origin + quote(path, safe="/:@!$&'()*+,;=~")
@@ -191,6 +235,7 @@ class Wordlist:
     rejected: tuple[Rejection, ...]
     rejected_total: int
     rejected_by_category: dict
+    _groups: dict = field(default_factory=dict, compare=False, repr=False)
 
     def summary(self) -> dict:
         """The facts that document which list was used and what was left out."""
@@ -235,7 +280,16 @@ class Wordlist:
         return ("\n".join(rows) + "\n").encode("utf-8", errors="backslashreplace")
 
     def groups(self, base_url: str) -> list[Group]:
-        """Split the entries by where they belong, checking every request URL."""
+        """Split the entries by where they belong, checking every request URL.
+
+        The answer for one base URL never changes (the list is immutable), and a run asks for it
+        several times: to show the plan, to authorize it and to run it.
+        """
+        if base_url not in self._groups:
+            self._groups[base_url] = self._split(base_url)
+        return list(self._groups[base_url])
+
+    def _split(self, base_url: str) -> list[Group]:
         origin, base = split_base(base_url)
         # Not str.splitlines(): that would also split on Unicode separators.
         relative = self.relative.decode("utf-8").split("\n")[:-1]

@@ -180,38 +180,37 @@ def analyze(root: Path) -> int:
                 raise ImportDataError("Rules produced duplicate finding identities.")
             connection.execute("UPDATE findings SET active = 0")
             now = datetime.now(UTC).isoformat()
-            for item in findings:
-                values = canonical(item.values)
-                sources = canonical(
-                    sorted({(r["import_id"], r["table"], r["id"]) for r in item.values})
+            rows = [
+                (
+                    item.id,
+                    item.rule,
+                    item.target,
+                    item.service,
+                    item.category,
+                    item.title,
+                    item.description,
+                    canonical(item.values),
+                    canonical(sorted({(r["import_id"], r["table"], r["id"]) for r in item.values})),
+                    now,
                 )
-                connection.execute(
-                    """INSERT INTO findings
-                    (id, rule, target, service, category, title, description, values_json,
-                     sources_json, created_at, active)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
-                    ON CONFLICT(id) DO UPDATE SET
-                    target=excluded.target, service=excluded.service,
-                    category=excluded.category, title=excluded.title,
-                    description=excluded.description,
-                    review_state=CASE WHEN findings.values_json != excluded.values_json
-                        OR findings.sources_json != excluded.sources_json THEN 'unreviewed'
-                        ELSE findings.review_state END,
-                    values_json=excluded.values_json, sources_json=excluded.sources_json, active=1
-                    """,
-                    (
-                        item.id,
-                        item.rule,
-                        item.target,
-                        item.service,
-                        item.category,
-                        item.title,
-                        item.description,
-                        values,
-                        sources,
-                        now,
-                    ),
-                )
+                for item in findings
+            ]
+            connection.executemany(
+                """INSERT INTO findings
+                (id, rule, target, service, category, title, description, values_json,
+                 sources_json, created_at, active)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                ON CONFLICT(id) DO UPDATE SET
+                target=excluded.target, service=excluded.service,
+                category=excluded.category, title=excluded.title,
+                description=excluded.description,
+                review_state=CASE WHEN findings.values_json != excluded.values_json
+                    OR findings.sources_json != excluded.sources_json THEN 'unreviewed'
+                    ELSE findings.review_state END,
+                values_json=excluded.values_json, sources_json=excluded.sources_json, active=1
+                """,
+                rows,
+            )
             last_import_id = connection.execute(
                 "SELECT COALESCE(MAX(id), 0) FROM imports"
             ).fetchone()[0]

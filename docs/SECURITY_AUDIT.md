@@ -3,7 +3,7 @@
 Date: 2026-12-06. Baseline: commit `1f01117`, 326 tests passing on Kali (Python 3.14.10), loopback
 lab passing (DIRB list of 4,613 entries, 45 audit records, 131 hashed files). This document is the
 record of that audit: method, limits, findings, fixes, pending items and the per-operation
-compliance matrix.
+compliance matrix. Section 7 is the phase 9 addendum (one more finding, F-13).
 
 **ZeroScope is not certified, approved or endorsed by OffSec, and this audit does not establish
 that it is.** Nothing here replaces reading the current official exam rules.
@@ -45,6 +45,7 @@ What was **not** verified, and why (stated so nothing is overstated):
 | F-10 | Medium | Secrets | Redaction missed compound secret names | Fixed |
 | F-11 | Medium | Parsing | Gobuster importer split records on Unicode separators from target-controlled text | Fixed |
 | F-12 | Low | CI | Python 3.14 (the Kali interpreter) was not in the CI matrix | Fixed |
+| F-13 | Medium | Reporting | Secret redaction took quadratic time on long runs of name characters (phase 9, section 7) | Fixed |
 | P-01 … P-12 | Low / Info | various | See section 5 | Documented, not fixed |
 
 No Critical finding was identified. No finding required blocking `@`, `.svn`, `.git`,
@@ -295,7 +296,60 @@ for lack of review, not because they are known to be forbidden.
   tool it uses, documenting the full code, commands and outputs in the exam report in the
   required format, and not changing the software during the exam.
 
-## 7. Verification record (audit environment)
+## 7. Phase 9 addendum (2026-12-06)
+
+Phase 9 (output redesign, enumeration review and performance) reviewed the code it added and the
+paths it optimized. Baseline: commit `346952a`, 368 tests passing on Kali.
+
+### F-13 — Medium — Quadratic time in secret redaction
+
+- **Location:** `reporting/reports.py` `redact`, used by the Markdown report, the Obsidian export
+  and the redacted audit archive.
+- **Description:** the pattern for `name=value` secrets began with a repeated name-character class
+  followed by a keyword, so a long run of name characters made the engine retry from every
+  position. While writing the equivalence tests, a 100,000-character run of letters did not
+  finish in over ten minutes.
+- **Impact:** availability of the local export. Text such as headers, banners or page bodies comes
+  from the target, so a hostile service could make `report export` or `audit export` stall on the
+  assessor's machine. No data was exposed and no integrity property changed.
+- **Fix:** a trigger-word check skips text that cannot contain a secret name; named values are
+  found with a single left-to-right scan whose cost grows with the length of the text. The other
+  patterns are precompiled.
+- **Tests:** `tests/test_performance_equivalence.py` compares the new `redact` and `md` with
+  copies of the previous functions on fixed cases and about 9,000 generated strings, and
+  `test_redaction_time_grows_with_the_length_of_the_text_not_with_its_square` guards the cost.
+- **Measured effect:** report 24.8 s to 2.9 s, private audit export 63.0 s to 6.4 s on the
+  benchmark data (see the [roadmap](ROADMAP.md)).
+
+### Other review results
+
+| Area | Result |
+| --- | --- |
+| Terminal output of target text | All values pass one sanitizer (control, bidirectional and C1 characters become visible escapes); tests build a hostile string and check that no control code reaches the terminal at 50 and 120 columns, with and without colour |
+| TLS certificate reader | Bounded by size, nesting depth and element count; raises instead of guessing; descriptive only (no chain, signature, date or name validation); names are never added to the scope |
+| Banner and web facts | Pure text interpretation of bytes already stored; no request, no `robots.txt` fetch, no redirect following |
+| `summary`, `inventory` | Read-only SQLite connections; no network; no tool |
+| New audit event | `run-summary` carries step names and short details (300 characters); it travels through the same reader (F-01, F-02) and the same redaction as every other event |
+| Console tee | `AuditedGroup` copies console output into the audit; the compact output is plain lines (no spinners or live widgets), so the copy stays readable |
+| Performance changes | Fast paths keep the validator for anything unusual; scope, origin, limits, hashing and `fsync` untouched; equivalence tests |
+| Integrity | A damaged import turns the evidence line red and names the import; covered by a test |
+
+Verification record, phase 9 (Windows 11, Python 3.13.7):
+
+| Check | Result |
+| --- | --- |
+| `pytest` | 541 passed, 3 skipped (POSIX-only); 544 tests, 368 of them from before the phase, none modified |
+| `ruff check .`, `ruff format --check .` | passed |
+| Wheel build, clean-venv install | success; `pip check` clean; the new packages are in the wheel and `tests/` is not |
+| `pipx install` (isolated directories) | success; `--version`; `scan 127.0.0.1 --dry-run` created nothing |
+| Loopback lab with real `curl` 7.75.0 and the TLS and greeting probes | `web`, `tls`, `banner`, `summary`, `inventory`, `report export`, private `audit export`; `verify_audit.py`: 18 records, 125 hashed files, archive verification OK |
+| Network scope of the checks | `127.0.0.1` services started from `scripts/lab/services.py` only; no public system was contacted |
+
+Not verified in phase 9: real `nmap`, `gobuster`, `dig` and `ldapsearch` runs (not available on
+the Windows development machine), the three POSIX-only tests, Python 3.14, Kali terminal
+rendering and `pip-audit`. They must be run on Kali (commands at the end of this document).
+
+## 8. Verification record (audit environment)
 
 | Check | Result |
 | --- | --- |

@@ -86,12 +86,61 @@
 - Not done in this phase: Kali re-run after the changes, `pip-audit`, real DNS/LDAP/SMB2 services,
   reading of the official OffSec guide (the page refused automated retrieval).
 
+## Phase 9: review, optimization and professional redesign (2026-12-06)
+
+**Output.** `scan` is compact while it runs (one line per step, counters, elapsed time without a
+percentage) and ends with an overview: header, target panel, cards, key highlights, port inventory,
+web enumeration, other protocols, enumeration coverage, evidence and audit. `scan -v` keeps the
+detailed stream; `summary [--all]` and `inventory` show the same data later from the workspace;
+the single-purpose commands are unchanged. Layouts adapt from 40 to 200 columns, colour is only
+emphasis, redirected output has no escape sequences, and text from servers cannot drive the
+terminal. Every value says whether it is confirmed, declared, a port label, tool-reported or
+historical; nothing is classified as a vulnerability and there are no scores.
+
+**Enumeration review** (what was examined and decided):
+
+| Topic | Result |
+| --- | --- |
+| TCP coverage and profiles | Unchanged. The plan and the coverage section state that `tcp-basic` checks 16 ports and that `tcp-common` (1,000) and `tcp-full` exist; the default stays to avoid changing traffic |
+| Web enumeration, wordlists, redirects | Results grouped by origin and path; wildcard answers collapsed; HEAD sizes shown as unknown; redirects shown, never followed; wordlist handling unchanged and faster |
+| Headers, technologies | `Server`, `X-Powered-By`, `generator`, `Allow`, authentication challenges and `robots.txt` are shown as declared; nothing is requested because of them |
+| TLS certificates | Subject, issuer, validity, key, names and SHA-256 from the handshake; no trust verification; names never enter the scope |
+| Banners and protocols | Self-describing greetings (SSH, FTP, SMTP, POP3, IMAP, VNC, Telnet, MySQL) give a declared product and version; SMB2, DNS and LDAP values are listed when recorded |
+| Versions and correlation | A version is shown only from a banner or an imported probe, with its source; a label is never turned into an identification; differing answers for one path are shown as such |
+| Incomplete results | Ports beyond the profile, failed, skipped and interrupted steps and follow-ups without a matching port are listed in the coverage section |
+| `-sV` and NSE | Reviewed again; remain disabled (see [OSCP+ compliance](OSCP_COMPLIANCE.md)) |
+| Not added | Greeting reads on other open ports, UDP, SNMP, SMB shares, NFS/RPC, new tools: each needs its own review before it is a feature |
+
+**Performance** (`scripts/benchmark.py`, Windows 11, Python 3.13.7, synthetic fictional data,
+single run each; rows marked "same code" were not modified and show measurement noise):
+
+| Operation | Before | After | Change |
+| --- | --- | --- | --- |
+| Wordlist: stream and validate (1,000,000 lines) | 8,915 ms | 3,401 ms | 2.6x faster |
+| Wordlist: group for one origin | 10,813 ms | 1,299 ms | 8.3x faster |
+| Wordlist: group again for the same origin | 11,196 ms | 0 ms | cached |
+| Findings analysis (45,002 stored observations) | 3,390 ms | 2,548 ms | 1.3x faster |
+| Read the database snapshot | 905 ms | 495 ms | 1.8x faster |
+| Markdown report | 24,794 ms | 2,851 ms | 8.7x faster |
+| Private audit export (34 MiB archive) | 62,985 ms | 6,392 ms | 9.9x faster |
+| Gobuster parse (20,000 results), SQLite imports, Nmap parse, audit read | 53 to 111 ms | 53 to 111 ms | same code |
+
+The causes were local text processing (redaction, wordlist normalization, repeated grouping), not
+the tools or the network. Hashing, `fsync`, scope and origin checks were not touched.
+
+**Tests:** 368 earlier tests unchanged, 176 added (544; 541 pass, 3 POSIX-only skipped on
+Windows). `ruff check` and `ruff format --check` pass. Wheel, clean-venv and `pipx` installs were
+checked, and the loopback lab was run with real `curl`, the TLS and greeting probes, the report,
+the private audit export and `verify_audit.py` (Nmap, Gobuster, dig and ldapsearch are not on the
+development machine; their paths are covered by test doubles and must be re-run on Kali).
+
 ## Pending
 
 - Review of `-sV` and NSE; UDP, SNMP, SMB share listing, NFS/RPC and virtual-host options remain
   disabled or unimplemented (see [OSCP+ compliance](OSCP_COMPLIANCE.md#excluded-and-disabled)).
 - Low and informational items P-01 to P-12 of the [security audit](SECURITY_AUDIT.md#5-pending-low-and-informational-items).
-- Redesign of output and presentation.
+- Kali validation of phase 9 (real Nmap, Gobuster, dig, ldapsearch; POSIX-only tests; Python 3.14; terminal rendering).
+- Passive greeting on open ports outside the current list, and a wider default profile: both need a specific review first.
 
 Further capabilities require explicit authorization and must account for the applicable rules.
 OSCP+ compliance and specific approval of ZeroScope remain unconfirmed.

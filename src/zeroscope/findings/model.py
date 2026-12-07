@@ -3,6 +3,7 @@
 import hashlib
 import json
 from dataclasses import dataclass
+from functools import cached_property
 from typing import Any
 
 
@@ -21,6 +22,6 @@ class Finding:
     description: str
     values: list[dict[str, Any]]
 
-    @property
+    @cached_property
     def id(self) -> str:
         return hashlib.sha256(canonical([self.rule, self.key]).encode("utf-8")).hexdigest()

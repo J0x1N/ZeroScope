@@ -43,6 +43,27 @@ on Kali (see the [README](../README.md#lab-test)): `bash scripts/lab/run-lab-tes
 `scripts/lab/services.py` starts only the fictional services, and
 `scripts/lab/verify_audit.py AUDIT.zip [TOOL ...]` checks a private audit archive.
 
+Phase 9 added 176 tests (544 in total; 541 pass and 3 POSIX-only skip on Windows) and changed
+none of the earlier 368:
+
+| File | What it covers |
+| --- | --- |
+| `tests/test_overview_parsers.py` | Greeting interpreter, DER certificate reader (hostile and truncated input, size and depth limits), Nmap `extraports`/`scaninfo`, web body facts |
+| `tests/test_overview_build.py` | What the overview derives from a workspace: provenance, highlight order, grouping, coverage, integrity, determinism |
+| `tests/test_overview_ui.py` | Layout at 40 to 200 columns, colour as emphasis only, ASCII output, hostile text, `summary` and `inventory`, live lines |
+| `tests/test_scan_experience.py` | Compact and verbose `scan`, dry run, `run-summary` audit event, partial, interrupted and failed runs |
+| `tests/test_performance_equivalence.py` | Every speed-up against a verbatim copy of the code it replaced |
+| `tests/overview_data.py` | Shared fictional workspace builder (`populate`) used by the overview tests |
+
+The equivalence tests are the guard for performance work: a faster path is accepted only if it
+returns the same value as the reference, or raises the same error, for fixed cases and for
+thousands of generated inputs. Add the old behaviour to that file before replacing it.
+
+`python scripts/benchmark.py [--scale 0.1]` prints the time of the local data paths on synthetic
+fictional data (wordlist, parsing, SQLite imports, analysis, views, report and audit export). Run
+it before and after touching those paths and keep the comparison in the pull request. It sends
+no traffic.
+
 The example inputs in `tests/fixtures/` are fictional. Tests cover parsers, source hashes,
 duplicate identity, transactional rollback, evidence restoration, and invalid inputs.
 Rule tests cover classification, comparisons and traceability. Database version-1 workspaces

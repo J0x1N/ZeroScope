@@ -112,6 +112,36 @@ Disabled means ZeroScope does not run them; it does not state that the rules for
 Previously imported NSE output remains unclassified text. Deterministic rules and highlights only
 organize recorded facts. These technical limitations alone do not establish exam compliance.
 
+## Phase 9 review (presentation, enumeration and performance)
+
+This phase changed how results are shown and how fast local data is processed. It changed no
+network behaviour.
+
+- **No new traffic.** The operation catalogue, the Nmap profiles and arguments, the curl,
+  Gobuster, dig and ldapsearch argument vectors, the socket probes and the origin checks are the
+  ones reviewed in phase 8. `summary` and `inventory` read the workspace and open no connection;
+  `--dry-run` still runs nothing and creates nothing.
+- **`-sV` and NSE stay disabled.** Nothing in the new output depends on version detection. The
+  port table shows a product or version only when a banner or an imported probe states it, and it
+  labels that value as declared. A port name from Nmap's table is shown as a label (`?`), not as
+  an identification.
+- **No interpretation as vulnerability.** Highlights order attention; they do not grade it. There
+  is no severity, no score, no confidence figure, no CVE lookup and no exploit suggestion. A
+  `robots.txt` entry is listed but never requested; a redirect or certificate name is shown but
+  never followed or added to the scope; an authentication challenge is shown and never answered.
+- **More documentation of what ran.** Each `scan` appends a `run-summary` event to the audit log
+  (profile, outcome, duration, every step with its status, and steps that did not run with the
+  reason). It adds to the record of authorization events and does not replace any of them.
+- **Performance changes did not weaken a control.** Scope checks, the origin comparison of every
+  request URL, output limits, evidence hashing and audit `fsync` are unchanged; the faster
+  paths are compared with the previous code by tests.
+- **Evaluated and not enabled:** a passive greeting read on open ports outside the current
+  greeting list (it would open sockets the catalogue does not cover, so it needs its own review and
+  documentation); changing the default profile from `tcp-basic` to a wider one (it changes the
+  amount of traffic; the plan instead tells the user that `tcp-common` and `tcp-full` exist).
+- Nothing here is approved or certified by OffSec, and the open points above this section
+  (specific approval and AI-assisted development) are unchanged.
+
 ## Documentation obligations
 
 Each tool or socket query records its start before running, then exact arguments, version, timing,

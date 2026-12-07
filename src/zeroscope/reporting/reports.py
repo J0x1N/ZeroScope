@@ -19,33 +19,66 @@ HEADERS = {"server", "content-type", "content-length", "location", "allow"}
 HIDDEN = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 
 
+# Each substitution below can only match text that contains one of its own literal words, so one
+# case-insensitive search for all of those words decides whether any of them has work to do. The
+# same flags are used, so this is never narrower than the substitutions themselves.
+_SECRET_HINTS = re.compile(
+    r"(?i)authorization|cookie|pass|pwd|token|secret|api|sess|credential|jwt|bearer|basic|@"
+)
+_HEADER_SECRET = re.compile(
+    r"(?i)\b(authorization|proxy-authorization|cookie|set-cookie)\s*[:=]\s*[^\r\n]*"
+)
+_URL_CREDENTIALS = re.compile(r"(?i)(https?://)[^/@\s]+@")
+# The name may be a compound such as access_token, client_secret or PHPSESSID. It is a whole run
+# of name characters that contains one of the words and is followed by ":" or "=" and a value.
+# (Written as one regular expression this takes quadratic time on a long run of name characters
+# without a separator, and a hostile server can send one; looking at each run once cannot.)
+_NAME_RUN = re.compile(r"(?i)[a-z0-9_-]+")
+_SECRET_WORD = re.compile(
+    r"(?i)password|passwd|pwd|token|secret|api[_-]?key|session(?:id)?|sessid|credential|jwt"
+)
+_NAMED_VALUE = re.compile(r"(?i)([\"']?\s*[:=]\s*[\"']?)([^\s,;&\"']+)")
+_BEARER = re.compile(r"(?i)\b(bearer|basic)\s+[a-z0-9._~+/=-]+")
+_MARKDOWN = str.maketrans({c: "\\" + c for c in "\\`*_{}[]()#+.!|>~-"})
+
+
 def redact(value: object) -> str:
     """Best-effort redaction; unknown secret formats still require manual review."""
     text = str(value if value is not None else "—")
-    text = re.sub(
-        r"(?i)\b(authorization|proxy-authorization|cookie|set-cookie)\s*[:=]\s*[^\r\n]*",
-        r"\1: [REDACTED]",
-        text,
-    )
-    text = re.sub(r"(?i)(https?://)[^/@\s]+@", r"\1[REDACTED]@", text)
-    # The name may be a compound such as access_token, client_secret or PHPSESSID.
-    text = re.sub(
-        r"(?i)([a-z0-9_-]*(?:password|passwd|pwd|token|secret|api[_-]?key|session(?:id)?|sessid"
-        r"|credential|jwt)[a-z0-9_-]*)([\"']?\s*[:=]\s*[\"']?)([^\s,;&\"']+)",
-        r"\1\2[REDACTED]",
-        text,
-    )
-    return re.sub(r"(?i)\b(bearer|basic)\s+[a-z0-9._~+/=-]+", r"\1 [REDACTED]", text)
+    if not _SECRET_HINTS.search(text):
+        return text
+    text = _HEADER_SECRET.sub(r"\1: [REDACTED]", text)
+    text = _URL_CREDENTIALS.sub(r"\1[REDACTED]@", text)
+    text = _redact_named_values(text)
+    return _BEARER.sub(r"\1 [REDACTED]", text)
+
+
+def _redact_named_values(text: str) -> str:
+    """Replace the value that follows a secret-looking name, keeping the name and separator."""
+    parts: list[str] = []
+    position = 0
+    for run in _NAME_RUN.finditer(text):
+        if run.start() < position or not _SECRET_WORD.search(run[0]):
+            continue
+        value = _NAMED_VALUE.match(text, run.end())
+        if value is None:
+            continue
+        parts.append(text[position : value.start(2)])
+        parts.append("[REDACTED]")
+        position = value.end()
+    parts.append(text[position:])
+    return "".join(parts)
 
 
 def md(value: object) -> str:
     """Escape untrusted values so they cannot create Markdown or HTML structure."""
     value = redact(value)
     # Control and format characters (ANSI escapes, bidirectional overrides, line separators) must
-    # not reach an editor or a Markdown renderer as instructions or as visual spoofing.
-    value = "".join(" " if unicodedata.category(c) in HIDDEN else c for c in value)
-    value = html.escape(value, quote=True)
-    return re.sub(r"([\\`*_{}\[\]()#+.!|>~-])", r"\\\1", value)
+    # not reach an editor or a Markdown renderer as instructions or as visual spoofing. Printable
+    # text has none of them, so only unusual text needs the character-by-character pass.
+    if not value.isprintable():
+        value = "".join(" " if unicodedata.category(c) in HIDDEN else c for c in value)
+    return html.escape(value, quote=True).translate(_MARKDOWN)
 
 
 def safe_url(value: object) -> str:

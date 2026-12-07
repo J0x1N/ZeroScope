@@ -3,6 +3,7 @@
 import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
+from functools import lru_cache
 from ipaddress import ip_address
 from pathlib import Path
 
@@ -24,6 +25,7 @@ class ViewData:
     freshness: str
 
 
+@lru_cache(maxsize=8192)
 def target_key(value: str) -> str:
     try:
         return str(ip_address(value))

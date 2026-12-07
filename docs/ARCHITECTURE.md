@@ -211,4 +211,86 @@ Review changes do not alter freshness. Target-scoped findings can be stale after
 Views escape control and formatting characters and use Rich's terminal/color detection; no
 untrusted input is rendered as markup.
 
+### Overview, provenance and live output (phase 9)
+
+`zeroscope.overview` turns what a workspace already stores into plain data (`overview.model`); the
+renderer in `zeroscope.ui.overview` draws it. Building is pure reading: no network, no tool and
+no write. `build(root, target=None)` opens the SQLite database read-only, re-reads the original
+bytes of the imports it needs (greetings, TLS DER certificates, HTTP responses, Nmap XML), and
+verifies every import's SHA-256 so that the evidence line is a check and not a claim. Because it
+only reads, `summary` and `inventory` also work on workspaces filled by manual imports.
+
+| Module | Role |
+| --- | --- |
+| `overview.model` | Dataclasses (`Overview`, `PortRow`, `WebOrigin`, `Highlight`, `CoverageRow`, ...) and the provenance vocabulary |
+| `overview.build` | Port inventory, web grouping, highlights, coverage and evidence derived from SQLite, the audit log and the stored originals |
+| `overview.banner` | Names a greeting only when it is self-describing (SSH, FTP, SMTP, POP3, IMAP, RFB/VNC, Telnet option negotiation, MySQL/MariaDB handshake); the product and version are the words the server printed |
+| `overview.webinfo` | Title, `generator`, `X-Powered-By`, `robots.txt` entries, `Allow` from a bounded body; repeats declared values, requests nothing |
+| `overview.nmapinfo` | `extraports` and `scaninfo` from the stored Nmap XML, to say how much of the port space a run covered (defusedxml, bounded ranges) |
+| `overview.certificate` | Bounded DER reader (size, depth, element count): subject, issuer, validity, key, names, SHA-256. Descriptive only |
+| `ui.overview` | Rich renderer; chooses a layout from the terminal width and a Unicode or ASCII symbol set |
+| `ui.live` | One-line step output for `scan` (`step`, `counter`, `facts`, `tools`, `note`) |
+| `cli.summary` | The `summary` and `inventory` commands |
+
+**Provenance, not scores.** Every value carries one of five words: *confirmed* (ZeroScope sent a
+query and the server answered in that protocol), *declared* (the server or page states it about
+itself), *label* (Nmap's port table; the service was not identified), *tool* (reported by an
+imported tool result) and *historical* (an older import that a newer scan no longer lists). They
+describe where a value came from; they are not ranks. Nothing is classified as a vulnerability,
+and there is no severity and no confidence number. A product and version appear in the port table
+only when they come from a banner or an imported probe, and they are shown as declared.
+
+**Highlights.** They are an ordering of attention, not severity, and the order is fixed:
+banners (declared product and version), contradictions between sources, web resources found, web
+statuses, redirects (never followed), authentication challenges (never answered),
+`robots.txt` entries (never requested), response headers, TLS certificate facts, a path whose
+recorded answers differ, other protocol answers and incomplete results. Inside a kind they are
+sorted by port and a stable key, so the same workspace always yields the same list. The terminal
+shows the first ten; `summary --all` shows the rest.
+
+**Web grouping.** Answers for the same URL and method form one row that lists every distinct
+status (`200 / 403` marks a path whose recorded answers differ) and every import behind it.
+When five or more Gobuster results share one status and size they are shown once as "the same
+answer" (a wildcard or catch-all) instead of as rows. A size is `-` when the method returns no
+body (`HEAD`), never `0`.
+
+**Coverage.** Steps come from the `run-summary` audit event (below). The overview adds what the
+chosen profile did not examine (for `tcp-basic`, every port outside its sixteen) and lists the
+follow-up kinds without a matching open port as not applicable. A workspace without a recorded
+run says so instead of inventing one.
+
+**Terminal safety.** All server-supplied text goes through one sanitizer: control characters,
+bidirectional overrides and C1 codes are shown as visible escapes (such as `\x1b`), never emitted. With
+no terminal or `NO_COLOR` there are no escape sequences. The ASCII symbol set is used when the
+output encoding cannot represent the Unicode one. Rich's own truncation marker is avoided because
+it is not ASCII; long cells are folded.
+
+**Live output and the run summary.** `cli.session.Session` records every step with its status,
+detail and duration. With `compact=True` (the default for `scan`) each step prints one line
+through `ui.live`; `-v` restores the older stream of planned commands, evidence files and
+responses, and the single-purpose commands keep it. After the run, `cli.enumeration` appends one
+`operation: "run-summary"` event to the audit log: command, target, workspace, profile, outcome
+(`completed`, `partial`, `failed`, `interrupted`), start time, duration, follow-up kinds that did
+not apply and every step (`status`, detail up to 300 characters, seconds; steps that never started
+are listed as `not run`). The authorization events are unchanged: exactly one `explicit-command`
+per stage. Console output is also copied into the audit by `AuditedGroup`, so progress is printed
+as lines, never with live-updating widgets.
+
+### Performance (phase 9)
+
+`scripts/benchmark.py` builds synthetic, fictional data (a 1,000,000-line wordlist, 20,000
+Gobuster results, 5,000 ports, a 19 MiB audit log) in a temporary directory and times the local
+paths. It sends no traffic and is a development tool, not part of the installed package. The
+bottlenecks it found were all local text processing:
+
+| Change | Why it is safe |
+| --- | --- |
+| `reporting.reports.redact` and `md`: a trigger-word check before the heavy patterns, precompiled patterns, a linear scan for secret-like names, `html.escape` plus a translation table | The previous expression took quadratic time on long runs of name characters. `tests/test_performance_equivalence.py` keeps verbatim copies of the old functions and compares them on fixed cases and thousands of random strings |
+| `execution.wordlist.normalize` and `request_url`: a fast path for plain entries; anything else (percent-encoding, dots, unusual characters) still takes the full validator | Differential tests against the reference implementation over every origin and entry class; the origin check on every request is unchanged |
+| `Wordlist.groups()` caches the split per base path | The cache is keyed by the validated entries, which are immutable after preparation |
+| `Finding.id` is a `cached_property`; `target_key` is `lru_cache`d; `analyze` writes with `executemany` | Same values and same rows; a repeatability test checks identifiers and stored values |
+
+Evidence integrity is untouched: hashing, audit appends with `fsync`, the origin and scope checks
+and the output limits were not changed for speed. The numbers are in the [roadmap](ROADMAP.md).
+
 This architecture makes no claim of OSCP+ compliance or specific approval from OffSec.

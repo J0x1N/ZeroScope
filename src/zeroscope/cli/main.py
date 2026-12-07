@@ -11,7 +11,7 @@ import typer
 from rich.table import Table
 from rich.text import Text
 
-from zeroscope.cli import enumeration
+from zeroscope.cli import enumeration, summary
 from zeroscope.cli.common import WorkspaceOption
 from zeroscope.cli.common import show_error as _show_error
 from zeroscope.core.observations import ImportDataError
@@ -138,6 +138,7 @@ def status(
 
 
 enumeration.register(app)
+summary.register(app)
 
 
 @audit_app.callback()

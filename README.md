@@ -28,8 +28,9 @@ Running the command with a target **is** the authorization: `scan` shows the wor
 dependencies and exact commands, then runs the configured flow without asking per tool or stage.
 Safety comes from technical validation (one literal IP, a closed operation catalogue, origin
 checks on every request, no automatic scope expansion), the full audit log and `--dry-run`, not
-from repeated questions. It ends with a dashboard and prints the commands for target details,
-report and audit export.
+from repeated questions. While it runs it prints one calm line per step; it ends with an
+overview of what was found, what was not covered and where the evidence is (see
+[Terminal output](#terminal-output)). Add `-v` for the full command, file and response detail.
 
 ## Requirements and installation
 
@@ -104,6 +105,10 @@ zeroscope doctor -w /path/to/workspace
 zeroscope scan 192.0.2.10 --profile tcp-common -w /path/to/workspace
 zeroscope scan 192.0.2.10 --profile tcp-full --ports-only
 zeroscope scan 192.0.2.10 --skip ldap --skip greeting
+zeroscope scan 192.0.2.10 -v
+zeroscope summary -w /path/to/workspace
+zeroscope summary --all --target 192.0.2.10 -w /path/to/workspace
+zeroscope inventory -w /path/to/workspace
 zeroscope scan 192.0.2.10 --domain lab.example.test
 zeroscope scan 192.0.2.10 --web-url http://192.0.2.10:8081 --get --tls-port 4443
 zeroscope web 192.0.2.10 --url http://192.0.2.10:8080 --get
@@ -134,7 +139,9 @@ or DNS answers are recorded but never queried.
    recorded as part of the authorization. There is no second question; use `--ports-only` or
    `--skip KIND` to leave queries out.
 5. **Queries**, one at a time; each result is imported and a failure does not discard earlier ones.
-6. **Summary table, analysis and dashboard.**
+6. **Analysis and overview.** The same deterministic analysis as `analyze`, then the overview
+   described under [Terminal output](#terminal-output). A run summary (profile, outcome, duration
+   and every step with its status) is added to the audit log.
 
 | Open TCP port (or equivalent port label) | Follow-up |
 | --- | --- |
@@ -297,6 +304,70 @@ data retrieval); NFS export listing and RPC enumeration (not yet reviewed; `rpci
 no version query to record). Run such checks manually if the rules allow them, document them, and
 import the supported outputs.
 
+## Terminal output
+
+`scan` is quiet while it works and complete when it ends.
+
+```text
+ZEROSCOPE  Discover. Enumerate. Understand.                    v0.1.0 · ● running
+───────────────────────────────────────────────────────────────────────────────
+Target     192.0.2.10  one literal IP; no other address is contacted
+Profile    tcp-basic · 16 selected TCP ports · timeout 300s
+Tools      nmap ✔ · curl ✔ · gobuster ○ missing · dig ✔ · ldapsearch ○ missing
+Plan       Nmap TCP connect inventory; no -sV, no NSE: service names stay port labels
+           Then, on open ports only: web, tls, greeting, smb, ldap, dns
+Running: this command is the authorization for the plan above.
+✔ nmap tcp-basic  Nmap status: completed; elapsed 0.1s; import #1
+[1/3] web tcp/80
+  ✔ curl HEAD http://192.0.2.10/  HTTP/1.1 200 OK; import #2  0.1s
+[2/3] greeting tcp/22
+  ✔ greeting tcp/22  SSH-2.0-Lab; import #6  0.1s
+```
+
+The address is a documentation placeholder and the output above comes from test doubles.
+The final overview has fixed sections, in the order a person reads them:
+
+| Section | What it shows |
+| --- | --- |
+| Header, target panel | Name, slogan, version and run state; target, workspace, profile, run time and how the scope was authorized |
+| Cards | Open ports, ports not open, services (confirmed or label only), web paths, highlights to review, evidence |
+| Key highlights | The most useful observations first, each with why it matters and where it came from |
+| Ports and services | `PORT STATE SERVICE PRODUCT VERSION SOURCE` for open ports; closed and filtered ports are only counted |
+| Web enumeration | Per origin: declared server, title, technologies, `robots.txt`, methods and a table of paths with status, size, redirect and source; identical answers are grouped |
+| Other protocols | Greetings, TLS certificates (descriptive only) and SMB2/LDAP/DNS values, only when data exist |
+| Enumeration coverage | Every step as completed, partial, failed, skipped, interrupted or not run, with the reason, and what the profile did not cover |
+| Evidence and audit | Imports verified by SHA-256 (short references only), audit records and the commands to export the report and the audit |
+
+How to read it:
+
+- Every value says where it came from. **Confirmed** means a ZeroScope query or an imported Nmap
+  probe identified the protocol. **Declared** values are what a server says about itself (a banner,
+  a `Server` header, a certificate); they can be wrong and are never verified. A **port label** is
+  only the name Nmap's table gives a port number (`-sV` and NSE are not used), shown in grey with
+  a `?`. Older results are marked historical.
+- Highlights are an *ordering of attention*, not severity: ZeroScope does not classify an
+  observation as a vulnerability and does not compute scores or confidence levels. The order is
+  fixed and listed in [Architecture](docs/ARCHITECTURE.md).
+- Colour is emphasis only. Emerald green is completed or confirmed, cyan is structure, yellow is
+  worth a look or needs review, red is a real error (a failed step or a damaged import) and grey
+  is secondary. Every colour also has a symbol or a word, so redirected output, `NO_COLOR` and
+  terminals without UTF-8 lose nothing; there are no escape sequences unless the output is a
+  terminal. Layouts adapt from 40 to 200 columns: tables become stacked lines when narrow, and the
+  output never exceeds 118 columns.
+- Text a server supplied (banners, headers, titles, certificate names) is shown as visible
+  characters, never as terminal control codes.
+
+Commands:
+
+| Command | Purpose |
+| --- | --- |
+| `zeroscope summary [--all] [--target IP] [-w PATH]` | Show the same overview from what is already recorded. Reads only; opens no connection. `--all` lists every highlight |
+| `zeroscope inventory [-w PATH]` | Every recorded port with its state, including closed and filtered ones |
+| `zeroscope scan TARGET -v` | Restores the detailed stream: every planned command, evidence file and response |
+| `zeroscope scan TARGET --dry-run` | The exact plan and the tools found; no traffic, nothing created |
+
+The single-purpose commands (`web`, `tls`, `banner`, `smb`, `dns`, `ldap`) keep their own output.
+
 ## Execution, evidence and audit
 
 External tools receive a fixed argument vector built by ZeroScope, without a shell, with proxy,
@@ -337,7 +408,12 @@ It starts fictional HTTP, HTTPS and greeting services on `127.0.0.1` only, check
 creates nothing, runs the integrated scan with Gobuster, a Gobuster `GET` run, a greeting read,
 the report and the private audit export, and verifies the archive hashes and records. It asks
 no questions; read the printed plans. It needs `nmap`, `curl`, `gobuster`, `openssl` and `python3`. Other
-services already listening on `127.0.0.1` are also queried.
+services already listening on `127.0.0.1` are also queried. Without Nmap and Gobuster (for
+example on Windows) `scripts/lab/services.py` can still be used with `zeroscope web`, `tls` and
+`banner`, followed by `summary`, `report export`, `audit export` and `scripts/lab/verify_audit.py`.
+
+`python scripts/benchmark.py` measures the local data paths (wordlists, parsing, storage, analysis,
+reports and audit export) on synthetic fictional data. It sends no traffic.
 
 ## Local workspaces, imports and review
 

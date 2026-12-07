@@ -1,7 +1,9 @@
 """Run authorized descriptive steps one at a time, keeping every result that succeeds."""
 
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 from rich.text import Text
@@ -14,6 +16,7 @@ from zeroscope.execution.nmap import ExecutionError
 from zeroscope.execution.process import DependencyError, ImportOutcome
 from zeroscope.execution.selection import Step
 from zeroscope.execution.wordlist import Group, Wordlist
+from zeroscope.ui import live
 from zeroscope.ui.terminal import console, error_console, safe
 
 ERRORS = (ExecutionError, WorkspaceError, ImportDataError, OSError)
@@ -26,6 +29,7 @@ class Record:
     step: str
     status: str  # completed, partial, failed, skipped, no response, interrupted or not run
     detail: str = ""
+    seconds: float | None = None
 
 
 def say(text: str) -> None:
@@ -92,12 +96,34 @@ def describe(
 
 
 class Session:
-    def __init__(self, root: Path, target: str):
+    """The steps of one execution. ``compact`` shows one line per step instead of every detail."""
+
+    def __init__(self, root: Path, target: str, *, compact: bool = False):
         self.root = root
         self.target = target
+        self.compact = compact
         self.imports: list[int] = []
         self.records: list[Record] = []
+        self.not_applicable: list[str] = []
+        self.profile: str | None = None
+        self.indent = 0
+        self.started = datetime.now(UTC)
+        self.clock = time.monotonic()
+        self.note = ""
         self._versions: dict[str, str | Exception] = {}
+
+    @property
+    def seconds(self) -> float:
+        return time.monotonic() - self.clock
+
+    def detail(self, text: str) -> None:
+        """Lines that repeat what the step result already says; shown unless compact."""
+        if not self.compact:
+            say(text)
+
+    def files(self, files) -> None:
+        if not self.compact:
+            show_files(files)
 
     @property
     def failed(self) -> bool:
@@ -106,7 +132,7 @@ class Session:
     def version(self, tool: str, detect: Callable[[], str]) -> str:
         """Check each tool once per execution; unknown versions stop its steps."""
         if tool not in self._versions:
-            say(f"Checking {tool} version...")
+            self.detail(f"Checking {tool} version...")
             try:
                 self._versions[tool] = detect()
             except ERRORS as exc:
@@ -127,38 +153,57 @@ class Session:
         tentative: bool = False,
     ) -> bool:
         """Record one step. Its failure never discards earlier results."""
+        started = time.monotonic()
+        self.note = ""
         try:
             status, detail = action()
         except DependencyError as exc:
             warn(f"{label}: {exc}")
-            self.records.append(Record(label, "failed" if required else "skipped", str(exc)))
+            self.records.append(
+                Record(
+                    label, "failed" if required else "skipped", str(exc), time.monotonic() - started
+                )
+            )
             return False
         except ERRORS as exc:
+            seconds = time.monotonic() - started
             if getattr(exc, "status", None) == "interrupted":
-                self.records.append(Record(label, "interrupted", str(exc)))
+                self.records.append(Record(label, "interrupted", str(exc), seconds))
                 raise KeyboardInterrupt from exc
             if tentative:
                 say(f"{label}: no usable response; evidence retained.")
-                self.records.append(Record(label, "no response", str(exc)))
+                self.records.append(Record(label, "no response", str(exc), seconds))
             else:
                 warn(f"{label}: {exc}")
-                self.records.append(Record(label, "failed", str(exc)))
+                self.records.append(Record(label, "failed", str(exc), seconds))
             return False
         except KeyboardInterrupt:
-            self.records.append(Record(label, "interrupted"))
+            self.records.append(Record(label, "interrupted", "", time.monotonic() - started))
             raise
-        self.records.append(Record(label, status, detail))
+        seconds = time.monotonic() - started
+        self.records.append(Record(label, status, detail, seconds))
+        if self.compact:
+            live.step(
+                console,
+                status,
+                label,
+                "; ".join(item for item in (self.note, detail) if item),
+                seconds,
+                self.indent,
+            )
         return True
 
     def keep(self, tool: str, outcome: ImportOutcome) -> tuple[str, str]:
         if outcome.status == "empty":
-            say(f"{tool}: no matching resources; output retained.")
+            self.detail(f"{tool}: no matching resources; output retained.")
             return "completed", "nothing to import"
         if outcome.status == "duplicate":
-            say(f"{tool}: identical to import #{outcome.identifier}; new evidence retained.")
+            self.detail(
+                f"{tool}: identical to import #{outcome.identifier}; new evidence retained."
+            )
             return "completed", f"identical to import #{outcome.identifier}"
         self.imports.append(outcome.identifier)
-        say(f"{tool} import #{outcome.identifier} saved.")
+        self.detail(f"{tool} import #{outcome.identifier} saved.")
         return (
             "partial" if outcome.status == "partial" else "completed",
             f"import #{outcome.identifier}",
@@ -168,7 +213,7 @@ class Session:
         """Track an import made by a socket or TLS query."""
         identifier = result["import_id"]
         if result["import_status"] == "duplicate":
-            say(f"Response identical to import #{identifier}; new evidence retained.")
+            self.detail(f"Response identical to import #{identifier}; new evidence retained.")
             return "completed", f"identical to import #{identifier}"
         self.imports.append(identifier)
         return "completed", f"import #{identifier}"
@@ -182,7 +227,7 @@ class Session:
             version = self.version(
                 "curl", lambda: web.detect_version(self.root, self.target, "curl")
             )
-            say(f"Running curl {operation} on {origin}...")
+            self.detail(f"Running curl {operation} on {origin}...")
             result = web.run(
                 self.root,
                 self.target,
@@ -192,10 +237,11 @@ class Session:
                 tool_version=version,
                 authorized=True,
             )
-            show_files(result.files)
+            self.files(result.files)
             outcome = web.import_result(self.root, "curl", origin, result, operation=operation)
             first_line = result.stdout.partition(b"\n")[0].decode("latin-1").strip()
-            say(f"Response: {first_line}")
+            self.detail(f"Response: {first_line}")
+            self.note = first_line[:80]
             return self.keep("curl", outcome)
 
         return self.attempt(
@@ -259,7 +305,7 @@ class Session:
                     except ERRORS as import_error:
                         warn(f"gobuster partial output: {import_error}")
                 raise
-            show_files(result.files)
+            self.files(result.files)
             if result.return_code != 0:
                 advice = web.wildcard_advice(result, options.method)
                 if advice:
@@ -283,30 +329,35 @@ class Session:
 
     def tls(self, port: int, *, required: bool = True) -> bool:
         def action():
-            say(
+            self.detail(
                 f"Running TLS handshake on {self.target}:{port}; certificate trust is not verified."
             )
             result = tls_execution.run(self.root, self.target, port, authorized=True)
-            say(
+            self.detail(
                 f"TLS {result['protocol']} / {result['cipher']}; "
                 f"certificate SHA-256 {result['certificate_sha256']}; "
                 f"import #{result['import_id']}"
             )
-            show_files(result["files"])
+            self.files(result["files"])
+            self.note = f"{result['protocol']} / {result['cipher']}"
             return self.keep_direct(result)
 
         return self.attempt(f"TLS tcp/{port}", action, required=required)
 
     def probe(self, probe: str, port: int, *, required: bool = True) -> bool:
         def action():
-            say(f"Running {probe} query on {self.target}:{port}...")
+            self.detail(f"Running {probe} query on {self.target}:{port}...")
             result = probes.run(self.root, self.target, port, probe, authorized=True)
-            show_files(result["files"])
+            self.files(result["files"])
             for name, value in result["attributes"]:
-                say(f"  {name}: {value}")
+                self.detail(f"  {name}: {value}")
             if result["import_status"] == "empty":
-                say("No data received; nothing imported.")
+                self.detail("No data received; nothing imported.")
                 return "completed", "no data received"
+            shown = result["attributes"][:1] if probe == "greeting" else result["attributes"][:2]
+            self.note = "; ".join(
+                v if probe == "greeting" else f"{n.replace('_', ' ')}: {v}" for n, v in shown
+            )[:90]
             return self.keep_direct(result)
 
         return self.attempt(f"{probe} tcp/{port}", action, required=required)
@@ -324,7 +375,7 @@ class Session:
                 version = self.version(
                     tool, lambda: protocols.detect_version(self.root, self.target, protocol)
                 )
-                say(f"Running {tool} {operation} against {self.target}:{port}...")
+                self.detail(f"Running {tool} {operation} against {self.target}:{port}...")
                 result = protocols.run(
                     self.root,
                     self.target,
@@ -335,7 +386,7 @@ class Session:
                     tool_version=version,
                     authorized=True,
                 )
-                show_files(result.files)
+                self.files(result.files)
                 outcome = protocols.import_result(
                     self.root, self.target, protocol, operation, port, result
                 )
@@ -358,7 +409,11 @@ class Session:
             warn(f"web tcp/{step.port}: neither HTTP nor HTTPS answered.")
             self.records.append(Record(f"web tcp/{step.port}", "failed", "no HTTP(S) response"))
             return None
-        say(f"tcp/{step.port} answered as {origin.split(':', 1)[0].upper()}.")
+        answered = f"tcp/{step.port} answered as {origin.split(':', 1)[0].upper()}."
+        if self.compact:
+            live.note(console, " " * self.indent + answered)
+        else:
+            say(answered)
         for operation in ("root", "robots", "options"):
             self.curl(origin, operation, required=False)
         if words is not None:
