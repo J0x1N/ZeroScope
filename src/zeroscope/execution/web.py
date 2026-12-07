@@ -2,7 +2,10 @@
 
 import ipaddress
 import re
+import time
 import uuid
+from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -20,7 +23,11 @@ MAX_BODY = 2 * 1024 * 1024
 # curl's own --max-filesize cannot stop a chunked body of unknown length; headers need room too.
 CURL_OUTPUT_LIMIT = MAX_BODY + 256 * 1024
 MAX_THREADS = 100
+DEFAULT_THREADS = 5  # Gobuster's own default is 10; fewer keeps a small target answering
 MAX_DELAY_MS = 10_000
+CONNECT_TIMEOUT = 10  # seconds curl waits for a connection
+REQUEST_TIMEOUT = 30  # seconds curl allows for the whole request
+PROCESS_TIMEOUT = REQUEST_TIMEOUT + 15
 TIME_LIMIT = (60, 172_800)
 AUTO_TIMEOUT = (600, 43_200)
 
@@ -50,7 +57,7 @@ WILDCARD = re.compile(
 @dataclass(frozen=True)
 class DirOptions:
     method: str = "HEAD"
-    threads: int = 10
+    threads: int = DEFAULT_THREADS
     delay_ms: int = 0
     extensions: tuple[str, ...] = ()
     exclude_status: tuple[int, ...] = ()
@@ -105,6 +112,77 @@ class DirOptions:
             return self.time_limit
         seconds = self.requests(entries) * (0.2 + self.delay_ms / 1000) / self.threads
         return int(min(AUTO_TIMEOUT[1], max(AUTO_TIMEOUT[0], 120 + seconds)))
+
+
+class LoadWatch:
+    """Stop Gobuster when the server shows that it cannot or will not keep up.
+
+    Counted over a sliding window: requests that failed (timeouts, resets), HTTP 429 answers and
+    HTTP 503 answers. Pushing on would lose paths without saying which, and add load to a target
+    that is already struggling.
+    """
+
+    WINDOW = 30.0
+    LIMITS = {"failed requests": 25, "HTTP 429 answers": 10, "HTTP 503 answers": 25}
+    PATTERNS = {
+        "failed requests": re.compile(rb"^\[ERROR\]", re.MULTILINE),
+        "HTTP 429 answers": re.compile(rb"\(Status:\s*429\)"),
+        "HTTP 503 answers": re.compile(rb"\(Status:\s*503\)"),
+    }
+    REPORT_EVERY = 15.0
+
+    def __init__(
+        self,
+        progress: Callable[[int], None] | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ):
+        self.reason: str | None = None
+        self._progress = progress
+        self._clock = clock
+        self._read = [0, 0]  # bytes of stdout and stderr already counted
+        self._results = 0
+        self._events: dict[str, deque] = {name: deque() for name in self.LIMITS}
+        self._reported = clock()
+
+    def _new_lines(self, index: int, data: bytes) -> bytes:
+        """The complete lines that arrived since the last call."""
+        start = self._read[index]
+        end = data.rfind(b"\n", start) + 1
+        if end <= start:
+            return b""
+        self._read[index] = end
+        return bytes(data[start:end])
+
+    def __call__(self, stdout: bytes, stderr: bytes) -> bool:
+        now = self._clock()
+        fresh = (self._new_lines(0, stdout), self._new_lines(1, stderr))
+        self._results += fresh[0].count(b"(Status:")
+        for name, pattern in self.PATTERNS.items():
+            found = len(pattern.findall(fresh[1] if name == "failed requests" else fresh[0]))
+            events = self._events[name]
+            if found:
+                events.append((now, found))
+            while events and now - events[0][0] > self.WINDOW:
+                events.popleft()
+            total = sum(count for _, count in events)
+            if total >= self.LIMITS[name] and self.reason is None:
+                self.reason = f"{total} {name} within {self.WINDOW:.0f}s"
+        if self._progress is not None and now - self._reported >= self.REPORT_EVERY:
+            self._reported = now
+            self._progress(self._results)
+        return self.reason is not None
+
+
+def rate_limited(response: bytes) -> str | None:
+    """The status line of a response by which the server asks to be queried less."""
+    head = response.partition(b"\r\n\r\n")[0].partition(b"\n\n")[0]
+    lines = head.decode("latin-1").splitlines()
+    parts = lines[0].split() if lines else []
+    status = parts[1] if len(parts) > 1 else ""
+    retry = any(line.lower().startswith("retry-after:") for line in lines[1:])
+    if status == "429" or (status == "503" and retry):
+        return lines[0].strip()[:80]
+    return None
 
 
 def _clean_base_path(path: str) -> str:
@@ -208,9 +286,9 @@ def plan(
             "=http,https",
             *insecure,
             "--connect-timeout",
-            "5",
+            str(CONNECT_TIMEOUT),
             "--max-time",
-            "20",
+            str(REQUEST_TIMEOUT),
             "--",
             target_url(url, operation),
         )
@@ -283,6 +361,7 @@ def run(
     options: DirOptions | None = None,
     wordlist_info: dict | None = None,
     rejections: bytes | None = None,
+    watch: Callable[[bytes, bytes], bool] | None = None,
 ) -> Result:
     root = workspace_root(root)
     if tool not in {"curl", "gobuster"}:
@@ -316,7 +395,7 @@ def run(
     if version_query:
         timeout = process.VERSION_TIMEOUT
     elif tool == "curl":
-        timeout = 30
+        timeout = PROCESS_TIMEOUT
     else:
         timeout = (options or DirOptions()).timeout(entries)
     return process.execute(
@@ -335,6 +414,7 @@ def run(
         event_id=event_id,
         details={"wordlist": wordlist_info, "entries": entries} if words is not None else None,
         max_output=CURL_OUTPUT_LIMIT if tool == "curl" else None,
+        watch=watch,
     )
 
 
@@ -354,6 +434,11 @@ def detect_version(root: Path, target: str | None, tool: str) -> str:
 def request_errors(result: Result) -> int:
     """Count request failures Gobuster reports while still exiting successfully."""
     return sum(line.startswith(b"[ERROR]") for line in result.stderr.splitlines())
+
+
+def throttled_answers(result: Result) -> int:
+    """How many requests a finished Gobuster run had answered with HTTP 429."""
+    return len(LoadWatch.PATTERNS["HTTP 429 answers"].findall(result.stdout))
 
 
 def wildcard_advice(result: Result, method: str) -> str | None:

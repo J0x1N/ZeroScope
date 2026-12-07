@@ -27,6 +27,22 @@ class Coverage:
         return any(low <= port <= high for low, high in self.ranges)
 
 
+@dataclass(frozen=True)
+class Service:
+    """What Nmap wrote about one port's service, including fields the importer does not store."""
+
+    name: str = ""
+    tunnel: str = ""
+    method: str = ""  # "table" (guessed from the number) or "probed" (the service answered)
+    product: str = ""
+    version: str = ""
+    extrainfo: str = ""
+
+    @property
+    def label(self) -> str:
+        return f"ssl/{self.name}" if self.tunnel == "ssl" and self.name else self.name
+
+
 def parse(xml: bytes) -> Coverage | None:
     """Return the run's coverage, or None when the XML cannot be read (never raises)."""
     try:
@@ -59,6 +75,27 @@ def parse(xml: bytes) -> Coverage | None:
         start_text = root.get("start") or ""
         if start_text.isascii() and start_text.isdigit():
             started = int(start_text)
-        return Coverage(tuple(ranges), scanned, counts, elapsed, started)
+        protocol = (info.get("protocol") if info is not None else None) or "tcp"
+        return Coverage(tuple(ranges), scanned, counts, elapsed, started, protocol)
     except (ElementTree.ParseError, DefusedXmlException, ValueError):
         return None
+
+
+def services(xml: bytes) -> dict[tuple[str, int], Service]:
+    """Service fields per (protocol, port); empty when the XML cannot be read (never raises)."""
+    found: dict[tuple[str, int], Service] = {}
+    try:
+        root = ElementTree.fromstring(xml, forbid_entities=True, forbid_external=True)
+        for port in root.findall("./host/ports/port"):
+            number, element = port.get("portid") or "", port.find("service")
+            if element is None or not (number.isascii() and number.isdigit()):
+                continue
+            found[(port.get("protocol") or "", int(number))] = Service(
+                *(
+                    element.get(name) or ""
+                    for name in ("name", "tunnel", "method", "product", "version", "extrainfo")
+                )
+            )
+    except (ElementTree.ParseError, DefusedXmlException, ValueError):
+        return {}
+    return found

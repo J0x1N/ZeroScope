@@ -10,6 +10,8 @@ import re
 import sqlite3
 from collections import Counter, defaultdict
 from contextlib import closing
+from dataclasses import replace
+from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -35,6 +37,11 @@ from zeroscope.storage.database import DATABASE
 from zeroscope.storage.views import ViewData, latest_ports, read_view
 
 SAME_RESPONSE_MIN = 5  # identical status and size at least this many times is "the same answer"
+TCP_PORTS = 65535
+DETECTION_CONTEXT = "zeroscope:service-detection"
+UNIDENTIFIED = ("", "unknown", "tcpwrapped")  # Nmap probed and still cannot say
+# Scripts of Nmap's version category whose output only repeats what is shown elsewhere.
+REDUNDANT_SCRIPTS = ("http-server-header",)
 LABEL_FAMILY = {
     "http": "web",
     "https": "web",
@@ -185,15 +192,19 @@ def _port_rows(
     originals: dict[int, bytes],
     runs: dict[int, nmapinfo.Coverage | None],
     highlights: list[Highlight],
+    before_run: set[int],
 ) -> list[PortRow]:
     rows = []
     nmap_ids = sorted(runs)
     for record in latest_ports(view.data["ports"]):
         number, state = record["number"], record["state"]
-        item = evidence.get(number, _Evidence())
+        # ZeroScope's own queries are TCP; they say nothing about a UDP port of the same number.
+        item = evidence.get(number, _Evidence()) if record["protocol"] == "tcp" else _Evidence()
         label = None if not record["service"] else record["service"]
         is_label = bool(record.get("port_based_label")) or record.get("service_method") == "table"
-        probed = record.get("service_method") == "probed"
+        probed = (
+            record.get("service_method") == "probed" and (label or "").lower() not in UNIDENTIFIED
+        )
         service, confirmed, product, version = label, False, record["product"], record["version"]
         sources: list[str] = []
         families: set[str] = set()
@@ -258,6 +269,7 @@ def _port_rows(
                 if (
                     later > record["import_id"]
                     and coverage
+                    and coverage.protocol == record["protocol"]
                     and coverage.covers(number)
                     and not any(
                         r["number"] == number and r["import_id"] == later
@@ -278,6 +290,7 @@ def _port_rows(
                 imports=tuple(sorted({record["import_id"], *item.imports})),
                 stale_by=stale,
                 note=note,
+                earlier=state == "open" and stale is None and record["import_id"] in before_run,
             )
         )
     return rows
@@ -362,6 +375,7 @@ def _web(view: ViewData, bodies: dict[int, bytes], kinds: dict[int, str]) -> lis
         ]
         kept.sort(key=lambda r: (r.tool == "gobuster", _status_key(r.status), r.path, r.method))
         item.rows = kept
+        item.unique_paths = len({row.path for row in merged})
         _describe_origin(item, view, bodies, merged)
         result.append(item)
     return result
@@ -384,7 +398,16 @@ def _describe_origin(
             if name.lower() != "server" and f"{name}: {value}" not in software:
                 software.append(f"{name}: {value}")
     item.technologies = tuple(software[:6])
-    roots = [r for r in responses if urlsplit(r["url"]).path in ("", "/") and r["id"] in bodies]
+    # Only a page that was actually served speaks for the site: not an OPTIONS answer, not an
+    # error page, not a redirect notice.
+    roots = [
+        r
+        for r in responses
+        if urlsplit(r["url"]).path in ("", "/")
+        and r["id"] in bodies
+        and _method(r, "curl") == "GET"
+        and 200 <= (r["status"] or 0) < 300
+    ]
     if roots:
         body = bodies[max(roots, key=lambda r: (r["import_id"], r["id"]))["id"]]
         item.title = webinfo.title(body)
@@ -750,24 +773,29 @@ def _runs(events: list[dict], target: str) -> tuple[RunInfo, list[CoverageRow], 
         if authorized
         else "from imported data; no ZeroScope run recorded"
     )
+    scans = [e for e in mine if e.get("profile")]
+    last = scans[-1] if scans else (mine[-1] if mine else None)
     coverage: dict[str, CoverageRow] = {}
     for event in mine:
         for step in event.get("steps", []):
             if isinstance(step, dict) and step.get("step"):
                 coverage[step["step"]] = CoverageRow(
-                    str(step["step"]), str(step.get("status", "?")), str(step.get("detail", ""))
+                    str(step["step"]),
+                    str(step.get("status", "?")),
+                    str(step.get("detail", "")),
+                    earlier=event is not last,
                 )
-    scans = [e for e in mine if e.get("profile")]
-    last = scans[-1] if scans else (mine[-1] if mine else None)
+    discovery = last.get("discovery") if last else None
     info = RunInfo(
         profile=last.get("profile") if last else None,
         started=last.get("started_at") if last else None,
         seconds=last.get("duration_seconds") if last else None,
         outcome=last.get("outcome") if last else None,
         scope=scope,
+        discovery=discovery if isinstance(discovery, dict) else None,
     )
     skipped = tuple(last.get("not_applicable", ())) if last else ()
-    return info, list(coverage.values()), skipped
+    return info, sorted(coverage.values(), key=lambda row: row.earlier), skipped
 
 
 def _evidence(root: Path, view: ViewData, events: list[dict]) -> EvidenceInfo:
@@ -790,27 +818,156 @@ def _evidence(root: Path, view: ViewData, events: list[dict]) -> EvidenceInfo:
     return EvidenceInfo(len(view.imports), verified, tuple(damaged), len(events), refs)
 
 
-def _statistics(view: ViewData, runs: dict[int, nmapinfo.Coverage | None]) -> PortStats:
-    ids = sorted(runs)
-    latest = ids[-1] if ids else None
-    rows = [r for r in view.data["ports"] if r["import_id"] == latest] if latest else []
-    counts = Counter(STATE_GROUP.get(r["state"], "other") for r in rows if r["state"] != "open")
-    coverage = runs.get(latest) if latest else None
-    for state, count in (coverage.counts if coverage else {}).items():
-        counts[STATE_GROUP.get(state, "other")] += count
-    profile = None
+def _moment(value: str | None) -> datetime | None:
+    try:
+        return datetime.fromisoformat(value) if value else None
+    except ValueError:
+        return None
+
+
+def _imported_before(view: ViewData, run: RunInfo) -> set[int]:
+    """Imports that already existed when the latest run started."""
+    started = _moment(run.started)
+    if run.discovery is None or started is None:
+        return set()
+    found = set()
     for item in view.imports:
-        if item["id"] == latest and item["context"].startswith("zeroscope:port-label:"):
-            profile = item["context"].rsplit(":", 1)[1]
+        imported = _moment(item["imported_at"])
+        if imported is not None and (imported.tzinfo is None) == (started.tzinfo is None):
+            if imported < started:
+                found.add(item["id"])
+    return found
+
+
+def _statistics(
+    view: ViewData, runs: dict[int, nmapinfo.Coverage | None], run: RunInfo
+) -> PortStats:
+    """Counts of the latest scan: every block of the latest run, or the newest imported XML."""
+    contexts = {item["id"]: item["context"] for item in view.imports}
+    scans = [
+        number
+        for number in sorted(runs)
+        if contexts.get(number) != DETECTION_CONTEXT
+        and (runs[number] is None or runs[number].protocol == "tcp")
+    ]
+    chosen = scans[-1:]
+    discovery = run.discovery
+    if discovery is not None:
+        own = [number for number in discovery.get("imports", []) if number in runs]
+        older = _imported_before(view, run)
+        # A file imported by hand after the run is the newest picture of the ports.
+        external = [
+            number
+            for number in scans
+            if number not in older
+            and number > max(own, default=0)
+            and not contexts.get(number, "").startswith("zeroscope:")
+        ]
+        if external:
+            chosen, discovery = external[-1:], None
+        else:
+            chosen = own
+    counts = Counter(
+        STATE_GROUP.get(row["state"], "other")
+        for row in view.data["ports"]
+        if row["import_id"] in chosen and row["protocol"] == "tcp" and row["state"] != "open"
+    )
+    scanned = 0
+    for number in chosen:
+        coverage = runs.get(number)
+        if coverage is not None:
+            scanned += coverage.scanned
+            for state, count in coverage.counts.items():
+                counts[STATE_GROUP.get(state, "other")] += count
+    profile = run.profile if discovery is not None else None
+    if profile is None and chosen:
+        context = contexts.get(chosen[-1], "")
+        if context.startswith("zeroscope:port-label:"):
+            profile = context.rsplit(":", 1)[1]
+    not_examined = None
+    if discovery is not None:
+        scanned = int(discovery.get("examined", scanned))
+        not_examined = max(0, TCP_PORTS - scanned)
     return PortStats(
         open=sum(1 for r in latest_ports(view.data["ports"]) if r["state"] == "open"),
         closed=counts["closed"],
         filtered=counts["filtered"],
         other=counts["other"],
-        scanned=coverage.scanned if coverage and coverage.scanned else None,
+        scanned=scanned or None,
         profile=profile,
-        import_id=latest,
+        import_id=chosen[-1] if chosen else (scans[-1] if scans else None),
+        not_examined=not_examined,
     )
+
+
+def _warnings(run: RunInfo, stats: PortStats, coverage: list[CoverageRow]) -> list[str]:
+    """What the reader must not assume after the latest run."""
+    found: list[str] = []
+    discovery = run.discovery or {}
+    examined = discovery.get("examined", stats.scanned)
+    if run.profile in ("tcp-basic", "tcp-common"):
+        count = (
+            examined if examined is not None else {"tcp-basic": 16, "tcp-common": 1000}[run.profile]
+        )
+        found.append(
+            f"{run.profile} examined {count} of {TCP_PORTS} TCP ports; the state of the others "
+            "is unknown, not closed."
+        )
+    elif discovery and discovery.get("examined", 0) < discovery.get("requested", 0):
+        missing = str(discovery.get("not_examined_ports") or "")
+        found.append(
+            f"Only {discovery.get('examined', 0)} of {discovery.get('requested', 0)} TCP ports "
+            "were examined; the others are unknown, not closed."
+            + (f" Not examined: {missing[:120]}." if missing else "")
+        )
+    if discovery.get("unreliable_ports"):
+        found.append(
+            f"Ports {discovery['unreliable_ports']}: the target stopped answering, so closed or "
+            "filtered results there are unreliable."
+        )
+    if discovery.get("gave_up"):
+        found.append(
+            "Nmap stopped retransmitting to some ports; ports reported filtered may be open."
+        )
+    latest = [row for row in coverage if not row.earlier]
+    broken = [row.step for row in latest if row.status in ("failed", "partial", "interrupted")]
+    if broken:
+        shown = ", ".join(broken[:3]) + (f" +{len(broken) - 3}" if len(broken) > 3 else "")
+        found.append(
+            f"{len(broken)} {'step' if len(broken) == 1 else 'steps'} failed or incomplete: "
+            f"{shown} (see Enumeration coverage)."
+        )
+    if run.outcome == "interrupted":
+        found.append("The latest run was interrupted before it finished.")
+    return found
+
+
+def _scripts(view: ViewData, kinds: dict[int, str]) -> list[Block]:
+    """Output of Nmap scripts on TCP ports, repeated as the server declared it."""
+    latest: dict[tuple[int, str], dict] = {}
+    for row in view.data["scripts"]:
+        if (
+            row["number"] is None
+            or row["protocol"] != "tcp"
+            or row["name"] in REDUNDANT_SCRIPTS
+            or kinds.get(row["import_id"]) != "nmap"
+        ):
+            continue
+        key = (row["number"], row["name"])
+        if key not in latest or row["import_id"] >= latest[key]["import_id"]:
+            latest[key] = row
+    ports: dict[int, list[dict]] = defaultdict(list)
+    for (number, _), row in sorted(latest.items()):
+        ports[number].append(row)
+    return [
+        Block(
+            "Nmap scripts",
+            number,
+            [(row["name"], " ".join(row["output"].split())[:240]) for row in rows],
+            f"nmap {_ids(row['import_id'] for row in rows)}",
+        )
+        for number, rows in ports.items()
+    ]
 
 
 # --- incomplete information and the public entry point ----------------------------------------
@@ -828,7 +985,7 @@ def _incomplete(
                 "incomplete",
                 f"{len(labelled)} open {'port has' if len(labelled) == 1 else 'ports have'} only a "
                 f"port-table label: {names}{more}",
-                "No ZeroScope query covers them (-sV is off by design); identify by hand.",
+                "Neither a ZeroScope query nor a version probe identified them; check by hand.",
                 "Nmap port table",
                 None,
                 "ports",
@@ -847,11 +1004,14 @@ def _incomplete(
                 )
             )
     for row in coverage:
-        if row.status in ("failed", "partial", "interrupted", "no response"):
+        if row.status in ("failed", "partial", "interrupted") and not row.earlier:
+            detail = row.detail
+            if len(detail) > 80:  # the full text is in the coverage section
+                detail = detail[:80].rsplit(" ", 1)[0] + "…"
             highlights.append(
                 Highlight(
                     "incomplete",
-                    f"{row.step}: {row.status}" + (f" ({row.detail[:80]})" if row.detail else ""),
+                    f"{row.step}: {row.status}" + (f" ({detail})" if detail else ""),
                     "Step did not complete; results are partial or missing.",
                     "run summary",
                     None,
@@ -907,21 +1067,41 @@ def build(root: Path, target: str | None = None) -> Overview:
     events = read_events(root)
     highlights: list[Highlight] = []
     evidence = _collect(view)
-    ports = _port_rows(view, evidence, originals, runs, highlights)
+    run, coverage, not_applicable = _runs(events, chosen)
+    ports = _port_rows(view, evidence, originals, runs, highlights, _imported_before(view, run))
     web = _web(view, bodies, kinds)
     _web_highlights(web, highlights)
-    blocks = _blocks(view, evidence, originals, highlights)
-    run, coverage, not_applicable = _runs(events, chosen)
+    blocks = _blocks(view, evidence, originals, highlights) + _scripts(view, kinds)
+    stats = _statistics(view, runs, run)
+    warnings = _warnings(run, stats, coverage)
+    if run.profile and not any(row.protocol == "udp" for row in ports):
+        coverage.append(
+            CoverageRow("UDP ports", "not run", "not implemented; the command is listed below")
+        )
     if run.profile == "tcp-basic":
         coverage.append(
             CoverageRow(
                 "TCP ports beyond tcp-basic",
                 "not run",
-                "only 16 ports were checked; wider: --profile tcp-common or tcp-full",
+                "only 16 ports were checked; the default, tcp-full, checks all",
             )
         )
     _incomplete(ports, coverage, highlights)
+    shown_products = {row.number for row in ports if row.state == "open" and row.product}
+    highlights = [
+        replace(item, in_port_table=True)
+        if item.kind == "banner" and item.port in shown_products
+        else item
+        for item in highlights
+    ]
     footnotes = []
+    earlier = [f"{row.number}/{row.protocol}" for row in ports if row.earlier]
+    if earlier:
+        footnotes.append(
+            "Recorded before the latest run, which did not examine them again: "
+            + ", ".join(earlier[:20])
+            + (f" +{len(earlier) - 20}" if len(earlier) > 20 else "")
+        )
     for row in ports:
         if row.stale_by:
             footnotes.append(
@@ -955,7 +1135,8 @@ def build(root: Path, target: str | None = None) -> Overview:
         workspace=str(root),
         names=tuple(names),
         run=run,
-        stats=_statistics(view, runs),
+        stats=stats,
+        warnings=tuple(warnings),
         ports=ports,
         web=web,
         blocks=blocks,

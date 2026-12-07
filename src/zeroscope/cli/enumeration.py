@@ -2,7 +2,6 @@
 
 import shutil
 import ssl
-import time
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -14,18 +13,18 @@ import typer
 from rich.table import Table
 from rich.text import Text
 
+from zeroscope.cli import discovery
 from zeroscope.cli.common import show_error
 from zeroscope.cli.session import ERRORS, TOOLS, Record, Session, describe, say, warn
 from zeroscope.core.workspace import MARKER, default_workspace, init_workspace
+from zeroscope.execution import health, probes, protocols, selection
 from zeroscope.execution import nmap as nmap_execution
-from zeroscope.execution import probes, protocols, selection
 from zeroscope.execution import tls as tls_execution
 from zeroscope.execution import web as web_execution
 from zeroscope.execution import wordlist as wordlists
-from zeroscope.execution.lock import execution_lock
+from zeroscope.execution.lock import execution_lock, target_lock
 from zeroscope.findings.engine import analyze as analyze_findings
 from zeroscope.overview.build import build as build_overview
-from zeroscope.parsers import nmap
 from zeroscope.reporting.audit import attach_command_audit, record_event, source_snapshot
 from zeroscope.storage.database import DATABASE, workspace_root
 from zeroscope.storage.views import read_view
@@ -35,9 +34,12 @@ from zeroscope.ui.terminal import console, error_console, safe
 from zeroscope.ui.views import show_dashboard
 
 INTERRUPTED_EXIT = 130
+MAX_SILENT_STEPS = 3  # follow-ups without any answer before the target itself is checked
 DISABLED = (
-    "Disabled by design: Nmap -sV and NSE, UDP and SNMP queries (community strings), SMB share "
-    "and user listing, FTP/SMB login attempts, DNS zone transfers, NFS export listing."
+    "Disabled by design: NSE script scans (-sC, --script), exploitation, password attacks, "
+    "vulnerability scanning, SNMP queries (community strings), SMB share and user listing, "
+    "FTP/SMB login attempts, DNS zone transfers, NFS export listing. UDP is not scanned. "
+    "Version detection (-sV, with Nmap's 'version' scripts) runs by default on open ports."
 )
 
 TargetArgument = Annotated[str, typer.Argument(help="One explicitly authorized IP address.")]
@@ -302,9 +304,8 @@ def _outcome(session: Session, *, interrupted: bool, failed: bool) -> str:
     if interrupted:
         return "interrupted"
     if failed or session.failed:
-        return (
-            "partial" if any(item.status == "completed" for item in session.records) else "failed"
-        )
+        useful = ("completed", "partial")
+        return "partial" if any(item.status in useful for item in session.records) else "failed"
     return "completed"
 
 
@@ -330,6 +331,7 @@ def _record_run(session: Session, outcome: str) -> None:
             "target": session.target,
             "workspace": str(session.root),
             "profile": session.profile,
+            "discovery": session.discovery.summary() if session.discovery else None,
             "outcome": outcome,
             "started_at": session.started.isoformat(),
             "duration_seconds": round(session.seconds, 1),
@@ -376,11 +378,11 @@ def _execute(
     report_count: bool = True,
     overview: bool = False,
 ) -> None:
-    """Run authorized steps under the workspace lock and always preserve partial results."""
+    """Run authorized steps under both locks and always preserve partial results."""
     interrupted = failed = False
     try:
         try:
-            with execution_lock(session.root):
+            with execution_lock(session.root), target_lock(session.target):
                 failed = work()
         except KeyboardInterrupt:
             interrupted = True
@@ -399,93 +401,6 @@ def _execute(
         raise typer.Exit(code=1)
 
 
-def _progress(compact: bool, limit: int) -> Callable[[float], None]:
-    """Report elapsed time against the profile limit; sparsely when compact."""
-    reported = [0.0]
-
-    def show(seconds: float) -> None:
-        gap = 0 if not compact else 15 if seconds < 60 else 60
-        if seconds - reported[0] >= gap - 1:
-            reported[0] = seconds
-            console.print(f"Nmap running; elapsed {seconds:.0f}s (limit {limit}s).")
-
-    return show
-
-
-def _run_nmap(
-    session: Session, selected: nmap_execution.Plan, *, tolerate: bool
-) -> list[tuple[int, str]] | None:
-    """Return open ports, or None when Nmap failed but explicit stages may continue."""
-    started = None
-    label = f"nmap {selected.profile}"
-    try:
-        if not session.compact:
-            console.print("Running local Nmap version check...")
-        version = nmap_execution.detected_version(
-            nmap_execution.run_operation(session.root, "version")
-        )
-        say(f"Running {selected.profile} with {version}...")
-        started = time.monotonic()
-        result = nmap_execution.run_operation(
-            session.root,
-            selected.profile,
-            target=selected.target,
-            tool_version=version,
-            authorized=True,
-            progress=_progress(session.compact, nmap_execution.PROFILES[selected.profile][1]),
-        )
-        elapsed = time.monotonic() - started
-        if not session.compact:
-            console.print(f"Nmap status: {result.status}; elapsed {elapsed:.1f}s.")
-        session.files(result.files)
-        import_id = nmap_execution.import_result(session.root, selected, result)
-    except ERRORS as exc:
-        elapsed = None if started is None else time.monotonic() - started
-        if elapsed is not None:
-            console.print(f"Scan stopped or failed; elapsed {elapsed:.1f}s.")
-        interrupted = getattr(exc, "status", None) == "interrupted"
-        session.records.append(
-            Record(label, "interrupted" if interrupted else "failed", str(exc), elapsed)
-        )
-        if interrupted:
-            warn(str(exc))
-            raise KeyboardInterrupt from exc
-        if not tolerate:
-            show_error(exc)
-        warn(f"Nmap failed: {exc}")
-        return None
-    session.records.append(Record(label, "completed", f"import #{import_id}", elapsed))
-    if session.compact:
-        live.step(
-            console,
-            "completed",
-            label,
-            f"Nmap status: {result.status}; elapsed {elapsed:.1f}s; import #{import_id}",
-        )
-    else:
-        say(f"Import #{import_id} saved; SHA-256 {nmap_execution.digest(result.stdout)}")
-    observations = nmap.parse(result.stdout)
-    ports = [port for host in observations.hosts for port in host.ports]
-    console.print(
-        f"Recorded {len(ports)} TCP port observations; "
-        f"{sum(port.state == 'open' for port in ports)} reported open."
-    )
-    if not session.compact:
-        listed = [port for port in ports if port.state != "closed"]
-        for port in listed[:50]:
-            say(
-                f"{port.protocol}/{port.number}: {port.state}; "
-                f"port-based service label: {port.service or 'unknown'}"
-            )
-        if len(listed) > 50:
-            console.print(
-                f"{len(listed) - 50} additional observations are available in the workspace."
-            )
-        if len(ports) > len(listed):
-            console.print(f"{len(ports) - len(listed)} closed ports are retained in the inventory.")
-    return selection.open_tcp_ports(observations, selected.target)
-
-
 def _follow_ups(
     session: Session,
     ports: list[tuple[int, str]],
@@ -495,7 +410,10 @@ def _follow_ups(
     words: wordlists.Wordlist | None,
     options: web_execution.DirOptions,
     domain: str | None,
-    wordlist_given: bool,
+    identified: dict[int, str],
+    probe_unknown: bool,
+    explicit_list: bool,
+    no_paths_reason: str | None,
 ) -> None:
     for kind in selection.KINDS:
         if kind in skip:
@@ -504,7 +422,9 @@ def _follow_ups(
         console.print("No open ports; no follow-up queries.")
         session.not_applicable = [kind for kind in selection.KINDS if kind not in skip]
         return
-    steps, omitted = selection.select(ports, skip=skip, covered=covered)
+    steps, omitted = selection.select(
+        ports, skip=skip, covered=covered, identified=identified, probe_unknown=probe_unknown
+    )
     handled = {step.kind for step in (*steps, *omitted)} | {kind for kind, _ in covered}
     session.not_applicable = [
         kind for kind in selection.KINDS if kind not in skip and kind not in handled
@@ -521,9 +441,17 @@ def _follow_ups(
     )
     if session.compact:
         live.note(console, " · ".join(f"{step.kind} tcp/{step.port}" for step in steps))
+    with_tls = {step.port for step in steps if step.kind == "tls"}
+    with_tls |= {port for kind, port in covered if kind == "tls"}
+
+    def tls_after(step: selection.Step) -> bool:
+        return step.kind == "web" and "tls" not in skip and step.port not in with_tls
+
     planned = []
     for step in steps:
         lines = describe(step, session.target, domain=domain, words=words, options=options)
+        if tls_after(step):
+            lines.append(f"web tcp/{step.port}: if HTTPS answers, one TLS handshake")
         tool = TOOLS.get(step.kind)
         if tool and not shutil.which(tool):
             say(f"  {step.kind} tcp/{step.port}: will be skipped; {tool} is not available.")
@@ -533,12 +461,43 @@ def _follow_ups(
         planned.extend(lines)
     _record_authorization(session.root, session.target, planned)
     web_seen = False
+    silent = 0
     session.indent = 2
     try:
         for index, step in enumerate(steps, 1):
             live.counter(console, index, len(steps), f"{step.kind} tcp/{step.port}")
-            if session.follow_up(step, words=words, options=options, domain=domain):
+            before = len(session.records)
+            if session.follow_up(
+                step,
+                words=words,
+                options=options,
+                domain=domain,
+                tls_after_https=tls_after(step),
+            ):
                 web_seen = True
+            results = [record.status for record in session.records[before:]]
+            unanswered = results and all(item in ("failed", "no response") for item in results)
+            silent = silent + 1 if unanswered else 0
+            if silent >= MAX_SILENT_STEPS and index < len(steps):
+                canaries = [number for number, _ in ports][: discovery.CANARIES]
+                answers, _ = health.still_answers(
+                    session.root, session.target, canaries, announce=warn
+                )
+                silent = 0
+                if not answers:
+                    warn("The target stopped answering; the remaining follow-ups were not run.")
+                    session.records.append(
+                        Record("target health", "failed", "stopped answering during follow-ups")
+                    )
+                    for rest in steps[index:]:
+                        session.records.append(
+                            Record(
+                                f"{rest.kind} tcp/{rest.port}",
+                                "not run",
+                                "the target stopped answering",
+                            )
+                        )
+                    break
     except KeyboardInterrupt:
         for rest in steps[index:]:
             session.records.append(
@@ -547,10 +506,10 @@ def _follow_ups(
         raise
     finally:
         session.indent = 0
-    if words is not None and not web_seen:
+    if explicit_list and words is not None and not web_seen:
         warn("The wordlist was not used: no HTTP(S) origin answered.")
-    if not wordlist_given and any(step.kind == "web" for step in steps):
-        session.records.append(Record("gobuster paths", "not run", "no --wordlist given"))
+    if no_paths_reason and any(step.kind == "web" for step in steps):
+        session.records.append(Record("gobuster paths", "not run", no_paths_reason))
 
 
 CATALOGUE = {
@@ -571,9 +530,17 @@ def _plan_lines(
     get: bool,
     tls_port: int | None,
     words: wordlists.Wordlist | None,
+    follow_words: wordlists.Wordlist | None,
+    detect: bool,
+    probe_unknown: bool,
 ) -> list[str]:
     """What the command will do, in a few words. The exact commands are in --dry-run."""
-    lines = ["Nmap TCP connect inventory; no -sV, no NSE: service names stay port labels"]
+    lines = [
+        "Nmap TCP connect inventory, then -sV on the open ports (Nmap's 'version' scripts run "
+        "with it; no -sC, no --script)"
+        if detect
+        else "Nmap TCP connect inventory; no -sV, no NSE: service names stay port labels"
+    ]
     if origin:
         extra = " + GET /, GET /robots.txt, OPTIONS" if get else ""
         gobuster = f" + gobuster ({words.entries} entries)" if words is not None else ""
@@ -585,21 +552,36 @@ def _plan_lines(
         return lines
     kinds = [kind for kind in selection.KINDS if kind not in skipped]
     lines.append("Then, on open ports only: " + (", ".join(kinds) or "nothing (all skipped)"))
-    if words is not None and not origin:
-        lines.append(f"gobuster ({words.entries} entries) on origins that answer HTTP")
+    if probe_unknown and kinds:
+        lines.append("Unrecognised open ports: passive greeting read, then HTTP and HTTPS")
+    if follow_words is not None:
+        lines.append(f"gobuster ({follow_words.entries} entries) on origins that answer HTTP")
     return lines
 
 
 def _tips(
-    profile: str, words: wordlists.Wordlist | None, ports_only: bool, skipped: frozenset[str]
+    profile: str,
+    words: wordlists.Wordlist | None,
+    ports_only: bool,
+    skipped: frozenset[str],
+    wordlist_source: str,
 ) -> list[str]:
     tips = []
     if profile == "tcp-basic":
         tips.append(
-            "tcp-basic checks 16 ports; wider coverage: --profile tcp-common (1000) or tcp-full."
+            "tcp-basic checks 16 ports; wider coverage: --profile tcp-common (1000) or tcp-full "
+            "(all, the default)."
+        )
+    elif profile == "tcp-common":
+        tips.append(
+            "tcp-common checks 1,000 ports and leaves the other 64,535 unexamined; "
+            "tcp-full (the default) checks all."
         )
     if words is None and not ports_only and "web" not in skipped:
-        tips.append("No --wordlist: web paths are not enumerated; add --wordlist PATH to do it.")
+        tips.append(
+            f"No --wordlist and no default list ({wordlist_source}): web paths are not "
+            "enumerated; add --wordlist PATH."
+        )
     return tips
 
 
@@ -607,8 +589,12 @@ def scan(
     target: TargetArgument,
     workspace: SelectedWorkspace = None,
     profile: Annotated[
-        str, typer.Option("--profile", help="tcp-basic, tcp-common, or tcp-full.")
-    ] = "tcp-basic",
+        str,
+        typer.Option(
+            "--profile",
+            help="tcp-full (all 65,535 ports), tcp-common (1,000) or tcp-basic (16).",
+        ),
+    ] = nmap_execution.DEFAULT_PROFILE,
     dry_run: DryRun = False,
     create_workspace: Annotated[
         bool,
@@ -619,6 +605,31 @@ def scan(
     ports_only: Annotated[
         bool, typer.Option("--ports-only", help="Inventory ports without follow-up queries.")
     ] = False,
+    service_detection: Annotated[
+        bool | None,
+        typer.Option(
+            "--service-detection/--no-service-detection",
+            help="nmap -sV on the open ports (default: yes, except tcp-basic and --ports-only).",
+        ),
+    ] = None,
+    max_rate: Annotated[
+        int,
+        typer.Option(
+            "--max-rate",
+            min=nmap_execution.RATE_RANGE[0],
+            max=nmap_execution.RATE_RANGE[1],
+            help="Ceiling of Nmap port probes per second; Nmap still slows down by itself.",
+        ),
+    ] = nmap_execution.MAX_RATE,
+    max_parallelism: Annotated[
+        int,
+        typer.Option(
+            "--max-parallelism",
+            min=nmap_execution.PARALLELISM_RANGE[0],
+            max=nmap_execution.PARALLELISM_RANGE[1],
+            help="Ceiling of Nmap probes waiting for an answer at once.",
+        ),
+    ] = nmap_execution.MAX_PARALLELISM,
     skip: Annotated[
         list[str] | None,
         typer.Option("--skip", help="Follow-up kind to omit: web, tls, greeting, smb, ldap, dns."),
@@ -639,8 +650,12 @@ def scan(
         typer.Option("--tls-port", min=1, max=65535, help="Authorized TLS handshake port."),
     ] = None,
     wordlist: Wordlist = None,
+    no_wordlist: Annotated[
+        bool,
+        typer.Option("--no-wordlist", help="Do not enumerate web paths with the default list."),
+    ] = False,
     gobuster_method: Method = "HEAD",
-    threads: Threads = 10,
+    threads: Threads = web_execution.DEFAULT_THREADS,
     delay: Delay = 0,
     extensions: Extensions = None,
     exclude_status: ExcludeStatus = None,
@@ -651,9 +666,12 @@ def scan(
     skip_unsafe_words: SkipUnsafe = False,
     verbose: Verbose = False,
 ) -> None:
-    """Inventory one authorized IP, then run descriptive queries on its open ports."""
+    """Examine the TCP ports of one authorized IP, identify services and query them."""
     try:
-        selected = nmap_execution.plan(target, profile)
+        if profile not in nmap_execution.PROFILES:
+            raise nmap_execution.ExecutionError("Unsupported scan profile.")
+        limits = nmap_execution.Limits(max_rate, max_parallelism).validate()
+        selected = nmap_execution.plan(target, profile, limits=limits)
         skipped = frozenset(skip or ())
         if not skipped <= set(selection.KINDS):
             raise nmap_execution.ExecutionError(
@@ -663,6 +681,8 @@ def scan(
             raise nmap_execution.ExecutionError("--get requires --web-url.")
         if wordlist and ports_only and not web_url:
             raise nmap_execution.ExecutionError("--wordlist requires --web-url or follow-ups.")
+        if wordlist and no_wordlist:
+            raise nmap_execution.ExecutionError("Choose --wordlist or --no-wordlist.")
         if domain:
             protocols.validate_domain(domain)
         origin = web_execution.endpoint(selected.target, web_url) if web_url else None
@@ -670,28 +690,50 @@ def scan(
             tls_execution.validate(selected.target, tls_port)
         root, exists = _select_workspace(workspace, selected.target, echo=False)
         live.banner(console, "dry run" if dry_run else "running")
-        words, options = _dir_inputs(
-            wordlist=wordlist,
-            method=gobuster_method,
-            threads=threads,
-            delay=delay,
-            extensions=extensions,
-            exclude_status=exclude_status,
-            exclude_length=exclude_length,
-            max_requests=max_requests,
-            timeout=gobuster_timeout,
-            strict=strict_wordlist,
-            echo=False,
-        )
+        default, source = None, "turned off by --no-wordlist"
+        if not no_wordlist and not ports_only and "web" not in skipped:
+            default, source = wordlists.default_path()
+        inputs = {
+            "method": gobuster_method,
+            "threads": threads,
+            "delay": delay,
+            "extensions": extensions,
+            "exclude_status": exclude_status,
+            "exclude_length": exclude_length,
+            "max_requests": max_requests,
+            "timeout": gobuster_timeout,
+            "strict": strict_wordlist,
+            "echo": False,
+        }
+        words, options = _dir_inputs(wordlist=wordlist or default, **inputs)
+        # A list named together with --web-url is for that origin; the others get the default.
+        follow_words = words
+        if wordlist and origin:
+            follow_words = _dir_inputs(wordlist=default, **inputs)[0] if default else None
+        if ports_only:
+            follow_words = None
     except ERRORS as exc:
         show_error(exc)
+    detect = (
+        service_detection
+        if service_detection is not None
+        else profile != "tcp-basic" and not ports_only
+    )
+    probe_unknown = profile != "tcp-basic"
     detailed = verbose or dry_run
     found = {
         tool: nmap_execution.executable() if tool == "nmap" else shutil.which(tool)
         for tool in ("nmap", "curl", "gobuster", "dig", "ldapsearch")
     }
     _, timeout, description = nmap_execution.PROFILES[selected.profile]
-    planned = ["nmap " + " ".join(selected.arguments)]
+    runs = discovery.blocks(selected.profile)
+    planned = [
+        "nmap "
+        + " ".join(
+            nmap_execution.plan(selected.target, profile, ports=block, limits=limits).arguments
+        )
+        for block in runs
+    ]
     echo = say if detailed else _silent
     if origin:
         planned += _web_preview(origin, words, options, get, echo)
@@ -701,14 +743,24 @@ def scan(
         )
         echo("Planned " + line)
         planned.append(line)
+    limit = f"timeout {timeout}s"
+    if len(runs) > 1:
+        limit += f" for each of {len(runs)} blocks"
+    load = f"nmap at most {max_rate} probes/s and {max_parallelism} waiting for an answer"
+    if words is not None or follow_words is not None:
+        load += f"; gobuster {options.threads} workers"
     rows: list[tuple[str, Text | str]] = [
         ("Target", f"{selected.target}  one literal IP; no other address is contacted"),
         ("Workspace", f"{root} ({'existing' if exists else 'will be created'})"),
-        ("Profile", f"{selected.profile} · {description} · timeout {timeout}s"),
+        ("Profile", f"{selected.profile} · {description} · {limit}"),
+        ("Load", load + "; one tool at a time"),
         ("Tools", live.tools(console, found)),
     ]
-    if words is not None:
-        described = (line.removeprefix("Wordlist: ") for line in words.describe())
+    shown_words = words if words is not None else follow_words
+    if shown_words is not None:
+        described = [line.removeprefix("Wordlist: ") for line in shown_words.describe()]
+        if wordlist is None:
+            described[0] += f" Default: {source}."
         rows.append(("Wordlist", "\n".join(described)))
     rows.append(
         (
@@ -721,26 +773,43 @@ def scan(
                     get=get,
                     tls_port=tls_port,
                     words=words,
+                    follow_words=follow_words,
+                    detect=detect,
+                    probe_unknown=probe_unknown,
                 )
             ),
         )
     )
     live.facts(console, rows)
-    for tip in _tips(selected.profile, words, ports_only, skipped):
+    for tip in _tips(selected.profile, shown_words, ports_only, skipped, source):
         live.note(console, tip)
     if detailed:
         for tool, path in found.items():
             say(f"Dependency {tool}: {path or 'not available'}")
         console.print("Planned dependency check: nmap --version")
-        say("Planned command: nmap " + " ".join(selected.arguments))
-        console.print("Service names are port-based guesses; no NSE or version probes are run.")
+        for command in planned[: len(runs)]:
+            say("Planned command: " + command)
+        if detect:
+            probe = list(
+                nmap_execution.plan(
+                    selected.target,
+                    nmap_execution.SERVICE_DETECTION,
+                    ports=((1, 1),),
+                    limits=limits,
+                ).arguments
+            )
+            probe[probe.index("-p") + 1] = "<open ports>"
+            say("Planned command, if ports are open: nmap " + " ".join(probe))
+        else:
+            console.print("Service names are port-based guesses; no NSE or version probes are run.")
         if not ports_only:
             console.print("Follow-ups on open ports only, shown exactly before they run:")
             for kind, text in CATALOGUE.items():
                 if kind not in skipped:
                     say(f"  {kind}: {text}")
-            if words is not None and not origin:
-                say("  " + _gobuster_summary(words, options) + " Only on origins that answer HTTP.")
+            if follow_words is not None:
+                summary = _gobuster_summary(follow_words, options)
+                say("  " + summary + " Only on origins that answer HTTP.")
     if dry_run:
         console.print("Dry run: no tool executed and no network traffic generated.")
         return
@@ -755,8 +824,14 @@ def scan(
     session.profile = selected.profile
     explicit = bool(origin) or tls_port is not None
 
+    def authorize(lines: list[str]) -> None:
+        _record_authorization(session.root, session.target, lines)
+
     def work() -> bool:
-        ports = _run_nmap(session, selected, tolerate=explicit)
+        result = discovery.run(session, selected.target, selected.profile, limits)
+        ports = sorted(result.open.items()) if result.imports or result.open else None
+        if detect and result.open and not result.silent:
+            discovery.identify(session, result, selected.target, limits, authorize)
         if origin:
             # A wordlist given with --web-url applies to that origin only.
             _explicit_web(session, origin, words, options, get)
@@ -764,24 +839,32 @@ def scan(
             session.tls(tls_port)
         if ports_only:
             session.records.append(Record("follow-ups", "skipped", "--ports-only"))
+        elif result.silent:
+            session.records.append(Record("follow-ups", "not run", "the target stopped answering"))
         elif ports is not None:
             covered = set()
             if origin:
-                default = 443 if origin.startswith("https") else 80
-                covered.add(("web", urlsplit(origin).port or default))
+                default_port = 443 if origin.startswith("https") else 80
+                covered.add(("web", urlsplit(origin).port or default_port))
             if tls_port is not None:
                 covered.add(("tls", tls_port))
+            no_paths = None
+            if words is None and follow_words is None:
+                no_paths = "--no-wordlist" if no_wordlist else "no --wordlist given"
             _follow_ups(
                 session,
                 ports,
                 skip=skipped,
                 covered=frozenset(covered),
-                words=None if origin else words,
+                words=follow_words,
                 options=options,
                 domain=domain,
-                wordlist_given=words is not None,
+                identified=result.identified,
+                probe_unknown=probe_unknown,
+                explicit_list=wordlist is not None and not origin,
+                no_paths_reason=no_paths,
             )
-        return ports is None
+        return not result.imports
 
     _execute(session, work, report_count=explicit, overview=True)
 
@@ -799,7 +882,7 @@ def web_command(
     dry_run: DryRun = False,
     wordlist: Wordlist = None,
     gobuster_method: Method = "HEAD",
-    threads: Threads = 10,
+    threads: Threads = web_execution.DEFAULT_THREADS,
     delay: Delay = 0,
     extensions: Extensions = None,
     exclude_status: ExcludeStatus = None,
@@ -1007,6 +1090,9 @@ def doctor(workspace: SelectedWorkspace = None) -> None:
             except ERRORS as exc:
                 warn(str(exc))
     say(f"TLS, greeting and SMB negotiation: Python ssl/socket; {ssl.OPENSSL_VERSION}")
+    words, source = wordlists.default_path()
+    shown = words if words is not None and words.is_file() else "not available"
+    say(f"Default web wordlist: {shown} ({source})")
     say(DISABLED)
     if root is None:
         console.print("Use -w WORKSPACE to check and audit tool versions.")

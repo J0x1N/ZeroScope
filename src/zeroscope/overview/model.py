@@ -41,6 +41,7 @@ class Highlight:
     source: str  # "tcp/22 · greeting · #7"
     port: int | None = None
     sort: str = ""  # tie-breaker inside a kind, so the order never depends on insertion order
+    in_port_table: bool = False  # says what the port table already shows; listed with --all
 
 
 @dataclass
@@ -56,6 +57,7 @@ class PortRow:
     imports: tuple[int, ...] = ()
     stale_by: int | None = None  # newer scan that covers this port without listing it as open
     note: str | None = None
+    earlier: bool = False  # open in an earlier record that the latest run did not examine
 
 
 @dataclass(frozen=True)
@@ -67,6 +69,7 @@ class PortStats:
     scanned: int | None = None  # how many ports the latest Nmap run covered, when known
     profile: str | None = None
     import_id: int | None = None
+    not_examined: int | None = None  # TCP ports the latest run did not examine
 
     @property
     def not_open(self) -> int:
@@ -98,7 +101,8 @@ class WebOrigin:
     same_response: list[tuple[str, str, int]] = field(default_factory=list)  # status, size, count
     robots: tuple[tuple[str, str], ...] = ()
     allow: str | None = None
-    total_paths: int = 0
+    total_paths: int = 0  # answers recorded by enumeration
+    unique_paths: int = 0  # distinct paths with any recorded answer
 
 
 @dataclass
@@ -116,6 +120,7 @@ class CoverageRow:
     step: str
     status: str  # completed, partial, failed, skipped, interrupted, not run, no response
     detail: str = ""
+    earlier: bool = False  # recorded by a run before the latest one
 
 
 @dataclass(frozen=True)
@@ -134,6 +139,7 @@ class RunInfo:
     seconds: float | None
     outcome: str | None  # completed, partial, failed, interrupted
     scope: str  # how the target was authorized, in words
+    discovery: dict | None = None  # which ports the latest run examined, from the audit trail
 
 
 @dataclass
@@ -152,6 +158,7 @@ class Overview:
     evidence: EvidenceInfo
     latest_import: str | None
     footnotes: list[str] = field(default_factory=list)
+    warnings: tuple[str, ...] = ()  # what the latest run does not know
 
     @property
     def open_ports(self) -> list[PortRow]:

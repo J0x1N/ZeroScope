@@ -7,12 +7,14 @@ import stat
 import subprocess
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 # Output beyond the import limit could never be stored as evidence; a hostile or broken server
 # must not be able to exhaust the memory of the machine that is auditing it.
 MAX_OUTPUT = 50 * 1024 * 1024
 STOP_TIMEOUT = 10
+WATCH_INTERVAL = 0.5
 PROXY_VARIABLES = frozenset({"http_proxy", "https_proxy", "all_proxy", "no_proxy"})
 # Variables that would silently change what a tool loads or which data files it reads.
 HIJACK_VARIABLES = frozenset(
@@ -121,6 +123,7 @@ class Bounded:
         self._process = process
         self.limit = MAX_OUTPUT if limit is None else limit
         self.overflow = False
+        self.stopped = False  # the watcher asked for the child to be killed
         self._full = threading.Event()
         self._buffers = (bytearray(), bytearray())
         self._threads: list[threading.Thread] = []
@@ -153,12 +156,24 @@ class Bounded:
     def kill(self) -> None:
         self._process.kill()
 
-    def communicate(self, timeout: float | None = None) -> tuple[bytes, bytes]:
+    def communicate(
+        self,
+        timeout: float | None = None,
+        watch: Callable[[bytes, bytes], bool] | None = None,
+    ) -> tuple[bytes, bytes]:
+        """Wait for the child. ``watch`` sees the output so far and may ask to stop it."""
         if not self._piped:
-            return self._process.communicate(timeout=timeout)
+            stdout, stderr = self._process.communicate(timeout=timeout)
+            if watch is not None:
+                self.stopped = watch(_bytes(stdout), _bytes(stderr))
+            return stdout, stderr
         deadline = None if timeout is None else time.monotonic() + timeout
+        due = time.monotonic() + WATCH_INTERVAL
         while self._process.poll() is None:
-            if self._full.is_set():
+            if watch is not None and time.monotonic() >= due:
+                due = time.monotonic() + WATCH_INTERVAL
+                self.stopped = watch(*self._buffers)
+            if self._full.is_set() or self.stopped:
                 try:
                     self._process.kill()
                 except OSError:

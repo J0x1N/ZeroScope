@@ -145,8 +145,15 @@ def _port_differences(rows: list[dict]) -> list[tuple]:
         for before, after in zip(ids, ids[1:]):
             changes = []
             for field in ("state", "service", "product", "version"):
-                old = {str(r[field]) for r in imports[before] if r[field] not in (None, "")}
-                new = {str(r[field]) for r in imports[after] if r[field] not in (None, "")}
+                old, new = (
+                    {
+                        str(r[field])
+                        for r in imports[identifier]
+                        if r[field] not in (None, "")
+                        and not (field == "service" and r.get("port_based_label"))
+                    }
+                    for identifier in (before, after)
+                )
                 if old and new and old != new:
                     changes.append(f"{field}: {', '.join(sorted(old))} -> {', '.join(sorted(new))}")
             if changes:

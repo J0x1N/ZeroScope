@@ -31,3 +31,14 @@ def forbid_network(monkeypatch):
     monkeypatch.setattr(socket.socket, "connect", blocked)
     monkeypatch.setattr(socket.socket, "connect_ex", blocked)
     monkeypatch.setattr(subprocess, "Popen", blocked)
+
+
+@pytest.fixture(autouse=True)
+def isolate_from_this_machine(monkeypatch, tmp_path_factory):
+    """No test depends on a wordlist installed here, writes outside tmp or waits for a pause."""
+    from zeroscope.execution import health, lock
+
+    locks = tmp_path_factory.mktemp("locks")
+    monkeypatch.setenv("ZEROSCOPE_WORDLIST", "none")
+    monkeypatch.setattr(lock, "lock_directory", lambda: locks)
+    monkeypatch.setattr(health, "COOLDOWN", 0)

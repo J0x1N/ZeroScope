@@ -134,13 +134,33 @@ checked, and the loopback lab was run with real `curl`, the TLS and greeting pro
 the private audit export and `verify_audit.py` (Nmap, Gobuster, dig and ldapsearch are not on the
 development machine; their paths are covered by test doubles and must be re-run on Kali).
 
+## Exhaustiveness and reliability review (2026-12-07)
+
+Requested after a default scan missed an open port 3000 on an authorized machine.
+
+- Done: `tcp-full` by default, in blocks with per-block timeout and import; health checks between
+  blocks; coverage (examined, pending, unreliable) recorded and shown; `-sV` on open ports after a
+  review of the `version` scripts; follow-ups driven by the identified service and tentative on
+  unrecognised ports; default web wordlist; Nmap ceilings; 5 Gobuster workers; stop on errors and
+  rate limiting; one execution per target; longer curl timeouts; presentation fixes (open ports
+  first, incomplete coverage box, history versus latest run, unique path count, page titles).
+- Behaviour changed on purpose: default traffic is much larger and a default scan takes minutes.
+  `--profile tcp-basic --no-wordlist` is close to the previous default.
+
 ## Pending
 
-- Review of `-sV` and NSE; UDP, SNMP, SMB share listing, NFS/RPC and virtual-host options remain
-  disabled or unimplemented (see [OSCP+ compliance](OSCP_COMPLIANCE.md#excluded-and-disabled)).
+- UDP: not scanned. Manual command and import are documented. Kali's launcher grants `nmap` the
+  raw-socket capability, so a small opt-in UDP profile is feasible there after its own review.
+- NSE script scans, SNMP, SMB share listing, NFS/RPC enumeration, virtual hosts and DNS zone
+  transfer remain disabled or unimplemented (see
+  [OSCP+ compliance](OSCP_COMPLIANCE.md#excluded-and-disabled)).
+- TLS on protocols that upgrade in-band (STARTTLS) and LDAPS rootDSE are not queried.
+- A paused scan cannot be resumed: rerun it; earlier results stay in the workspace.
+- Ceilings and stop thresholds were measured on local services only; real VPN paths may need a
+  lower `--max-rate`.
 - Low and informational items P-01 to P-12 of the [security audit](SECURITY_AUDIT.md#5-pending-low-and-informational-items).
-- Kali validation of phase 9 (real Nmap, Gobuster, dig, ldapsearch; POSIX-only tests; Python 3.14; terminal rendering).
-- Passive greeting on open ports outside the current list, and a wider default profile: both need a specific review first.
+- Validation on a real Kali machine (VPN, real targets with authorization, `ldapsearch` and `dig`
+  against real servers, terminal rendering).
 
 Further capabilities require explicit authorization and must account for the applicable rules.
 OSCP+ compliance and specific approval of ZeroScope remain unconfirmed.

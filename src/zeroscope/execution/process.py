@@ -66,6 +66,7 @@ def execute(
     event_id: str | None = None,
     details: dict | None = None,
     max_output: int | None = None,
+    watch: Callable[[bytes, bytes], bool] | None = None,
 ) -> Result:
     """Audit, run and retain the output of an argument vector built by a closed catalogue."""
     event_id = event_id or uuid.uuid4().hex
@@ -130,9 +131,15 @@ def execute(
             ),
             max_output,
         )
-        stdout, stderr = process.communicate(timeout=timeout)
+        if watch is None:
+            stdout, stderr = process.communicate(timeout=timeout)
+        else:
+            stdout, stderr = process.communicate(timeout=timeout, watch=watch)
         stdout, stderr, code = _bytes(stdout), _bytes(stderr), process.returncode
-        if process.overflow:
+        if process.stopped:
+            status = "stopped"
+            failure = f"{tool} was stopped early: {getattr(watch, 'reason', None) or 'requested'}."
+        elif process.overflow:
             status = "failed"
             failure = (
                 f"{tool} output exceeded {process.limit} bytes; the process was stopped "

@@ -383,9 +383,15 @@ def comparison_groups(data: Snapshot) -> Iterable[tuple]:
             imports = grouped(rows, ("import_id",))
             if len(imports) < 2:
                 continue
+            # A port-table name replaced by a probed one is not a change on the target.
             signatures = {
                 import_key[0]: {
-                    field: {canonical(r[field]) for r in values if r[field] not in (None, "")}
+                    field: {
+                        canonical(r[field])
+                        for r in values
+                        if r[field] not in (None, "")
+                        and not (field == "service" and r.get("port_based_label"))
+                    }
                     for field in value_fields
                 }
                 for import_key, values in imports.items()

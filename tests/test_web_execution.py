@@ -111,6 +111,8 @@ def test_unified_flow_preserves_scope_evidence_and_results(tmp_path, monkeypatch
         [
             "scan",
             "192.0.2.10",
+            "--profile",
+            "tcp-basic",
             "--web-url",
             "http://192.0.2.10",
             "--wordlist",
@@ -133,7 +135,7 @@ def test_unified_flow_preserves_scope_evidence_and_results(tmp_path, monkeypatch
     nmap_event = next(
         e for e in events if e.get("tool") == "nmap" and e.get("operation") == "tcp-basic"
     )
-    assert nmap_event["arguments"][nmap_event["arguments"].index("--max-parallelism") + 1] == "8"
+    assert nmap_event["arguments"][nmap_event["arguments"].index("--max-parallelism") + 1] == "32"
     assert (
         "--location" not in curl_event["arguments"]
         and "--follow-redirect" not in gobuster_event["arguments"]
@@ -164,6 +166,8 @@ def test_partial_results_survive_tool_failure(tmp_path, monkeypatch):
         [
             "scan",
             "192.0.2.10",
+            "--profile",
+            "tcp-basic",
             "--web-url",
             "http://192.0.2.10",
             "--wordlist",
@@ -180,7 +184,17 @@ def test_nmap_failure_does_not_block_explicit_web_operation(tmp_path, monkeypatc
     root = init_workspace(tmp_path / "work")
     fake_tools(monkeypatch, fail_nmap=True)
     result = CliRunner().invoke(
-        app, ["scan", "192.0.2.10", "--web-url", "http://192.0.2.10", "-w", str(root)]
+        app,
+        [
+            "scan",
+            "192.0.2.10",
+            "--profile",
+            "tcp-basic",
+            "--web-url",
+            "http://192.0.2.10",
+            "-w",
+            str(root),
+        ],
     )
     assert result.exit_code == 1 and "Nmap failed" in result.output
     assert original_evidence(root, 1) == HEAD
@@ -216,7 +230,17 @@ def test_web_timeout_retains_partial_output(tmp_path, monkeypatch):
 def test_scope_rejection_precedes_all_execution(tmp_path):
     root = init_workspace(tmp_path / "work")
     result = CliRunner().invoke(
-        app, ["scan", "192.0.2.10", "--web-url", "http://192.0.2.11", "-w", str(root)]
+        app,
+        [
+            "scan",
+            "192.0.2.10",
+            "--profile",
+            "tcp-basic",
+            "--web-url",
+            "http://192.0.2.11",
+            "-w",
+            str(root),
+        ],
     )
     assert result.exit_code != 0 and not list((root / "evidence").iterdir())
 
@@ -345,6 +369,8 @@ def test_unified_scan_includes_tls_and_web(tmp_path, monkeypatch):
         [
             "scan",
             "192.0.2.10",
+            "--profile",
+            "tcp-basic",
             "--web-url",
             "http://192.0.2.10",
             "--tls-port",
@@ -369,6 +395,8 @@ def test_tls_failure_keeps_prior_scan_and_web_results(tmp_path, monkeypatch):
         [
             "scan",
             "192.0.2.10",
+            "--profile",
+            "tcp-basic",
             "--web-url",
             "http://192.0.2.10",
             "--tls-port",
@@ -385,7 +413,18 @@ def test_tls_scope_is_explicit_and_dry_run_makes_no_connection(tmp_path):
     root = init_workspace(tmp_path / "work")
     runner = CliRunner()
     result = runner.invoke(
-        app, ["scan", "192.0.2.10", "--tls-port", "443", "--dry-run", "-w", str(root)]
+        app,
+        [
+            "scan",
+            "192.0.2.10",
+            "--profile",
+            "tcp-basic",
+            "--tls-port",
+            "443",
+            "--dry-run",
+            "-w",
+            str(root),
+        ],
     )
     assert result.exit_code == 0 and "no tool executed" in result.output
     result = runner.invoke(app, ["tls", "example.test", "--port", "443", "-w", str(root)])

@@ -34,11 +34,13 @@ arguments. This is the complete catalogue; no command accepts free-form tool arg
 
 | Operation | Traffic |
 | --- | --- |
-| Nmap `tcp-basic`, `tcp-common`, `tcp-full` | TCP connect scan; no NSE, `-sV`, UDP or OS detection |
+| Nmap `tcp-full` (default), `tcp-common`, `tcp-basic` | TCP connect scan at no more than 500 probes/s and 32 outstanding (configurable); no NSE, UDP or OS detection |
+| Nmap service identification | `-sT -sV` on the open ports only, with the `version` category scripts that `-sV` runs ([review](#nmap-version-detection-review)); on by default except for `tcp-basic` and `--ports-only` |
 | curl | `HEAD /`, `GET /`, `GET /robots.txt`, `OPTIONS /`; no redirects |
-| Gobuster `dir` | `HEAD` or `GET` of the paths in a user-supplied wordlist, on the authorized origin only; 1–100 threads, optional delay |
+| Gobuster `dir` | `HEAD` or `GET` of the paths in a wordlist (dirb `common.txt` by default in `scan`), on the authorized origin only; 5 threads by default, optional delay |
 | Python TLS | one handshake; certificate not verified |
-| Greeting read | TCP connection; nothing sent |
+| Greeting read | TCP connection; nothing sent. Also on open ports whose service is not recognised, followed by the web queries if the server stays silent |
+| Health check | one TCP connection to up to three ports already found open; nothing sent |
 | SMB2 | one `NEGOTIATE`; no session, authentication or share access |
 | dig | reverse lookup of the target, optional `SOA`/`NS` of a user-supplied zone; no recursion or transfer |
 | ldapsearch | anonymous base-scope read of the rootDSE; fixed attributes |
@@ -47,8 +49,9 @@ The LDAP rootDSE read uses an anonymous bind. It returns server description attr
 directory entries; it is listed in the plan and can be omitted with `--skip ldap`. Review
 it against the current rules like every other operation.
 
-Path enumeration with a wordlist sends many requests. It runs only when a wordlist is supplied
-and is not vulnerability detection: results are stored without interpretation. HTTP and TLS
+Path enumeration with a wordlist sends many requests. `scan` uses dirb's `common.txt` when it is
+installed unless `--no-wordlist` or `ZEROSCOPE_WORDLIST=none` says otherwise; the plan shows the
+list before it runs. It is not vulnerability detection: results are stored without interpretation. HTTP and TLS
 certificate trust is not verified: the TLS handshake, curl `--insecure` and Gobuster
 `--no-tls-validation` read what the server presents, so a TLS result says nothing about whether the
 certificate is valid or belongs to the host. `GET`, `HEAD` and `OPTIONS` may still change state on
@@ -58,8 +61,9 @@ and `OPTIONS` are descriptive queries whose admissibility OffSec has not confirm
 `scan` (together with `GET /` and `GET /robots.txt`) and of `web --get`; `--skip web` omits the
 whole web follow-up, and `web` without `--get` sends only the `HEAD` query.
 
-Port-database names from Nmap without `-sV` are labels, not identified services, and previously
-recorded results are history, not the current state of the target.
+Port-database names from Nmap without `-sV` are labels, not identified services. What `-sV`
+reports is Nmap's conclusion from the answers, not a verified fact. Previously recorded results are
+history, not the current state of the target.
 
 ## Path enumeration versus path traversal
 
@@ -100,8 +104,9 @@ attack or test credentials, spoof or poison, generate payloads, or integrate AI 
 
 | Disabled | Reason |
 | --- | --- |
-| Nmap `-sV`, NSE | the selected script set is not reviewed (below) |
-| UDP scanning | needs privileges and separate review |
+| NSE script scans (`-sC`, `--script`) | Nmap documents that the default set includes intrusive scripts; no script is selected by ZeroScope |
+| `-sV` on ports 102, 1883, 8883 and 9100-9107 | see the version-detection review |
+| UDP scanning | not implemented or reviewed (slow, ambiguous results, raw-socket privileges); the overview prints the manual command |
 | SNMP queries | require a community string; supplying or guessing one is credential testing |
 | SMB shares, users, anonymous sessions | access to potentially sensitive data through a session |
 | FTP or other logins, including anonymous | authentication |
@@ -121,7 +126,7 @@ network behaviour.
   Gobuster, dig and ldapsearch argument vectors, the socket probes and the origin checks are the
   ones reviewed in phase 8. `summary` and `inventory` read the workspace and open no connection;
   `--dry-run` still runs nothing and creates nothing.
-- **`-sV` and NSE stay disabled.** Nothing in the new output depends on version detection. The
+- **`-sV` and NSE stayed disabled in this phase** (changed later; see the review below). The
   port table shows a product or version only when a banner or an imported probe states it, and it
   labels that value as declared. A port name from Nmap's table is shown as a label (`?`), not as
   an identification.
@@ -142,6 +147,29 @@ network behaviour.
 - Nothing here is approved or certified by OffSec, and the open points above this section
   (specific approval and AI-assisted development) are unchanged.
 
+## Exhaustive reconnaissance review
+
+A default of 16 ports missed an open service during real use, so this review **changed network
+behaviour** on purpose:
+
+| Change | Traffic | Safeguard |
+| --- | --- | --- |
+| `tcp-full` is the default | 65,535 connection attempts instead of 16 | rate and parallelism ceilings, blocks, health checks |
+| `-sV` after discovery | service probes and `version` scripts on open ports | port exclusions, 200-port limit, `--no-service-detection` |
+| Queries on unrecognised open ports | one greeting read, then HTTP/HTTPS if silent | at most 32 such ports |
+| Default web wordlist in `scan` | about 4,600 requests per web origin | 5 threads, stop on errors or rate limiting, `--no-wordlist` |
+| Longer request timeouts | none extra | 10 s connect, 30 s per request |
+
+On Kali, `/usr/bin/nmap` is a launcher that adds `--privileged` for ordinary users and the binary
+carries raw-socket capabilities. ZeroScope's commands remain TCP connect scans, but the audit
+records the arguments ZeroScope passed, not the ones the launcher adds.
+
+Scope did not change: one literal IP, no expansion from names, redirects or certificates, no
+exploitation, no credential testing, no vulnerability scanner, no AI, no free-form commands,
+complete audit and `--dry-run`. Being exhaustive about discovery is not automated exploitation,
+and nothing above interprets a result as a vulnerability. **Whether these defaults are admissible
+in an exam is the candidate's determination**; each one can be turned off.
+
 ## Documentation obligations
 
 Each tool or socket query records its start before running, then exact arguments, version, timing,
@@ -160,26 +188,28 @@ The [Nmap version-detection manual](https://nmap.org/book/man-version-detection.
 version. Even then, identification may be incomplete or incorrect. Without `-sV`, the service
 names in the current profiles are port-database labels, not confirmed service identities.
 
-[Nmap's NSE documentation](https://nmap.org/book/nse-vscan.html) states that `-sV` also selects
-applicable NSE `version` scripts automatically, even without `-sC`; these can exchange additional
-protocol messages. [Nmap's script documentation](https://nmap.org/book/nse-usage.html) describes
-`version` as exempt from the usual `safe`/`intrusive` categorization rule; individual scripts may
-have additional categories. Its output is blended with version
-detection rather than reliably identifying every script in ordinary results. Effects and scripts
-depend on the installed Nmap version, its data and the target. For example, Nmap documents that
-version probes can cause some printers to print data and excludes TCP 9100 from version detection
-by default. These are reasons to review the installed probes and scripts before enabling the option.
-`--version-light` changes probe intensity; it should not be treated as a switch that disables the
-NSE `version` category.
+[Nmap's NSE documentation](https://nmap.org/book/nse-vscan.html) states that `-sV` also runs the
+applicable NSE `version` scripts automatically, even without `-sC`; no documented option turns that
+off. [Nmap's script documentation](https://nmap.org/book/nse-usage.html) describes `version` as
+exempt from the usual `safe`/`intrusive` categorization, so the category alone does not restrict
+behaviour. `--version-intensity` and `--version-light` change which probes are sent, not whether
+the scripts run.
 
-Concrete upstream examples show why the category alone is insufficient to restrict behavior:
-[wdb-version](https://nmap.org/nsedoc/scripts/wdb-version.html) is categorized both `version`
-and `vuln`, while [iec61850-mms](https://nmap.org/nsedoc/scripts/iec61850-mms.html) is categorized
-both `version` and `intrusive`. These examples do not establish which scripts would run for a
-particular TCP target: selection depends on the installed version, target and script rules. They
-do show that `-sV` alone does not provide the requested reviewed component allowlist. The exact
-installed script database, scripts, libraries and probe data would need identification and review;
-their contents may differ from upstream. ZeroScope therefore does not enable active identification.
+**Review of the installed scripts** (read from the script database and script sources of Nmap
+7.94 on Windows, 46 scripts, and Nmap 7.991 on Kali, 48 scripts):
+
+| Finding | Decision |
+| --- | --- |
+| No `version` script is in the `exploit`, `brute`, `auth` or `dos` categories | `-sV` is enabled on open ports |
+| [iec61850-mms](https://nmap.org/nsedoc/scripts/iec61850-mms.html) (Kali) is also `intrusive` and targets TCP 102 | port 102 is never probed |
+| [wdb-version](https://nmap.org/nsedoc/scripts/wdb-version.html) is also `vuln`; it only targets UDP 17185 | cannot run: ZeroScope scans TCP only |
+| `mqtt-subscribe` subscribes to the broker and records the messages it receives (TCP 1883, 8883) | ports 1883 and 8883 are never probed |
+| Nmap warns that probes can make printers print, and excludes TCP 9100-9107 by default | ports 9100-9107 are never probed |
+
+ZeroScope compares the script names in the XML with the reviewed list and warns about any other,
+but only after that script has run; an updated or modified Nmap installation needs a new review.
+Version detection sends more than a connect scan and can disturb fragile services. Use
+`--no-service-detection` to keep the earlier behaviour.
 
 For externally collected Nmap XML, `table` and `probed` are values reported by the source, not a
 guarantee that the data is correct. The stored confidence is Nmap's scale, not a probability, and
@@ -187,13 +217,13 @@ the XML does not establish which specific probes or scripts produced a given res
 such XML does not execute its scripts. Do not infer vulnerabilities from versions or labels.
 
 The [OffSec exam guide](https://help.offsec.com/hc/en-us/articles/360040165632-OSCP-Exam-Guide)
-permits Nmap and its scripting engine while prohibiting automated exploitation tools, mass
-vulnerability scanners and prohibited features of otherwise allowed tools. The candidate must
-understand the functions and external utilities used. Version detection is not by itself a claim
-of exploitation, and general permission for NSE is not blanket approval of every script or use.
-The applicability of the rules to any proposed configuration requires review against the current
-guide. No approval of ZeroScope or clarification of prior AI-assisted development is inferred.
-`-sV` and NSE remain disabled in all ZeroScope execution profiles pending review.
+**could not be retrieved** for this review (HTTP 403). A third-party copy, undated and not
+authoritative ([mirror](https://github.com/verylazytech/OSCP-Resources/blob/main/Syllabus/OSCP-Exam-Guide.md)),
+lists Nmap among allowed tools and prohibits spoofing, commercial tools, automatic exploitation
+tools, mass vulnerability scanners, AI chatbots and features of other tools with similar functions.
+General permission for Nmap is not approval of every option, script or use of it. **Read the
+current official guide yourself** before relying on any default. No approval of ZeroScope and no
+clarification about AI-assisted development is inferred.
 
 Before any exam use, consult the current official exam rules and obtain the necessary
 confirmation from OffSec. Future features require separate authorization and review.

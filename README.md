@@ -3,8 +3,8 @@
 **Discover. Enumerate. Understand.**
 
 ZeroScope is a local-first tool for organizing and documenting security assessment work. One
-command inventories the TCP ports of a single explicitly authorized IP, offers a closed set of
-descriptive queries for the open ports, stores every output with its SHA-256 in a local SQLite
+command examines all 65,535 TCP ports of a single explicitly authorized IP, identifies the
+services on the open ones, runs a closed set of descriptive queries on them, stores every output with its SHA-256 in a local SQLite
 workspace, and records a private audit trail. It also imports previously collected Nmap XML,
 Gobuster text and HTTP responses. ZeroScope does not perform exploitation, automated vulnerability
 detection, credential attacks, or AI/API integration.
@@ -24,6 +24,8 @@ zeroscope scan 192.0.2.10 --wordlist ./paths.txt
 ```
 
 `192.0.2.10` is a documentation placeholder; use only an address you are authorized to assess.
+A default scan takes minutes rather than seconds: it puts quality of the result first and keeps
+the load on the target bounded (see [Load on the target](#load-on-the-target)).
 Running the command with a target **is** the authorization: `scan` shows the workspace, scope,
 dependencies and exact commands, then runs the configured flow without asking per tool or stage.
 Safety comes from technical validation (one literal IP, a closed operation catalogue, origin
@@ -103,7 +105,9 @@ zeroscope audit export --output ./audit-redacted.zip -w /path/to/workspace
 zeroscope audit export --private --output ./audit-private.zip -w /path/to/workspace
 zeroscope doctor -w /path/to/workspace
 zeroscope scan 192.0.2.10 --profile tcp-common -w /path/to/workspace
-zeroscope scan 192.0.2.10 --profile tcp-full --ports-only
+zeroscope scan 192.0.2.10 --ports-only
+zeroscope scan 192.0.2.10 --max-rate 200 --max-parallelism 16
+zeroscope scan 192.0.2.10 --no-service-detection --no-wordlist
 zeroscope scan 192.0.2.10 --skip ldap --skip greeting
 zeroscope scan 192.0.2.10 -v
 zeroscope summary -w /path/to/workspace
@@ -134,14 +138,19 @@ or DNS answers are recorded but never queried.
 2. **Preview.** Scope, profile, available tools, exact Nmap arguments, explicitly requested
    queries and the catalogue of possible follow-ups. The command itself is the authorization, which
    is recorded in the audit log together with the displayed plan.
-3. **Port inventory** with the selected Nmap profile, imported automatically.
-4. **Follow-up selection** from ports Nmap reported `open`, shown with their exact arguments and
-   recorded as part of the authorization. There is no second question; use `--ports-only` or
-   `--skip KIND` to leave queries out.
-5. **Queries**, one at a time; each result is imported and a failure does not discard earlier ones.
-6. **Analysis and overview.** The same deterministic analysis as `analyze`, then the overview
-   described under [Terminal output](#terminal-output). A run summary (profile, outcome, duration
-   and every step with its status) is added to the audit log.
+3. **Port discovery** with the selected Nmap profile, `tcp-full` unless you choose another.
+4. **Service identification** (`nmap -sV`) on the ports found open, and only on them.
+5. **Follow-up selection** from the open ports, shown with their exact arguments and recorded as
+   part of the authorization. There is no second question; use `--ports-only` or `--skip KIND` to
+   leave queries out.
+6. **Queries**, one at a time; each result is imported and a failure does not discard earlier ones.
+7. **Analysis and overview.** The same deterministic analysis as `analyze`, then the overview
+   described under [Terminal output](#terminal-output). A run summary (profile, outcome, duration,
+   which ports were examined and every step with its status) is added to the audit log.
+
+When service identification recognised the protocol that answered, **that** decides the follow-up,
+whatever the port number: SSH on 2222 gets a greeting read, HTTP on 3000 or 61234 gets web
+queries. Otherwise the usual meaning of the port number does:
 
 | Open TCP port (or equivalent port label) | Follow-up |
 | --- | --- |
@@ -152,61 +161,104 @@ or DNS answers are recorded but never queried.
 | 389, 3268 | `ldap` |
 | 53 | `dns` |
 
-At most 8 ports per follow-up kind are selected; the rest are listed for explicit execution.
-`--ports-only` disables follow-ups and `--skip KIND` omits one kind. The default `tcp-basic`
-profile does not include port 389 and several others above; use `tcp-common` or `tcp-full`, or
-the individual commands. `--web-url` (with optional `--get` and `--wordlist`) and `--tls-port`
+An open port that matches neither is still looked at (except with `tcp-basic`): a passive greeting
+read and, only if the server does not speak first, HTTP and then HTTPS. Silence there is recorded
+as "no response", not as a failure. Where HTTPS answers on a port without a TLS step, one
+handshake is added to record the certificate.
+
+At most 32 ports per follow-up kind are selected (and 32 unrecognised ports); the rest are listed
+for explicit execution. `--web-url` (with optional `--get` and `--wordlist`) and `--tls-port`
 add explicit queries that run even if the port inventory does not select them; a `--wordlist`
-given with `--web-url` applies only to that origin. `--create-workspace` is accepted for
-compatibility but no longer needed.
+given with `--web-url` applies only to that origin, and the other origins use the default list.
+`--create-workspace` is accepted for compatibility but no longer needed.
 
 | Exit code | Meaning |
 | --- | --- |
 | 0 | Finished; includes skipped optional tools |
-| 1 | A step failed or returned partial results; completed results are retained |
+| 1 | A step failed or returned partial results, or ports could not be examined; completed results are retained |
 | 3 | The operation ran but its audit completion could not be recorded |
 | 130 | Interrupted; completed results are retained |
 
 ### Nmap profiles
 
-All profiles use `-n -Pn --disable-arp-ping -sT --max-parallelism 8` and XML output (plus `-6`
-for IPv6): TCP connect scanning without NSE, UDP, OS detection or active version probing.
+All profiles use `-n -Pn --disable-arp-ping -sT --max-parallelism 32 --max-rate 500` and XML output
+(plus `-6` for IPv6): a TCP connect scan with no NSE, UDP or OS detection.
 
-| Profile | Fixed port selection | Timeout |
+| Profile | Port selection | Timeout |
 | --- | --- | --- |
-| `tcp-basic` (default) | `-p 21,22,25,53,80,110,139,143,443,445,3306,3389,5432,5900,8080,8443` | 300 s |
+| `tcp-full` (default) | all of `1-65535`, in 8 consecutive blocks of 8,192 | 7,200 s per block |
 | `tcp-common` | `--top-ports 1000` | 1,800 s |
-| `tcp-full` | `-p 1-65535` | 7,200 s |
+| `tcp-basic` | `-p 21,22,25,53,80,110,139,143,443,445,3306,3389,5432,5900,8080,8443` | 300 s |
+
+**A port that was not examined is never reported as closed.** `tcp-basic` and `tcp-common` are
+quick looks: every port outside them stays unknown, and the overview says so. In a full scan each
+finished block is imported at once, and its XML must name exactly the ports requested. If a block
+times out or fails, its ports are listed as not examined and the next block still runs; two failed
+blocks in a row stop the scan. Ctrl+C keeps the finished blocks. When Nmap reports that it stopped
+retransmitting, the run is flagged because ports it calls filtered may be open.
+
+**A firewalled target is much slower.** In the local lab a full scan of an answering host took a
+little over 2 minutes. With a firewall silently dropping every other port, the first block took
+56 s and the second 17 min, so a complete run would take well over an hour. For early results run
+`--profile tcp-common` first and the full scan afterwards: both go to the same workspace.
+
+Between blocks ZeroScope opens one TCP connection to a port that was open. If none of up to three
+answers, it waits 30 s and tries once more: if the target answers again, that block is examined
+again; if not, the scan stops, the block is marked unreliable and no follow-up runs.
 
 `tcp-common` uses the installed Nmap `nmap-services` frequency data; its exact list can vary with
-that data and is recorded in Nmap's XML `scaninfo`. ZeroScope checks that the XML describes 1,000
-distinct TCP ports and that each reported port belongs to that list. The data file itself is not
-archived, so the scan is not guaranteed to be reproducible with a different Nmap installation.
-For `tcp-full`, the XML scaninfo must cover all 65,535 TCP ports before it can be imported.
-Larger profiles generate more connections and can reach their timeouts on slow networks. Elapsed
-time and completion status are shown without estimating percentages. Multicast, unspecified and
-IPv4 limited-broadcast addresses are rejected. ZeroScope cannot infer whether an address is a
-directed broadcast on the operator's network; verify the target and scope.
+that data and is recorded in Nmap's XML `scaninfo`. The data file itself is not archived, so the
+scan is not guaranteed to be reproducible with a different Nmap installation. Elapsed time and the
+ports done are shown without estimating percentages. Multicast, unspecified and IPv4
+limited-broadcast addresses are rejected. ZeroScope cannot infer whether an address is a directed
+broadcast on the operator's network; verify the target and scope.
 
-Nmap service names in these profiles are port-based labels, not verified services or versions.
-Newly executed scans mark that provenance in stored views, findings and reports. Older imports
-without provenance markers cannot be classified retrospectively; inspect their original evidence
-and Nmap options before treating a service name as verified.
+### Service identification
 
-New imports also retain Nmap XML's `service` method (`table` or `probed`) and confidence when
-present. Views and reports describe `probed` as a claim reported by the imported XML, not an
-independent verification; missing products or versions remain incomplete. The 0–10 confidence
-is Nmap's reported scale, not a probability. `import-info ID` verifies the original evidence hash
-and shows Nmap version and command text reported in the XML. That text is not necessarily a
-recoverable exact argument vector and may contain sensitive data. Previously imported evidence is
-unchanged; imports without recorded metadata remain of unknown origin. The XML does not reliably
-identify which individual probe or NSE script supplied a result.
+Finding a port open and knowing what listens there are different things. Discovery alone only has
+the name Nmap's table gives a port number (port 3000 is `ppp` there). After discovery, ZeroScope
+runs `nmap -sT -sV` against the open ports, with Nmap's default version intensity. It is on by
+default with `tcp-full` and `tcp-common`; turn it off with `--no-service-detection`.
 
-There is **no active service/version identification profile**. `-sV` remains disabled because it
-automatically selects installed NSE `version` scripts, whose behavior and provenance cannot be
-restricted or verified solely by the `-sV` option. See the
-[OSCP+ review](docs/OSCP_COMPLIANCE.md#nmap-version-detection-review). Version results collected
-outside ZeroScope can still be imported with `import nmap`.
+**`-sV` also runs the NSE scripts of Nmap's `version` category**, and Nmap offers no switch to
+prevent it. `-sC` and `--script` are never used. The scripts of Nmap 7.94 and 7.991 were reviewed
+([OSCP+ review](docs/OSCP_COMPLIANCE.md#nmap-version-detection-review)); as a result these open
+ports are never given to `-sV`: 102 (the only script marked intrusive), 1883 and 8883 (the script
+subscribes to the MQTT broker and reads messages) and 9100-9107 (printers print what they
+receive). ZeroScope warns if your Nmap ran a version script that was not reviewed. At most 200
+ports are queried. Names marked `probed` are what Nmap concluded from the answers, not proof.
+
+New imports retain Nmap XML's `service` method (`table` or `probed`) and confidence when present.
+Views and reports describe `probed` as a claim reported by the XML, not an independent
+verification. The 0–10 confidence is Nmap's reported scale, not a probability. `import-info ID`
+verifies the original evidence hash and shows Nmap version and command text reported in the XML.
+Version results collected outside ZeroScope can still be imported with `import nmap`.
+
+### Load on the target
+
+| Activity | Limit |
+| --- | --- |
+| Port discovery | Nmap's adaptive timing, capped at 500 probes/s and 32 probes awaiting an answer. No minimum rate and no timing template |
+| Version detection | open ports only, same ceilings |
+| `curl` | one request at a time; 10 s to connect, 30 s per request |
+| Gobuster | 5 workers (`--threads`), 10 s per request |
+| Sockets, TLS, `dig`, `ldapsearch` | one query at a time |
+| Between tools | strictly sequential; one ZeroScope execution per workspace **and per target address** |
+
+The ceilings only lower what Nmap would do: it still slows down and retransmits by itself when the
+path needs it. Change them with `--max-rate` (1–5,000) and `--max-parallelism` (1–256); on a slow
+or fragile target lower them, and expect a longer scan.
+
+ZeroScope backs off when the target says it is struggling:
+
+- Gobuster is stopped when, within 30 s, there are 25 failed requests, 10 answers with HTTP 429 or
+  25 with HTTP 503. What it found is imported and the step is marked partial.
+- After a response with HTTP 429, or 503 with `Retry-After`, nothing more is sent to that origin
+  in the run.
+- After three follow-ups in a row without any answer the target is checked, and the remaining ones
+  are not run if it stays silent.
+
+These are safeguards, not a guarantee that a target cannot be disturbed.
 
 ## Web enumeration
 
@@ -224,17 +276,23 @@ which one actually answers (the expected scheme is tried first).
 | options | `OPTIONS /` | `scan` follow-up, or `--get` |
 
 `curl` ignores its configuration file and proxies, never follows redirects, allows only HTTP and
-HTTPS, limits connections to 5 s, requests to 20 s and bodies to 2 MiB. Every status code is
+HTTPS, limits connections to 10 s, requests to 30 s and bodies to 2 MiB. Every status code is
 recorded as received, including 401, 403 and 501. **HTTPS certificates are not verified**
 (`--insecure`, `--no-tls-validation`): certificates rarely match a literal IP, so no trust is
 claimed.
 
-`--wordlist` runs Gobuster directory enumeration:
+`scan` enumerates paths on every origin that answers HTTP, with **dirb's `common.txt`** when it is
+installed (about 4,600 entries; Kali ships it). `ZEROSCOPE_WORDLIST` names a different default
+list, `ZEROSCOPE_WORDLIST=none` or `--no-wordlist` turns enumeration off, and `--wordlist` chooses
+a list for one run. `doctor` and the plan show which one applies. The `web` command enumerates only
+when you give `--wordlist`.
+
+Gobuster directory enumeration:
 
 | Setting | Default | Limits |
 | --- | --- | --- |
 | `--gobuster-method` | `HEAD` | `HEAD` or `GET` |
-| `--threads` | 10 (Gobuster's default; 10 s per request) | 1–100 |
+| `--threads` | 5 (Gobuster's own default is 10); 10 s per request | 1–100 |
 | `--delay` | 0 ms | 0–10,000 ms between requests of each worker |
 | `--extensions` | none | up to 5 |
 | `--exclude-status` | only 404 hidden | up to 20 extra codes |
@@ -296,13 +354,23 @@ cookies or other sensitive data, which are retained unredacted in the workspace.
 `ldapsearch` runs with `LDAPNOINIT=1` and `dig` with `-r`, so local client configuration cannot
 widen a query. Nothing here reads directory entries, files or shares.
 
-**Deliberately disabled:** Nmap `-sV` and NSE (unreviewed script set); UDP scanning (needs
-privileges and its own review); SNMP queries (require community strings, which amounts to trying
-credentials); SMB share and user listing and anonymous sessions (access to potentially sensitive
-data); FTP and any other login, including anonymous (authentication); DNS zone transfers (bulk
-data retrieval); NFS export listing and RPC enumeration (not yet reviewed; `rpcinfo` also offers
-no version query to record). Run such checks manually if the rules allow them, document them, and
-import the supported outputs.
+**UDP is not scanned.** ZeroScope has no UDP profile: UDP scanning is slow, often cannot tell an
+open port from a filtered one, and needs raw-socket privileges that ZeroScope does not ask for.
+Services such as SNMP, TFTP, DNS over UDP or IKE are therefore **not** covered; the overview says
+so and prints the command to run yourself and import (Kali's `nmap` launcher may not even need
+`sudo`):
+
+```sh
+sudo nmap -sU --top-ports 100 -oX udp.xml 192.0.2.10
+zeroscope import nmap udp.xml -w /path/to/workspace
+```
+
+**Deliberately disabled:** NSE script scans (`-sC`, `--script`); SNMP queries (require community
+strings, which amounts to trying credentials); SMB share and user listing and anonymous sessions
+(access to potentially sensitive data); FTP and any other login, including anonymous
+(authentication); DNS zone transfers (bulk data retrieval); NFS export listing and RPC enumeration
+beyond what the `version` scripts report (not yet reviewed). Run such checks manually if the rules
+allow them, document them, and import the supported outputs.
 
 ## Terminal output
 
@@ -312,30 +380,33 @@ import the supported outputs.
 ZEROSCOPE  Discover. Enumerate. Understand.                    v0.1.0 · ● running
 ───────────────────────────────────────────────────────────────────────────────
 Target     192.0.2.10  one literal IP; no other address is contacted
-Profile    tcp-basic · 16 selected TCP ports · timeout 300s
-Tools      nmap ✔ · curl ✔ · gobuster ○ missing · dig ✔ · ldapsearch ○ missing
-Plan       Nmap TCP connect inventory; no -sV, no NSE: service names stay port labels
+Profile    tcp-full · all 65,535 TCP ports (1-65535) · timeout 7200s for each of 8 blocks
+Load       nmap at most 500 probes/s and 32 waiting for an answer; one tool at a time
+Plan       Nmap TCP connect inventory, then -sV on the open ports
            Then, on open ports only: web, tls, greeting, smb, ldap, dns
 Running: this command is the authorization for the plan above.
-✔ nmap tcp-basic  Nmap status: completed; elapsed 0.1s; import #1
-[1/3] web tcp/80
-  ✔ curl HEAD http://192.0.2.10/  HTTP/1.1 200 OK; import #2  0.1s
-[2/3] greeting tcp/22
-  ✔ greeting tcp/22  SSH-2.0-Lab; import #6  0.1s
+✔ ports 1-8192  2 open, 8190 closed; 8192 of 65535 examined; import #1  17.2s
+…
+✔ nmap tcp-full  Nmap status: completed; elapsed 2m 14s; imports #1, #2, …
+✔ nmap service-detection  2 of 2 services identified; import #9
+  tcp/2222  ssh OpenSSH 9.6p1
+  tcp/3000  http Node.js Express framework
+[1/2] web tcp/3000
 ```
 
-The address is a documentation placeholder and the output above comes from test doubles.
+The example is abbreviated and illustrative: the address is a documentation placeholder.
 The final overview has fixed sections, in the order a person reads them:
 
 | Section | What it shows |
 | --- | --- |
-| Header, target panel | Name, slogan, version and run state; target, workspace, profile, run time and how the scope was authorized |
-| Cards | Open ports, ports not open, services (confirmed or label only), web paths, highlights to review, evidence |
-| Key highlights | The most useful observations first, each with why it matters and where it came from |
-| Ports and services | `PORT STATE SERVICE PRODUCT VERSION SOURCE` for open ports; closed and filtered ports are only counted |
-| Web enumeration | Per origin: declared server, title, technologies, `robots.txt`, methods and a table of paths with status, size, redirect and source; identical answers are grouped |
-| Other protocols | Greetings, TLS certificates (descriptive only) and SMB2/LDAP/DNS values, only when data exist |
-| Enumeration coverage | Every step as completed, partial, failed, skipped, interrupted or not run, with the reason, and what the profile did not cover |
+| Header, target panel | Name, slogan, version and run state; target, **every open port**, workspace, profile, run time and how the scope was authorized |
+| Incomplete coverage | Only when there is something not to assume: ports not examined or unreliable, failed or partial steps, an interrupted run |
+| Cards | Open ports, ports not open or not examined, services (confirmed or label only), distinct web paths, highlights to review, evidence |
+| Ports and services | `PORT STATE SERVICE PRODUCT VERSION SOURCE` for open ports; closed and filtered ports are only counted. `open (earlier)` marks a port the latest run did not examine again |
+| Key highlights | The most useful observations first, each with where it came from; what the port table already says appears with `--all` |
+| Web enumeration | Per origin: declared server, title (only from a page served with 2xx), technologies, `robots.txt`, methods and a table of paths with status, size, redirect and source; identical answers are grouped |
+| Other protocols | Greetings, TLS certificates (descriptive only), SMB2/LDAP/DNS values and Nmap script output, only when data exist |
+| Enumeration coverage | Every step as completed, partial, failed, skipped, interrupted or not run, with the reason; steps of older runs are marked |
 | Evidence and audit | Imports verified by SHA-256 (short references only), audit records and the commands to export the report and the audit |
 
 How to read it:
@@ -343,8 +414,8 @@ How to read it:
 - Every value says where it came from. **Confirmed** means a ZeroScope query or an imported Nmap
   probe identified the protocol. **Declared** values are what a server says about itself (a banner,
   a `Server` header, a certificate); they can be wrong and are never verified. A **port label** is
-  only the name Nmap's table gives a port number (`-sV` and NSE are not used), shown in grey with
-  a `?`. Older results are marked historical.
+  only the name Nmap's table gives a port number, shown in grey with a `?` (version detection was
+  off, failed or could not tell). Older results are marked historical.
 - Highlights are an *ordering of attention*, not severity: ZeroScope does not classify an
   observation as a vulnerability and does not compute scores or confidence levels. The order is
   fixed and listed in [Architecture](docs/ARCHITECTURE.md).
@@ -381,7 +452,8 @@ partial output after a timeout or Ctrl+C. Each tool's output is capped (curl abo
 dig and ldapsearch 8 MiB, others 50 MiB); a runaway response stops the child, is marked `failed`
 and its truncated bytes are kept. Failed, incomplete or out-of-scope results are retained as
 evidence but not imported. Output identical to an earlier import is kept as new evidence and
-linked to that import. Only one network execution per workspace runs at a time. The explicit
+linked to that import. Only one network execution per workspace and per target address runs at a
+time (the lock files live in `~/zeroscope/.locks`, or under `$ZEROSCOPE_HOME`). The explicit
 command that authorizes each plan is recorded with the plan.
 
 The audit log is read tolerantly: a damaged line is reported as `malformed-audit-line` and never
@@ -397,20 +469,22 @@ the analysis automatically; run `analyze` after manual imports.
 
 ## Lab test
 
-From a copy of the repository, with ZeroScope installed, on a machine where ports 8080, 8443 and
-2121 are free:
+From a copy of the repository, with ZeroScope installed, on a machine where ports 2121, 2222,
+3000, 8010-8012, 8080, 8443 and 61234 are free:
 
 ```sh
 bash scripts/lab/run-lab-test.sh
 ```
 
-It starts fictional HTTP, HTTPS and greeting services on `127.0.0.1` only, checks that dry-run
-creates nothing, runs the integrated scan with Gobuster, a Gobuster `GET` run, a greeting read,
-the report and the private audit export, and verifies the archive hashes and records. It asks
-no questions; read the printed plans. It needs `nmap`, `curl`, `gobuster`, `openssl` and `python3`. Other
-services already listening on `127.0.0.1` are also queried. Without Nmap and Gobuster (for
-example on Windows) `scripts/lab/services.py` can still be used with `zeroscope web`, `tls` and
-`banner`, followed by `summary`, `report export`, `audit export` and `scripts/lab/verify_audit.py`.
+It starts fictional services on `127.0.0.1` only and takes several minutes, because it runs real
+full scans. It checks that dry-run creates nothing; that the default scan finds the services on
+usual and unusual ports; Gobuster runs, a greeting read, the report and the private audit export
+with its hashes; and the behaviour against a slow server, a rate limiting one, one that never
+answers and a Ctrl+C in the middle of a scan. It asks no questions; read the printed plans. It
+needs `nmap`, `curl`, `gobuster`, `openssl` and `python3`. Other services already listening on
+`127.0.0.1` are also queried. Without Nmap and Gobuster (for example on Windows)
+`scripts/lab/services.py` can still be used with `zeroscope web`, `tls` and `banner`, followed by
+`summary`, `report export`, `audit export` and `scripts/lab/verify_audit.py`.
 
 `python scripts/benchmark.py` measures the local data paths (wordlists, parsing, storage, analysis,
 reports and audit export) on synthetic fictional data. It sends no traffic.

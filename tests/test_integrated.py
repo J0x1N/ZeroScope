@@ -226,6 +226,17 @@ def fake_sockets(monkeypatch, responses):
 
 
 def invoke(args, **kwargs):
+    """Run the CLI. These flows were written for the 16-port profile without version detection.
+
+    ``scan`` now defaults to all 65,535 ports followed by ``nmap -sV`` (covered in
+    test_exhaustive_scan.py), so a scan here that does not choose keeps the old pair.
+    """
+    args = list(args)
+    if args[:1] == ["scan"]:
+        if "--profile" not in args:
+            args += ["--profile", "tcp-basic"]
+        if "--service-detection" not in args and "--no-service-detection" not in args:
+            args.append("--no-service-detection")
     return CliRunner().invoke(app, args, **kwargs)
 
 
@@ -447,7 +458,7 @@ def test_selection_uses_only_open_ports_and_limits_activity():
         ports, skip=frozenset({"greeting"}), covered=frozenset({("web", 80), ("tls", 443)})
     )
     assert [(step.kind, step.port) for step in steps] == [("web", 443)]
-    many = [(number, "http") for number in range(1000, 1030)]
+    many = [(number, "http") for number in range(1000, 1054)]
     steps, omitted = selection.select(many)
     assert len(steps) == selection.MAX_PER_KIND and len(omitted) == 22
 
@@ -685,9 +696,11 @@ def test_https_is_identified_by_response(tmp_path, monkeypatch):
             return b"", b"curl: (52) Empty reply from server\n"
 
     calls = fake_tools(monkeypatch, nmap_xml([(8080, "http-proxy")]), behaviour=only_tls)
+    fake_sockets(monkeypatch, {8080: b""})  # HTTPS on an unusual port also gets a TLS handshake
     result = invoke(["scan", TARGET, "-w", str(root)])
     assert result.exit_code == 0, (result.output, result.exception)
     assert "answered as HTTPS" in result.output
+    assert any(e.get("operation") == "tls-handshake" for e in read_events(root))
     urls = [call[0][-1] for call in calls if Path(call[0][0]).stem == "curl" and "--" in call[0]]
     assert urls[0] == f"http://{TARGET}:8080"
     assert all(url.startswith(f"https://{TARGET}:8080") for url in urls[1:])

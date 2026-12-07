@@ -24,6 +24,7 @@ from zeroscope.ui.terminal import safe
 MAX_WIDTH = 118
 NARROW = 64  # below this tables become stacked lines
 HIGHLIGHTS_SHOWN = 10
+OPEN_PORTS_LISTED = 24
 WEB_ROWS_SHOWN = 12
 
 UNICODE = {"ok": "✔", "fail": "✖", "warn": "▲", "dot": "●", "sep": "·", "arrow": "→", "skip": "○"}
@@ -163,13 +164,55 @@ def _run_text(look: Look, data: Overview) -> Text:
     )
 
 
+def _open_list(look: Look, data: Overview) -> Text | None:
+    """Every open port at a glance, before anything else."""
+    rows = data.open_ports
+    if not rows:
+        return None if data.stats.import_id is None else Text("none recorded", style="dim")
+    line = Text()
+    for index, row in enumerate(rows[:OPEN_PORTS_LISTED]):
+        if index:
+            line.append(f" {look.g['sep']} ", style="dim")
+        port = f"{row.number}" + ("" if row.protocol == "tcp" else f"/{row.protocol}")
+        line.append(port, style="bold green")
+        if row.service:
+            name = look.fit(row.service) + ("" if row.confirmed else "?")
+            line.append(" " + name, style="" if row.confirmed else "dim")
+    if len(rows) > OPEN_PORTS_LISTED:
+        line.append(f"  +{len(rows) - OPEN_PORTS_LISTED} more below", style="dim")
+    return line
+
+
+def warnings_panel(look: Look, data: Overview) -> None:
+    if not data.warnings:
+        return
+    grid = Table.grid(padding=(0, 1))
+    grid.add_column(no_wrap=True, width=1)
+    grid.add_column(ratio=1, overflow="fold")
+    for text in data.warnings:
+        grid.add_row(Text(look.g["warn"], style="yellow"), Text(look.fit(text)))
+    look.out(
+        Panel(
+            grid,
+            title=Text("INCOMPLETE COVERAGE", style="bold yellow"),
+            title_align="left",
+            box=box.ROUNDED,
+            border_style="yellow",
+            padding=(0, 1),
+            expand=True,
+        )
+    )
+
+
 def target_panel(look: Look, data: Overview) -> None:
     g = look.g
     run, stats = data.run, data.stats
     profile = run.profile or stats.profile
     covered = f" {g['sep']} {stats.scanned} TCP ports" if stats.scanned else ""
+    opened = _open_list(look, data)
     rows = [
         ("Target", Text(look.fit(data.target), style="bold")),
+        *([("Open", opened)] if opened is not None else []),
         ("Workspace", Text(look.fit(shorten(data.workspace)))),
         ("Profile", Text(look.fit((profile or "imports only") + covered))),
         ("Run", _run_text(look, data)),
@@ -194,19 +237,21 @@ def _card(label: str, value: str, sub: str, style: str) -> Panel:
 
 def cards(look: Look, data: Overview, total: int) -> None:
     stats, ev = data.stats, data.evidence
-    paths = sum(len(o.rows) + sum(c for *_, c in o.same_response) for o in data.web)
+    paths = sum(origin.unique_paths for origin in data.web)
     scanned = "latest scan"
     if stats.scanned:
         scanned = f"of {stats.scanned}" + (" scanned" if look.width >= 110 else "")
+    earlier = sum(row.earlier for row in data.open_ports)
+    if earlier:
+        scanned = f"{earlier} from earlier"
+    not_open = f"{stats.filtered} filtered"
+    if stats.other:
+        not_open += f" {look.g['sep']} {stats.other} other"
+    if stats.not_examined:
+        not_open += f"\n{stats.not_examined} unexamined"
     items = [
         _card("Open ports", str(stats.open or len(data.open_ports)), scanned, "green"),
-        _card(
-            "Not open",
-            f"{stats.closed} closed",
-            f"{stats.filtered} filtered"
-            + (f" {look.g['sep']} {stats.other} other" if stats.other else ""),
-            "white",
-        ),
+        _card("Not open", f"{stats.closed} closed", not_open, "white"),
         _card(
             "Services",
             f"{data.confirmed} confirmed",
@@ -214,7 +259,10 @@ def cards(look: Look, data: Overview, total: int) -> None:
             "green" if data.confirmed else "white",
         ),
         _card(
-            "Web", f"{paths} paths", plural(len(data.web), "origin"), "cyan" if paths else "white"
+            "Web",
+            plural(paths, "path"),
+            plural(len(data.web), "origin"),
+            "cyan" if paths else "white",
         ),
         _card(
             "Highlights",
@@ -254,20 +302,27 @@ def highlights(look: Look, data: Overview, show_all: bool) -> None:
     if not items:
         look.out(Text("Nothing stands out in the recorded data.", style="dim"))
         return
-    shown = items if show_all else items[:HIGHLIGHTS_SHOWN]
+    # What the port table already says is repeated here only with --all.
+    shown = items if show_all else [i for i in items if not i.in_port_table][:HIGHLIGHTS_SHOWN]
     wide = look.width >= 96
     grid = Table.grid(padding=(0, 1), expand=True)
     grid.add_column(no_wrap=True, width=1)
     grid.add_column(ratio=1, overflow="fold")
     if wide:
-        longest = max(len(look.fit(item.source)) for item in shown)
+        longest = max((len(look.fit(item.source)) for item in shown), default=1)
         # Folded, never cut: a source that does not fit continues on the next line.
         grid.add_column(justify="right", overflow="fold", width=min(longest, 40))
+    explained: set[str] = set()
     for item in shown:
         body = Text(look.fit(item.title))
-        body.append("\n")
-        why = item.why if wide else f"{item.why} {look.g['sep']} {item.source}"
-        body.append_text(Text(look.fit(why), style="dim"))
+        # The same explanation is given once, under the first item it applies to.
+        why = "" if item.why in explained else item.why
+        explained.add(item.why)
+        if not wide:
+            why = f" {look.g['sep']} ".join(part for part in (why, item.source) if part)
+        if why:
+            body.append("\n")
+            body.append_text(Text(look.fit(why), style="dim"))
         cells = [_marker(look, item), body]
         if wide:
             cells.append(Text(look.fit(item.source), style="dim"))
@@ -287,6 +342,8 @@ def _service_text(row: PortRow) -> Text:
 def _state_text(row: PortRow) -> Text:
     if row.stale_by:
         return Text("open*", style="yellow")
+    if row.earlier:
+        return Text("open (earlier)", style="yellow")
     return Text(row.state, style="green" if row.state == "open" else "dim")
 
 
@@ -353,6 +410,10 @@ def inventory(look: Look, data: Overview, show_all: bool = False) -> None:
                 + f" {g['sep']} all ports: zeroscope inventory",
                 style="dim",
             )
+        )
+    if not show_all and stats.not_examined:
+        look.out(
+            Text(f"Not examined by the latest run: {stats.not_examined} TCP ports", style="yellow")
         )
     for note in data.footnotes:
         look.out(Text(look.fit("* " + note), style="yellow"))
@@ -469,9 +530,12 @@ def coverage(look: Look, data: Overview) -> None:
     grid.add_column(ratio=2, overflow="fold")
     for row in data.coverage:
         style = STATUS_STYLE.get(row.status, "dim")
+        step = Text(look.fit(row.step))
+        if row.earlier:
+            step.append("  (earlier run)", style="dim")
         grid.add_row(
             Text(marks.get(row.status, g["skip"]), style=style),
-            Text(look.fit(row.step)),
+            step,
             Text(
                 look.fit(f"{row.status}" + (f": {row.detail}" if row.detail else "")), style=style
             ),
@@ -511,6 +575,12 @@ def evidence(look: Look, data: Overview) -> None:
         ("Audit", f"zeroscope audit export --private --output audit.zip -w {quoted}"),
     ):
         look.out(_pair(label, Text(look.fit(command), style="dim"), 8))
+    if data.run.profile and not any(row.protocol == "udp" for row in data.ports):
+        command = (
+            f"sudo nmap -sU --top-ports 100 -oX udp.xml {data.target} && "
+            f"zeroscope import nmap udp.xml -w {quoted}"
+        )
+        look.out(_pair("UDP", Text(look.fit(command), style="dim"), 8))
 
 
 def render(
@@ -525,9 +595,10 @@ def render(
     header(look, status)
     look.out(Rule(style="dim", characters="─" if look.g is UNICODE else "-"))
     target_panel(look, data)
+    warnings_panel(look, data)
     cards(look, data, len(data.highlights))
-    highlights(look, data, show_all)
     inventory(look, data)
+    highlights(look, data, show_all)
     web(look, data.web, show_all)
     protocols(look, data.blocks)
     coverage(look, data)

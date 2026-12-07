@@ -83,32 +83,46 @@ removal of all secrets.
 
 ### Controlled execution
 
-`execution.nmap` exposes only the local version query and the closed `tcp-basic`, `tcp-common`,
-and `tcp-full` profiles. A scan
+`execution.nmap` exposes only the local version query, the closed `tcp-basic`, `tcp-common`
+and `tcp-full` (default) profiles and one `service-detection` operation. A scan
 requires one validated literal IP; running the command with that target is the explicit
 authorization, recorded with the displayed plan (no interactive prompts). The argument vector is constructed
-internally and passed without a shell. `-n -Pn --disable-arp-ping -sT --max-parallelism 8` disables DNS and Nmap's
-host-discovery probes; the operating system may still use ARP/ND to reach the target. The fixed TCP
+internally and passed without a shell. `-n -Pn --disable-arp-ping -sT` disables DNS and Nmap's
+host-discovery probes, and every run carries `--max-parallelism` and `--max-rate` ceilings; the operating system may still use ARP/ND to reach the target. The fixed TCP
 port selections and timeouts are documented in the README. `tcp-common` uses Nmap's installed
 frequency data; the XML scaninfo is validated as 1,000 distinct ports and checked against each
 reported port. The data file is not archived, and the actual selection can vary between installs.
-`tcp-full` scaninfo must cover all TCP ports from 1 through 65535.
-Elapsed time is displayed periodically without an estimated completion percentage. No NSE or
-version detection is enabled: Nmap's port-based
-service labels are guesses. Before either external process, a private start event and source
+`tcp-full` runs as eight blocks, and the scaninfo of each must name exactly the ports requested.
+Elapsed time is displayed periodically without an estimated completion percentage. Discovery runs
+no NSE or version detection, so its service names are guesses; `service-detection` adds `-sV` for
+a list of open ports and is the only operation whose XML may carry products or port scripts.
+Before either external process, a private start event and source
 snapshot are stored; stdout and stderr are saved as original bytes and hashed. The tool event
 records arguments, timing, version, status and return code. Timeout and interruption kill the
 child and retain available output. An audit start failure prevents process launch; a later failure
 is surfaced. Successful XML is parsed with the existing importer only after target, protocol,
-port and absence-of-NSE checks. Private audit ZIPs verify and include external output files.
+port and (for discovery) absence-of-NSE checks; host scripts are always refused. Private audit ZIPs verify and include external output files.
 `doctor` runs version queries only with a workspace, so that they are audited.
 
 `cli.enumeration` defines the network commands; `cli.session` runs authorized steps one at a time
 and records each as completed, partial, failed, skipped, interrupted or not run, so one failure
-never discards earlier imports. `execution.selection` is a pure function from open TCP ports to at
-most eight follow-ups per kind. `core.workspace.default_workspace` selects the current workspace
-or a per-address directory under `~/zeroscope` (`ZEROSCOPE_HOME`). `execution.lock` allows one
-network execution per workspace.
+never discards earlier imports. `execution.selection` is a pure function from open TCP ports (and
+what version detection identified) to at most 32 follow-ups per kind; an unrecognised port gets
+tentative steps whose silence is not a failure. `core.workspace.default_workspace` selects the
+current workspace or a per-address directory under `~/zeroscope` (`ZEROSCOPE_HOME`).
+`execution.lock` allows one network execution per workspace and per target address.
+
+| Module | Role in reliability and load |
+| --- | --- |
+| `execution.ports` | Port range arithmetic: blocks, what is pending, compact spelling |
+| `cli.discovery` | Runs the blocks, imports each one, keeps what was examined, unreliable and pending, then runs version detection |
+| `execution.health` | Audited TCP connect to ports already found open; pause and one retry |
+| `execution.web.LoadWatch` | Watches Gobuster's output while it runs and asks `runtime.Bounded` to stop it on errors or rate limiting |
+
+A `Discovery` is the single source of truth for coverage: it is updated after each block, printed
+at the end and written into the `run-summary` event (`discovery`: requested and examined counts,
+examined, not examined and unreliable ranges, imports, whether Nmap gave up on ports, why it
+stopped, service detection). The overview reads that record, so coverage survives interruption.
 
 `execution.runtime` holds the plumbing shared by every external-tool runner (Nmap included):
 `clean_environment` (drops proxy, loader-injection, tool-configuration and `LDAP*` variables),
@@ -241,7 +255,8 @@ and there is no severity and no confidence number. A product and version appear 
 only when they come from a banner or an imported probe, and they are shown as declared.
 
 **Highlights.** They are an ordering of attention, not severity, and the order is fixed:
-banners (declared product and version), contradictions between sources, web resources found, web
+banners (declared product and version; hidden without `--all` when the port table already says
+it), contradictions between sources, web resources found, web
 statuses, redirects (never followed), authentication challenges (never answered),
 `robots.txt` entries (never requested), response headers, TLS certificate facts, a path whose
 recorded answers differ, other protocol answers and incomplete results. Inside a kind they are
@@ -254,10 +269,13 @@ When five or more Gobuster results share one status and size they are shown once
 answer" (a wildcard or catch-all) instead of as rows. A size is `-` when the method returns no
 body (`HEAD`), never `0`.
 
-**Coverage.** Steps come from the `run-summary` audit event (below). The overview adds what the
-chosen profile did not examine (for `tcp-basic`, every port outside its sixteen) and lists the
-follow-up kinds without a matching open port as not applicable. A workspace without a recorded
-run says so instead of inventing one.
+**Coverage.** Steps come from the `run-summary` audit event (below); steps of older runs are
+marked as such and do not raise warnings. Counts of closed, filtered and unexamined ports describe
+the latest run (all its blocks), or a file imported by hand after it. An open port the latest run
+did not examine is shown as `open (earlier)`. The overview opens with the open ports and, when
+something must not be assumed, an "incomplete coverage" box. Follow-up kinds without a matching
+open port are listed as not applicable, UDP as not run, and a workspace without a recorded run
+says so instead of inventing one. A page title is taken only from a `GET /` answered with 2xx.
 
 **Terminal safety.** All server-supplied text goes through one sanitizer: control characters,
 bidirectional overrides and C1 codes are shown as visible escapes (such as `\x1b`), never emitted. With

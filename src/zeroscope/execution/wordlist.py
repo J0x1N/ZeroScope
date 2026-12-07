@@ -31,6 +31,13 @@ DEFAULT_MAX_REQUESTS = 1_000_000
 HARD_MAX_REQUESTS = 50_000_000
 MAX_REPORTED = 1000
 ENCODING_ROUNDS = 4
+# The list a scan uses when none is named: dirb's common.txt (about 4,600 entries), which ships
+# with Kali. ZEROSCOPE_WORDLIST names another one, or "none" turns the default off.
+ENVIRONMENT = "ZEROSCOPE_WORDLIST"
+DEFAULT_CANDIDATES = (
+    "/usr/share/wordlists/dirb/common.txt",
+    "/usr/share/dirb/wordlists/common.txt",
+)
 
 REASONS = {
     "traversal": "dot segment or encoded traversal sequence (automated traversal is out of scope)",
@@ -51,6 +58,19 @@ PLAIN_ENTRY = re.compile(r"/?[A-Za-z0-9._~-][A-Za-z0-9._~/-]*")
 DOT_SEGMENT = re.compile(r"(?:^|/)\.+(?=/|$)")
 # Characters that urllib.parse.quote() leaves alone in a path, so the URL is origin + path.
 UNQUOTED_PATH = re.compile(r"/[A-Za-z0-9._~/-]*")
+
+
+def default_path() -> tuple[Path | None, str]:
+    """Return the default wordlist and where that choice comes from."""
+    value = os.environ.get(ENVIRONMENT, "").strip()
+    if value.lower() == "none":
+        return None, f"turned off by {ENVIRONMENT}"
+    if value:
+        return Path(value), f"from {ENVIRONMENT}"
+    for candidate in DEFAULT_CANDIDATES:
+        if Path(candidate).is_file():
+            return Path(candidate), "installed dirb list"
+    return None, "no default list installed"
 
 
 class Reject(Exception):

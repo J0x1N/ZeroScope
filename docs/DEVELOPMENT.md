@@ -59,6 +59,15 @@ The equivalence tests are the guard for performance work: a faster path is accep
 returns the same value as the reference, or raises the same error, for fixed cases and for
 thousands of generated inputs. Add the old behaviour to that file before replacing it.
 
+The exhaustiveness review added `tests/test_exhaustive_scan.py` (blocks, coverage, timeouts,
+interruption, silent target, version detection, tentative follow-ups, load limits, rate limiting,
+per-target lock, default wordlist and the new presentation rules), 584 tests in total. Earlier tests that relied on the
+old default now name `--profile tcp-basic` (`tests/test_integrated.invoke` adds it, together with
+`--no-service-detection`); three expectations changed with the behaviour: 32 instead of 8 outstanding
+probes, 32 instead of 8 follow-ups per kind, and a TLS handshake after HTTPS answers on an unusual
+port. `tests/conftest.py` keeps tests independent of wordlists installed on the machine, of the
+user's lock directory and of the health-check pause.
+
 `python scripts/benchmark.py [--scale 0.1]` prints the time of the local data paths on synthetic
 fictional data (wordlist, parsing, SQLite imports, analysis, views, report and audit export). Run
 it before and after touching those paths and keep the comparison in the pull request. It sends

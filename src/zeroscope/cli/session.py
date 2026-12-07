@@ -64,6 +64,9 @@ def describe(
             for operation in web.CURL_OPERATIONS
         ]
         lines.append(prefix + f"if {scheme} does not answer, the same queries over {other}")
+        if step.tentative:
+            note = "unrecognised service: only if the server does not speak first"
+            lines.insert(0, prefix + note)
         if words is not None:
             arguments = web.plan(
                 "gobuster", "directories", origin, Path("<validated-wordlist>"), options
@@ -77,7 +80,12 @@ def describe(
     if step.kind == "tls":
         return [prefix + "one TLS handshake; no SNI or client data; certificate not verified"]
     if step.kind == "greeting":
-        return [prefix + "connect and read up to 4096 bytes of server greeting; nothing is sent"]
+        unknown = "unrecognised service: " if step.tentative else ""
+        return [
+            prefix
+            + unknown
+            + "connect and read up to 4096 bytes of server greeting; nothing is sent"
+        ]
     if step.kind == "smb":
         return [prefix + "one SMB2 NEGOTIATE message; no session, login or share access"]
     operations = (
@@ -110,6 +118,9 @@ class Session:
         self.started = datetime.now(UTC)
         self.clock = time.monotonic()
         self.note = ""
+        self.discovery = None  # what the port scan of this run examined (cli.discovery)
+        self.greeted: set[int] = set()  # ports whose server spoke first
+        self.throttled: set[str] = set()  # web origins that asked to be queried less
         self._versions: dict[str, str | Exception] = {}
 
     @property
@@ -218,10 +229,35 @@ class Session:
         self.imports.append(identifier)
         return "completed", f"import #{identifier}"
 
+    def _skip_throttled(self, label: str, url: str) -> bool:
+        if web.origin_of(url) not in self.throttled:
+            return False
+        self.records.append(Record(label, "skipped", "the server asked to be queried less"))
+        return True
+
+    def _throttle(self, url: str, answer: str) -> None:
+        """Stop querying an origin that says it is overloaded or rate limiting."""
+        site = web.origin_of(url)
+        if site in self.throttled:
+            return
+        self.throttled.add(site)
+        warn(f"{site} answered {answer}: nothing more is sent to it in this run.")
+        self.records.append(
+            Record(
+                f"web {site}",
+                "partial",
+                f"rate limited ({answer}); remaining requests and paths were not sent",
+            )
+        )
+
     def curl(
         self, origin: str, operation: str, *, required: bool = True, tentative: bool = False
     ) -> bool:
         method = web.CURL_OPERATIONS[operation][2]
+        label = f"curl {method} {web.display_url(origin, operation)}"
+        if self._skip_throttled(label, origin):
+            return False
+        limited: list[str] = []
 
         def action():
             version = self.version(
@@ -242,14 +278,15 @@ class Session:
             first_line = result.stdout.partition(b"\n")[0].decode("latin-1").strip()
             self.detail(f"Response: {first_line}")
             self.note = first_line[:80]
+            answer = web.rate_limited(result.stdout)
+            if answer:
+                limited.append(answer)
             return self.keep("curl", outcome)
 
-        return self.attempt(
-            f"curl {method} {web.display_url(origin, operation)}",
-            action,
-            required=required,
-            tentative=tentative,
-        )
+        done = self.attempt(label, action, required=required, tentative=tentative)
+        if limited:
+            self._throttle(origin, limited[0])
+        return done
 
     def gobuster(
         self, url: str, words: Wordlist, options: web.DirOptions, *, required: bool = True
@@ -262,6 +299,8 @@ class Session:
             return True
         completed = True
         for group in groups:
+            if self._skip_throttled(f"gobuster {group.url}", group.url):
+                continue
             completed = self._gobuster_group(group, words, options, required=required) and completed
         return completed
 
@@ -273,6 +312,11 @@ class Session:
                 "gobuster", lambda: web.detect_version(self.root, self.target, "gobuster")
             )
             say(f"Running gobuster directories on {group.url}; {group.count} words...")
+            watch = web.LoadWatch(
+                progress=lambda results: live.note(
+                    console, " " * self.indent + f"gobuster running; {results} results so far"
+                )
+            )
             try:
                 result = web.run(
                     self.root,
@@ -286,12 +330,14 @@ class Session:
                     options=options,
                     wordlist_info=words.summary(),
                     rejections=words.report() if words.rejected_total else None,
+                    watch=watch,
                 )
             except ExecutionError as exc:
                 partial = getattr(exc, "result", None)
+                kept = None
                 if partial is not None and partial.stdout:
                     try:
-                        self.keep(
+                        kept = self.keep(
                             "gobuster",
                             web.import_result(
                                 self.root,
@@ -304,7 +350,14 @@ class Session:
                         )
                     except ERRORS as import_error:
                         warn(f"gobuster partial output: {import_error}")
-                raise
+                if getattr(exc, "status", None) != "stopped":
+                    raise
+                warn(
+                    f"gobuster stopped early on {group.url}: {watch.reason}. The remaining words "
+                    "were not requested; rerun with --delay or fewer --threads."
+                )
+                detail = f"stopped early: {watch.reason}"
+                return "partial", f"{detail}; {kept[1]}" if kept else detail
             self.files(result.files)
             if result.return_code != 0:
                 advice = web.wildcard_advice(result, options.method)
@@ -319,6 +372,11 @@ class Session:
                 "gobuster",
                 web.import_result(self.root, "gobuster", group.url, result, method=options.method),
             )
+            limited = web.throttled_answers(result)
+            if limited >= web.LoadWatch.LIMITS["HTTP 429 answers"]:
+                self.throttled.add(web.origin_of(group.url))
+                warn(f"gobuster got {limited} HTTP 429 answers; paths are incomplete.")
+                return "partial", f"{detail}; rate limited ({limited} answers with HTTP 429)"
             errors = web.request_errors(result)
             if errors:
                 warn(f"gobuster reported {errors} failed requests; results are incomplete.")
@@ -344,7 +402,9 @@ class Session:
 
         return self.attempt(f"TLS tcp/{port}", action, required=required)
 
-    def probe(self, probe: str, port: int, *, required: bool = True) -> bool:
+    def probe(
+        self, probe: str, port: int, *, required: bool = True, tentative: bool = False
+    ) -> bool:
         def action():
             self.detail(f"Running {probe} query on {self.target}:{port}...")
             result = probes.run(self.root, self.target, port, probe, authorized=True)
@@ -354,13 +414,15 @@ class Session:
             if result["import_status"] == "empty":
                 self.detail("No data received; nothing imported.")
                 return "completed", "no data received"
+            if probe == "greeting":
+                self.greeted.add(port)
             shown = result["attributes"][:1] if probe == "greeting" else result["attributes"][:2]
             self.note = "; ".join(
                 v if probe == "greeting" else f"{n.replace('_', ' ')}: {v}" for n, v in shown
             )[:90]
             return self.keep_direct(result)
 
-        return self.attempt(f"{probe} tcp/{port}", action, required=required)
+        return self.attempt(f"{probe} tcp/{port}", action, required=required, tentative=tentative)
 
     def query(
         self, protocol: str, port: int, *, domain: str | None = None, required: bool = True
@@ -406,8 +468,15 @@ class Session:
             if self.records[-1].status == "skipped":
                 return None
         if origin is None:
-            warn(f"web tcp/{step.port}: neither HTTP nor HTTPS answered.")
-            self.records.append(Record(f"web tcp/{step.port}", "failed", "no HTTP(S) response"))
+            if not step.tentative:
+                warn(f"web tcp/{step.port}: neither HTTP nor HTTPS answered.")
+            self.records.append(
+                Record(
+                    f"web tcp/{step.port}",
+                    "no response" if step.tentative else "failed",
+                    "no HTTP(S) response",
+                )
+            )
             return None
         answered = f"tcp/{step.port} answered as {origin.split(':', 1)[0].upper()}."
         if self.compact:
@@ -427,13 +496,23 @@ class Session:
         words: Wordlist | None,
         options: web.DirOptions,
         domain: str | None,
+        tls_after_https: bool = False,
     ) -> str | None:
         if step.kind == "web":
-            return self.web_port(step, words, options)
+            if step.tentative and step.port in self.greeted:
+                # HTTP servers wait for the request: a greeting rules HTTP out.
+                self.records.append(
+                    Record(f"web tcp/{step.port}", "skipped", "the server spoke first: not HTTP")
+                )
+                return None
+            origin = self.web_port(step, words, options)
+            if origin and tls_after_https and origin.startswith("https:"):
+                self.tls(step.port, required=False)
+            return origin
         if step.kind == "tls":
             self.tls(step.port, required=False)
         elif step.kind in ("greeting", "smb"):
-            self.probe(step.kind, step.port, required=False)
+            self.probe(step.kind, step.port, required=False, tentative=step.tentative)
         else:
             self.query(step.kind, step.port, domain=domain, required=False)
         return None
