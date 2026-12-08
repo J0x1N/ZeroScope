@@ -1404,18 +1404,21 @@ def _protocol_command(
     domain: str | None,
     workspace: Path | None,
     dry_run: bool,
+    ad_srv: bool = False,
 ) -> None:
     try:
         selected = nmap_execution.plan(target).target
         if domain:
             protocols.validate_domain(domain)
+        if ad_srv and not domain:
+            raise nmap_execution.ExecutionError("--ad-srv requires an explicit --domain.")
         step = selection.Step(protocol, port)
         _single(
             selected,
             workspace,
             dry_run,
-            lambda: _planned(describe(step, selected, domain=domain)),
-            lambda session: session.query(protocol, port, domain=domain),
+            lambda: _planned(describe(step, selected, domain=domain, ad_srv=ad_srv)),
+            lambda session: session.query(protocol, port, domain=domain, ad_srv=ad_srv),
         )
     except ERRORS as exc:
         show_error(exc)
@@ -1424,14 +1427,18 @@ def _protocol_command(
 def dns_command(
     target: TargetArgument,
     domain: Annotated[
-        str | None, typer.Option("--domain", help="Authorized zone for SOA and NS queries.")
+        str | None,
+        typer.Option("--domain", help="Authorized zone for SOA, NS and optional AD SRV."),
     ] = None,
     port: Annotated[int, typer.Option("--port", min=1, max=65535)] = 53,
     workspace: SelectedWorkspace = None,
     dry_run: DryRun = False,
+    ad_srv: Annotated[
+        bool, typer.Option("--ad-srv", help="Query fixed AD SRV records for --domain.")
+    ] = False,
 ) -> None:
     """Query the target DNS server with dig; recursion disabled, no zone transfer."""
-    _protocol_command("dns", target, port, domain, workspace, dry_run)
+    _protocol_command("dns", target, port, domain, workspace, dry_run, ad_srv=ad_srv)
 
 
 def ldap_command(

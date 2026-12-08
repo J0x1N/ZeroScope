@@ -46,10 +46,15 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=dc1.lab.test \
     -addext "subjectAltName=DNS:dc1.lab.test,DNS:lab.test" \
     -keyout "$DIR/key.pem" -out "$DIR/cert.pem" 2>/dev/null || exit 2
 
+# These SRV records are fictional DNS data, not a claim that the lab runs an AD controller.
 dnsmasq --conf-file=/dev/null --listen-address="$ADDRESS" --bind-interfaces --no-resolv \
     --no-hosts --user=root --pid-file="$DIR/dnsmasq.pid" \
     --auth-server=ns.lab.test,"$ADDRESS" --auth-zone=lab.test \
-    --host-record=dc1.lab.test,"$ADDRESS" --host-record=ns.lab.test,"$ADDRESS" || exit 2
+    --host-record=dc1.lab.test,"$ADDRESS" --host-record=dc2.lab.test,"$ADDRESS" \
+    --host-record=gc.lab.test,"$ADDRESS" --host-record=ns.lab.test,"$ADDRESS" \
+    --srv-host=_ldap._tcp.dc._msdcs.lab.test,dc1.lab.test,389,0,100 \
+    --srv-host=_kerberos._tcp.dc._msdcs.lab.test,dc2.lab.test,88,10,50 \
+    --srv-host=_ldap._tcp.gc._msdcs.lab.test,gc.lab.test,3268,5,25 || exit 2
 
 cat >"$DIR/slapd.conf" <<EOF
 include /etc/ldap/schema/core.schema

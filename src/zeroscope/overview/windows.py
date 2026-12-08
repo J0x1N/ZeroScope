@@ -1,8 +1,8 @@
 """Windows and Active Directory inventory, built only from what the workspace already records.
 
-A port number never establishes a role. The one statement about a directory comes from attributes
-that the server itself declares in its LDAP rootDSE, and it stays labelled as declared. Names from
-different sources are put side by side: agreement is listed with every source, disagreement is said.
+A port number never establishes a role. LDAP rootDSE attributes remain labelled as declared,
+and DNS SRV records are tentative references. Names from different sources are put side by side:
+agreement is listed with every source, disagreement is said.
 """
 
 import re
@@ -85,6 +85,18 @@ class Fact:
     source: str
 
 
+@dataclass(frozen=True)
+class ADService:
+    kind: str
+    domain: str
+    hostname: str
+    port: int
+    priority: int
+    weight: int
+    owner: str
+    source: str
+
+
 @dataclass
 class Inventory:
     protocols: list[tuple[int, str, str]] = field(default_factory=list)  # port, use, evidence
@@ -99,6 +111,7 @@ class Inventory:
     other: list[tuple[str, str]] = field(default_factory=list)  # RDP, WinRM, NetBIOS details
     certificates: list[Fact] = field(default_factory=list)
     dns: list[Fact] = field(default_factory=list)
+    ad_services: list[ADService] = field(default_factory=list)
     statement: str = ""
     pending: list[str] = field(default_factory=list)
     system: list[Fact] = field(default_factory=list)  # version or clock the host declares
@@ -166,21 +179,57 @@ def _dns_name(found: Inventory, value: str, source: str, target: str | None) -> 
             _add(found.computers, owner, source + " (address record; unverified)")
 
 
+def parse_ad_srv(value: str, source: str) -> ADService | None:
+    """Interpret only well-formed AD SRV answers; DNS names are unverified references."""
+    record = _dns_record(value)
+    if not record:
+        return None
+    owner, kind, values = record
+    if len(owner) > 253:
+        return None
+    ttl = value.split()[1]
+    if not ttl.isascii() or not ttl.isdecimal() or len(ttl) > 10 or int(ttl) > 4294967295:
+        return None
+    match = re.fullmatch(r"(?i)_(ldap|kerberos)\._(tcp|udp)\.(dc|gc)\._msdcs\.(.+)", owner)
+    if not match or kind != "SRV" or len(values) != 4:
+        return None
+    service, transport, role, domain = (part.lower() for part in match.groups())
+    if role == "gc" and (service, transport) != ("ldap", "tcp"):
+        return None
+    labels = r"[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?"
+    hostname = values[3].rstrip(".")
+    if not re.fullmatch(rf"(?i){labels}(?:\.{labels})*", domain):
+        return None
+    if not hostname or not re.fullmatch(rf"(?i){labels}(?:\.{labels})*", hostname):
+        return None
+    if len(hostname) > 253 or not all(re.fullmatch(r"[0-9]{1,5}", n) for n in values[:3]):
+        return None
+    priority, weight, port = map(int, values[:3])
+    if max(priority, weight, port) > 65535 or port == 0:
+        return None
+    role_name = "global catalog" if role == "gc" else "domain controller"
+    return ADService(
+        f"{service.upper()} {role_name} ({transport.upper()})",
+        domain,
+        hostname,
+        port,
+        priority,
+        weight,
+        owner,
+        source,
+    )
+
+
+def describe_ad_service(item: ADService) -> str:
+    return (
+        f"{item.kind}: {item.hostname}:{item.port}; priority {item.priority}; "
+        f"weight {item.weight}; {item.owner}; {item.source}"
+    )
+
+
 def _controller_srv(found: Inventory) -> bool:
     names = {fact.value.rstrip(".").casefold() for fact in found.computers if "." in fact.value}
-    for fact in found.dns:
-        record = _dns_record(fact.value)
-        if not record or "(answer)" not in fact.source:
-            continue
-        owner, kind, values = record
-        if (
-            kind == "SRV"
-            and len(values) == 4
-            and re.match(r"(?i)^_(?:ldap|kerberos)\._(?:tcp|udp)\.dc\._msdcs\.", owner)
-            and values[3].rstrip(".").casefold() in names
-        ):
-            return True
-    return False
+    return any(item.hostname.casefold() in names for item in found.ad_services)
 
 
 def _imported_scripts(found: Inventory, scripts: list[dict]) -> None:
@@ -258,6 +307,18 @@ def build(
     answered: dict[str, list[dict]] = {}
     for row in responses:
         answered.setdefault(row["probe"], []).append(row)
+    dns_status = {
+        (row["probe"], row["port"], row.get("import_id")): row["value"].upper()
+        for row in responses
+        if row["probe"].startswith("dns-") and row["name"] == "status"
+    }
+
+    def usable_dns(row: dict) -> bool:
+        return (
+            dns_status.get((row["probe"], row["port"], row.get("import_id")), "NOERROR")
+            == "NOERROR"
+        )
+
     windows_script = any(row["name"] in SCRIPT_NAMES for row in scripts)
     if not (
         TRIGGERS & set(open_ports)
@@ -272,7 +333,9 @@ def build(
             for row in ports
         )
         or any(
-            re.search(r"(?i)_(?:ldap|kerberos)\._(?:tcp|udp)\.dc\._msdcs\.", row["value"])
+            row["name"] in ("answer", "additional", "authority")
+            and usable_dns(row)
+            and parse_ad_srv(row["value"], "") is not None
             for probe, rows in answered.items()
             if probe.startswith("dns-")
             for row in rows
@@ -395,6 +458,9 @@ def build(
                     _add(found.dns, row["value"], source)
                     if row["name"] == "answer":
                         _dns_name(found, row["value"], source, target)
+                        service = parse_ad_srv(row["value"], source) if usable_dns(row) else None
+                        if service and service not in found.ad_services:
+                            found.ad_services.append(service)
     for port, common_name, names in certificates:
         if port not in PORTS:
             continue

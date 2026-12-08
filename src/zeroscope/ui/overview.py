@@ -18,7 +18,7 @@ from rich.rule import Rule
 from rich.table import Table
 from rich.text import Text
 
-from zeroscope.overview import webmap
+from zeroscope.overview import webmap, windows
 from zeroscope.overview.model import Block, Highlight, Overview, PortRow, WebOrigin, WebRow
 from zeroscope.ui.terminal import safe
 
@@ -516,6 +516,10 @@ def windows_summary(look: Look, data: Overview) -> None:
     for label, value in rows:
         if value:
             look.out(_pair(label, Text(look.fit(value)), 16))
+    for item in found.ad_services[:4]:
+        look.out(Text(look.fit("DNS SRV (tentative): " + windows.describe_ad_service(item))))
+    if len(found.ad_services) > 4:
+        look.out(Text(f"  {len(found.ad_services) - 4} more DNS SRV records; see windows"))
     for conflict in found.conflicts:
         look.out(Text(look.fit(f"{look.g['warn']} {conflict}"), style="yellow"))
     look.out(Text(f"Full view: zeroscope windows --target {data.target}", style="dim"))
@@ -554,6 +558,10 @@ def render_windows(console: Console, data: Overview) -> None:
             [(f.value, f.source) for f in found.windows_indicators],
         ),
         ("LDAP rootDSE", found.directory),
+        (
+            "AD DNS services (tentative; hosts not contacted)",
+            [(item.kind, windows.describe_ad_service(item)) for item in found.ad_services],
+        ),
         ("SMB negotiation", found.smb),
         ("RDP, WinRM and NetBIOS", found.other),
         ("DNS records", [(f.source, f.value) for f in found.dns]),

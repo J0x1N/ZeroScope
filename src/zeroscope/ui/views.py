@@ -12,6 +12,7 @@ from rich.text import Text
 from zeroscope.core.observations import ImportDataError
 from zeroscope.core.provenance import service_provenance
 from zeroscope.findings.rules import STANDARD_HEADERS
+from zeroscope.overview import windows
 from zeroscope.overview.build import build
 from zeroscope.overview.correlate import identification, port_facts
 from zeroscope.overview.model import PortRow
@@ -275,6 +276,9 @@ def show_target(console: Console, view: ViewData, *, verbose: bool = False) -> N
         rows.append(("Assessment", found.statement))
         rows += [("Domain (declared)", f"{item.value} ({item.source})") for item in found.domains]
         rows += [("Host (declared)", f"{item.value} ({item.source})") for item in found.computers]
+        rows += [
+            ("DNS SRV (tentative)", windows.describe_ad_service(item)) for item in found.ad_services
+        ]
         rows += [("Conflict", value) for value in found.conflicts]
         table(console, "Windows / directory evidence", ("Field", "Observed"), rows)
 

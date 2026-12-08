@@ -18,7 +18,12 @@ VERSION_PATTERNS = {
     "dig": re.compile(r"\bDiG\s+\d+\.\d+"),
     "ldapsearch": re.compile(r"ldapsearch.*?\d+\.\d+\.\d+"),
 }
-DNS_OPERATIONS = ("reverse", "soa", "ns")
+AD_SRV_OPERATIONS = {
+    "srv-ldap-dc": "_ldap._tcp.dc._msdcs",
+    "srv-kerberos-dc": "_kerberos._tcp.dc._msdcs",
+    "srv-ldap-gc": "_ldap._tcp.gc._msdcs",
+}
+DNS_OPERATIONS = ("reverse", "soa", "ns", *AD_SRV_OPERATIONS)
 LDAP_ATTRIBUTES = (
     "namingContexts",
     "defaultNamingContext",
@@ -76,6 +81,11 @@ def plan(
             return (*common, "-x", target)
         if operation in ("soa", "ns") and domain:
             return (*common, validate_domain(domain), operation.upper())
+        if operation in AD_SRV_OPERATIONS and domain:
+            name = f"{AD_SRV_OPERATIONS[operation]}.{validate_domain(domain).rstrip('.')}"
+            if len(name) > 253:
+                raise ExecutionError("The complete DNS SRV query name is too long.")
+            return (*common, name + ".", "SRV")
     if protocol == "ldap" and operation in ("rootdse", "rootdse-tls"):
         host = f"[{target}]" if ":" in target else target
         secure = operation == "rootdse-tls"

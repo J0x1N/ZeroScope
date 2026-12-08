@@ -445,7 +445,7 @@ and review status.
 | `rpc` (scan) | portmapper `DUMP`, what `rpcinfo -p` asks | registered programs, versions and ports |
 | `nfs` (scan, after `rpc`) | MOUNT `EXPORT`, what `showmount -e` asks; nothing is mounted | exported paths and the clients allowed |
 | `snmp` (scan `--udp`) | one SNMPv3 engine discovery; **no community string, user or password** | engine identifier, vendor number, boots and uptime |
-| `dns` | `dig` to the target over TCP with recursion disabled: reverse lookup of the target, plus `SOA`/`NS` for `--domain` | status and records returned |
+| `dns` | `dig` to the target over TCP with recursion disabled: reverse lookup, `SOA`/`NS` for `--domain`, and three AD SRV queries only with `--ad-srv` | status and records returned |
 | `ldap` | `ldapsearch -x` base-scope read of the rootDSE (anonymous bind), cleartext or `ldaps` (certificate not verified), fixed attribute list | naming contexts, host and server names, functional levels, SASL mechanisms, vendor |
 
 `ldapsearch` runs with `LDAPNOINIT=1` and `dig` with `-r`, so local client configuration cannot
@@ -483,9 +483,10 @@ is shown as declared.
 Domain, forest, NetBIOS workgroup/domain and Kerberos realm names are kept separate. DNS address
 and reverse records are associated with the target only when their address or reverse owner matches
 it. DNS records, imported scripts and certificates can be incorrect or stale; certificate trust and
-names are not verified. Queries currently collect only DNS PTR, SOA and NS records, so SRV evidence
-is available only when already present in imported DNS output. No Kerberos realm discovery or
-automatic verification of declared names is performed.
+names are not verified. `zeroscope dns IP --domain ZONE --ad-srv` additionally queries three fixed
+LDAP, Kerberos and global catalog SRV names, only from the specified DNS server. The returned hosts
+remain unverified references and are not contacted. No Kerberos realm discovery or automatic
+verification of declared names is performed.
 
 **Deliberately disabled:** NSE script scans (`-sC`, `--script`); SNMP reads (require community
 strings or users, which amounts to trying credentials); SMB share and user listing and anonymous sessions

@@ -50,7 +50,7 @@ arguments. This is the complete catalogue; no command accepts free-form tool arg
 | RPC | one portmapper `DUMP` call |
 | NFS | when the portmapper registers `mountd` on TCP, one MOUNT `EXPORT` call (`showmount -e`); nothing is mounted |
 | SNMP (only after `scan --udp` finds 161 open) | one SNMPv3 engine discovery (RFC 3414); no community, user or password |
-| dig | reverse lookup of the target, optional `SOA`/`NS` of a user-supplied zone; no recursion or transfer |
+| dig | reverse lookup of the target, optional `SOA`/`NS` of a user-supplied zone; `dns --ad-srv --domain` adds three fixed AD SRV queries; no recursion or transfer |
 | ldapsearch | anonymous base-scope read of the rootDSE, cleartext or LDAPS (certificate not verified); fixed attributes |
 
 Ports 102, 502, 1883, 8883, 9100-9107, 20000 and 44818, and ports where an industrial, broker or
@@ -74,7 +74,7 @@ port, except UDP discovery, which needs the privileges Nmap needs for `-sU`.
 | FTP | greeting, features, certificate | greeting, `FEAT`, `AUTH TLS` | logged connection | no login, anonymous included; nothing listed | real (vsftpd without TLS); `AUTH TLS` unit |
 | SMTP | greeting, capabilities, certificate | `EHLO`, `STARTTLS` | logged | no mail transaction, no `VRFY`/`EXPN` | real (Postfix) |
 | POP3 / IMAP | greeting, capabilities, certificate | `CAPA`/`CAPABILITY`, upgrade | logged | no login; capabilities offered after login stay unknown | real (Dovecot) |
-| DNS | PTR; SOA and NS of a named zone | `dig`, no recursion | query log | no transfer, no name guessing; the zone must be given | real (dnsmasq, Samba AD DNS) |
+| DNS | PTR; SOA, NS and optional AD SRV of a named zone | `dig`, no recursion | TCP connections and queries may be logged | no transfer, no name guessing or lookups of returned hosts; the zone must be given | PTR/SOA/NS real (dnsmasq, Samba AD DNS); AD SRV simulated tests, dnsmasq fixture added, real-server run pending |
 | SMB / NetBIOS | dialect, signing; names, roles, MAC | `NEGOTIATE`; node status | logged | no session, so no shares or users | real (Samba, also as AD controller) |
 | LDAP / LDAPS | rootDSE attributes | anonymous base search | logged anonymous bind | no directory entries | real (OpenLDAP, Samba AD) |
 | Kerberos | whether a KDC answers | Nmap `Kerberos` probe: an AS-REQ for a principal that does not exist | a failed request in the KDC log | no user enumeration, no ticket requests for real principals | real (Samba AD KDC) |
@@ -88,6 +88,19 @@ port, except UDP discovery, which needs the privileges Nmap needs for `-sU`.
 The LDAP rootDSE read uses an anonymous bind. It returns server description attributes and no
 directory entries; it is listed in the plan and can be omitted with `--skip ldap`. Review
 it against the current rules like every other operation.
+
+`zeroscope dns IP --domain ZONE --ad-srv` adds exactly three TCP SRV queries to the existing
+reverse, SOA and NS requests: `_ldap._tcp.dc._msdcs.ZONE`,
+`_kerberos._tcp.dc._msdcs.ZONE` and `_ldap._tcp.gc._msdcs.ZONE`. The domain and literal DNS
+server IP must be supplied by the operator. Each `dig` invocation uses `@IP`, `+norecurse`,
+`+nosearch`, `+tcp`, one try and a five-second DNS timeout, and its command and output are
+audited. The names returned are displayed as unverified DNS indications; they are not resolved,
+contacted, added to scope or treated as confirmed controllers. There are no transfers,
+credential attempts or subdomain guessing. These queries can create server logs and additional
+load; DNS data can be stale or controlled by the server. This engineering review does not
+establish that OffSec approves the operation or that ZeroScope complies with OSCP+ rules.
+The global catalog query uses the supplied zone as the forest name; a child-domain name may not
+return forest-wide catalog records.
 
 Path enumeration with a wordlist sends many requests. `scan` uses dirb's `common.txt` when it is
 installed unless `--no-wordlist` or `ZEROSCOPE_WORDLIST=none` says otherwise; the plan shows the

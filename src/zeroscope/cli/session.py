@@ -96,6 +96,7 @@ def describe(
     options: web.DirOptions | None = None,
     check_references: bool = False,
     max_references: int = web.DEFAULT_MAX_REFERENCES,
+    ad_srv: bool = False,
 ) -> list[str]:
     """Spell out exactly what a selected step will do before it is authorized."""
     prefix = label_of(step.kind, step.port) + ": "
@@ -155,7 +156,7 @@ def describe(
             prefix + "portmapper DUMP: registered RPC programs; no mount or file access",
             prefix + "if mountd is registered on TCP, its export list (as showmount -e)",
         ]
-    operations = _query_operations(step, domain)
+    operations = _query_operations(step, domain, ad_srv=ad_srv)
     tool = protocols.TOOLS[step.kind]
     return [
         prefix
@@ -181,10 +182,14 @@ def references_note(check_references: bool, max_references: int) -> str:
     )
 
 
-def _query_operations(step: Step, domain: str | None) -> list[str]:
+def _query_operations(step: Step, domain: str | None, *, ad_srv: bool = False) -> list[str]:
     if step.kind == "ldap":
         return ["rootdse-tls" if step.scheme == "ldaps" else "rootdse"]
-    return ["reverse", *(["soa", "ns"] if domain else [])]
+    return [
+        "reverse",
+        *(["soa", "ns"] if domain else []),
+        *(protocols.AD_SRV_OPERATIONS if ad_srv and domain else ()),
+    ]
 
 
 class Session:
@@ -671,8 +676,9 @@ class Session:
         domain: str | None = None,
         required: bool = True,
         scheme: str | None = None,
+        ad_srv: bool = False,
     ) -> None:
-        operations = _query_operations(Step(protocol, port, scheme), domain)
+        operations = _query_operations(Step(protocol, port, scheme), domain, ad_srv=ad_srv)
         tool = protocols.TOOLS[protocol]
         for operation in operations:
 
