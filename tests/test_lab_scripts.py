@@ -5,11 +5,13 @@ import importlib.util
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+from conftest import REAL_POPEN
 
 LAB = Path(__file__).parent.parent / "scripts" / "lab"
 EPHEMERAL = range(32768, 61000)  # Linux's default source ports for outgoing connections
@@ -75,14 +77,29 @@ def find_python(tmp_path, shebang):
     launcher.write_text(f"{shebang}\nimport sys\n", encoding="utf-8")
     launcher.chmod(0o755)
     command = function[0] + "\nfind_python && printf '%s\\n' \"${PYTHON[@]}\""
-    return subprocess.run(
+    # Bypass the process guard only for this exact local Bash invocation; the global
+    # subprocess and socket guards remain installed throughout the test.
+    with REAL_POPEN(
         [shutil.which("bash"), "-c", command],
         env={"PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"},
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
-        timeout=60,
-        check=False,
-    )
+    ) as process:
+        try:
+            stdout, stderr = process.communicate(timeout=60)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.communicate()
+            raise
+        return subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
+
+
+def test_process_and_network_guards_remain_installed():
+    with pytest.raises(AssertionError, match="network operation"):
+        subprocess.run(["unexpected-process"], check=False)
+    with pytest.raises(AssertionError, match="network operation"):
+        socket.create_connection(("192.0.2.1", 80))
 
 
 @pytest.mark.skipif(os.name == "nt", reason="the runner is a Kali shell script")
