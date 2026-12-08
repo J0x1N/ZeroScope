@@ -428,6 +428,29 @@ query values are removed, cookie values redacted and request headers not stored.
 `import dns` take `ldapsearch` and `dig` output. Imported data are marked as not obtained by
 ZeroScope.
 
+### Evidence retention and conservative web mode
+
+`zeroscope scan TARGET --metadata-only` and `zeroscope web TARGET --url URL --metadata-only`
+use HTTP HEAD only and do not request pages, JavaScript or references. This mode also disables
+Nmap service detection and Gobuster, and rejects `--get`, `--check-references` and a wordlist.
+It does not change traffic from other selected non-web operations. The retained HEAD output is
+restricted to one valid HTTP header block; standard error is omitted and its size and hash are
+recorded. Headers and other metadata can still contain sensitive data.
+
+`import curl`, `import har` and `import burp` accept `--omit-body`: the original input and request
+and response bodies are not copied into the workspace. The source file remains unchanged. Hashes
+of omitted material cannot be verified from the workspace; capture body hashes cover only the
+parser's bounded prefix. `zeroscope retention -w WORKSPACE` inventories HTTP imports; external
+files and audit output may contain additional bodies and require separate review.
+
+`zeroscope sanitize-workspace DESTINATION -w WORKSPACE` creates a separate, new workspace with
+metadata and filtered command history. It omits **all** original imports, stored HTTP bodies,
+raw script and service output, findings, external files and audit source snapshots. Re-run
+analysis if needed. The copy preserves import hashes but cannot verify them without the originals;
+its retained headers, URLs, paths and command arguments may still contain sensitive information.
+This is not a guarantee of anonymity or compliance. The source remains unchanged apart from the
+normal audit record of the command.
+
 ## Other protocols
 
 Each query is fixed, sent before any authentication and recorded with the exact bytes sent and

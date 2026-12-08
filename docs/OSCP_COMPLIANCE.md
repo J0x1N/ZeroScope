@@ -39,6 +39,21 @@ The candidate must individually review their acquisition, local storage, export 
 against the current rules. Offline analysis does not make earlier acquisition or retention
 permissible. OffSec has not specifically approved this functionality or ZeroScope.
 
+Manual curl, HAR and Burp imports accept `--omit-body`: the original file and parsed request and
+response bodies are not copied to the workspace; the supplied file remains unchanged. Body hashes
+for captures cover only the parser's bounded prefix. `scan` and `web` accept `--metadata-only`,
+which avoids GET, web content and reference requests and disables Gobuster and Nmap service
+detection. It retains a validated HEAD header block, not unsolicited output, and records hashes
+and sizes of discarded stdout/stderr. A separate sanitized workspace copy can omit all original
+imports, HTTP bodies and raw outputs without modifying source evidence. Original and discarded
+output hashes cannot be verified from the copy alone.
+
+These options do not delete older evidence, source files, other external outputs or operating-system
+caches; non-web operations remain subject to individual review. Headers, URLs, audit arguments and
+other metadata may contain sensitive material. None of these options establishes exam compliance;
+review acquisition, retention and deletion individually and seek clarification from OffSec where
+needed. They do not establish OffSec approval.
+
 The reported 3 December response concerns custom tools and automated enumeration within the exam
 restrictions, not permission to exploit automatically or approval of this project. Independently
 review every operation and any external tool it invokes against the current exam instructions.
@@ -166,7 +181,9 @@ This quality-control change adds no network traffic and does not expand database
 If a MySQL-compatible greeting contains both MySQL and MariaDB product markers, the greeting is
 retained as declared text without assigning either product or a product-specific version from
 that greeting. Other independent tool reports remain separately sourced. This guard adds no
-protocol decoder, query or external process.
+protocol decoder, query or external process. The summary flags these conflicting markers for
+manual review and identifies the greeting import; a separate Nmap report is not corroborated by
+the ambiguous declaration.
 
 The LDAP rootDSE read uses an anonymous bind. It returns server description attributes and no
 directory entries; it is listed in the plan and can be omitted with `--skip ldap`. Review

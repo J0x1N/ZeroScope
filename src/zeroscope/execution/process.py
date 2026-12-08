@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from zeroscope.core.observations import DuplicateImportError, Observations
+from zeroscope.core.observations import DuplicateImportError, ImportDataError, Observations
 from zeroscope.execution import runtime
 from zeroscope.execution.nmap import Result
 from zeroscope.execution.runtime import (  # noqa: F401
@@ -20,6 +20,7 @@ from zeroscope.execution.runtime import (  # noqa: F401
     clean_environment,
     locate,
 )
+from zeroscope.parsers import curl
 from zeroscope.reporting.audit import digest, record_event, source_snapshot
 from zeroscope.storage.database import save_import
 
@@ -67,6 +68,7 @@ def execute(
     details: dict | None = None,
     max_output: int | None = None,
     watch: Callable[[bytes, bytes], bool] | None = None,
+    metadata_only: bool = False,
 ) -> Result:
     """Audit, run and retain the output of an argument vector built by a closed catalogue."""
     event_id = event_id or uuid.uuid4().hex
@@ -161,6 +163,31 @@ def execute(
             stdout, stderr = _stop(process)
             code = process.returncode
         status, failure = "failed", f"Cannot start {tool}: {exc}"
+    retention = None
+    if metadata_only:
+        # Fail closed even if a server or external program violates HEAD semantics. Only a
+        # syntactically valid first header block is allowed to reach disk or the audit trail.
+        retention = {
+            "policy": "http-headers-only",
+            "stdout_sha256": digest(stdout),
+            "stdout_size": len(stdout),
+            "stderr_sha256": digest(stderr),
+            "stderr_size": len(stderr),
+            "stderr": "omitted",
+        }
+        candidates = [(stdout.find(sep), sep) for sep in (b"\r\n\r\n", b"\n\n")]
+        candidates = [(offset, sep) for offset, sep in candidates if offset >= 0]
+        kept = b""
+        if candidates:
+            offset, separator = min(candidates, key=lambda item: item[0])
+            candidate = stdout[: offset + len(separator)]
+            try:
+                curl.parse(candidate, headers_only=True)
+                kept = candidate
+            except ImportDataError:
+                pass
+        retention["stdout"] = "headers-only" if kept else "omitted"
+        stdout, stderr = kept, b""
     try:
         for label, data in (("stdout", stdout), ("stderr", stderr)):
             path = root / "evidence" / f"{tool}-{event_id}-{label}.bin"
@@ -180,6 +207,7 @@ def execute(
                 "generated_files": files,
                 "version": reported if reported and code == 0 else tool_version,
                 "error": failure,
+                **({"output_retention": retention} if retention is not None else {}),
             },
         )
     except Exception as exc:

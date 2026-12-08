@@ -21,6 +21,18 @@ the latest covered import ID and analysis timestamp. Imports and original eviden
 rewritten. Existing commands accept versions 1, 2 and 3. Older ZeroScope versions do not
 support version-3 databases; back up a workspace before upgrading.
 
+Manual curl, HAR and Burp imports can omit original bytes and parsed response bodies transactionally;
+the omission table records the original size and bounded body hashes. Omitted hashes cannot be
+verified from the workspace. `scan` and `web` metadata-only mode avoids GET, reference requests,
+Gobuster and Nmap service detection; the curl execution layer accepts only a validated first HEAD
+header block and records hashes and sizes for discarded output. Existing evidence is not changed.
+`sanitize-workspace` creates a separate copy from an in-memory SQLite snapshot, removes all original
+import blobs, bodies, raw scripts, service responses and findings, and writes a vacuumed database.
+Only selected audit command metadata is copied; raw output, source snapshots and external evidence
+files are excluded. Unknown tables, columns, triggers and views cause the copy to fail closed.
+Retained metadata, headers and arguments can still be sensitive; hashes of omitted originals cannot
+be verified in the copy.
+
 The 50 MiB input limit bounds input size. Nmap XML uses defusedxml with entities and external
 references forbidden. Parsers reject unsupported or incomplete input rather than pretending
 to import it successfully. Evidence restoration checks the hash and refuses to overwrite a file.

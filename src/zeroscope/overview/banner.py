@@ -15,6 +15,7 @@ class Banner:
     product: str | None = None
     version: str | None = None
     detail: str | None = None  # extra text declared next to the product (distribution, comment)
+    ambiguous_product: bool = False  # incompatible product markers in the same declaration
 
 
 SSH = re.compile(r"^SSH-(?P<proto>\d+\.\d+)-(?P<software>\S+)(?:\s+(?P<comment>.*))?$")
@@ -82,7 +83,7 @@ def _mysql(data: bytes) -> Banner | None:
         return None
     # Conflicting product markers do not support either product or a product-specific version.
     if maria and explicit_mysql:
-        return Banner("MySQL protocol", detail=text)
+        return Banner("MySQL protocol", detail=text, ambiguous_product=True)
     product = "MariaDB" if maria else "MySQL" if explicit_mysql else None
     return Banner("MySQL protocol", product, version[0], text)
 

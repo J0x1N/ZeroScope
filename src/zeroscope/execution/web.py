@@ -379,8 +379,11 @@ def run(
     wordlist_info: dict | None = None,
     rejections: bytes | None = None,
     watch: Callable[[bytes, bytes], bool] | None = None,
+    metadata_only: bool = False,
 ) -> Result:
     root = workspace_root(root)
+    if metadata_only and (tool != "curl" or operation != "headers"):
+        raise ExecutionError("Metadata-only mode allows only the curl HEAD operation.")
     if tool not in {"curl", "gobuster"}:
         raise ExecutionError("Unsupported web tool.")
     binary = process.locate(tool)
@@ -432,6 +435,7 @@ def run(
         details={"wordlist": wordlist_info, "entries": entries} if words is not None else None,
         max_output=CURL_OUTPUT_LIMIT if tool == "curl" else None,
         watch=watch,
+        **({"metadata_only": True} if metadata_only else {}),
     )
 
 

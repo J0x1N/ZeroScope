@@ -97,6 +97,7 @@ def describe(
     check_references: bool = False,
     max_references: int = web.DEFAULT_MAX_REFERENCES,
     ad_srv: bool = False,
+    metadata_only: bool = False,
 ) -> list[str]:
     """Spell out exactly what a selected step will do before it is authorized."""
     prefix = label_of(step.kind, step.port) + ": "
@@ -104,15 +105,17 @@ def describe(
         scheme = step.scheme or "http"
         origin = web.origin_for(target, scheme, step.port)
         other = "https" if scheme == "http" else "http"
+        operations = ("headers",) if metadata_only else web.ORIGIN_OPERATIONS
         lines = [
             prefix + "curl " + " ".join(web.plan("curl", operation, origin))
-            for operation in web.ORIGIN_OPERATIONS
+            for operation in operations
         ]
-        lines.append(
-            prefix
-            + "then GET /sitemap.xml, /.well-known/security.txt and one path that should not exist"
-        )
-        lines.append(prefix + references_note(check_references, max_references))
+        if not metadata_only:
+            lines.append(
+                prefix + "then GET /sitemap.xml, /.well-known/security.txt "
+                "and one path that should not exist"
+            )
+            lines.append(prefix + references_note(check_references, max_references))
         lines.append(prefix + f"if {scheme} does not answer, the same queries over {other}")
         if step.tentative:
             note = "unrecognised service: only if the server does not speak first"
@@ -215,6 +218,7 @@ class Session:
         self.budget = None  # the load budget of a scan (execution.budget)
         self.pause = 0.0  # seconds between follow-ups under a reduced load budget
         self.check_references = False  # request what stored pages link to, not only scripts
+        self.metadata_only = False
         self.max_references = web.DEFAULT_MAX_REFERENCES
         self.resume = False  # continuing an earlier run: request only what is still pending
         self.settings: dict = {}  # what a later --resume must compare itself with
@@ -364,6 +368,8 @@ class Session:
     def curl(
         self, origin: str, operation: str, *, required: bool = True, tentative: bool = False
     ) -> bool:
+        if self.metadata_only and operation != "headers":
+            raise web.ExecutionError("Metadata-only mode permits only HTTP HEAD requests.")
         method = web.CURL_OPERATIONS[operation][2]
         label = f"curl {method} {web.display_url(origin, operation)}"
         if self._skip_throttled(label, origin):
@@ -383,6 +389,7 @@ class Session:
                 url=origin,
                 tool_version=version,
                 authorized=True,
+                **({"metadata_only": True} if self.metadata_only else {}),
             )
             self.files(result.files)
             outcome = web.import_result(self.root, "curl", origin, result, operation=operation)
@@ -401,6 +408,8 @@ class Session:
 
     def _send(self, url: str, operation: str) -> str | None:
         """One request that is not a step of its own. Returns why it failed, or None."""
+        if self.metadata_only:
+            raise web.ExecutionError("Metadata-only mode does not request referenced content.")
         try:
             version = self.version(
                 "curl", lambda: web.detect_version(self.root, self.target, "curl")
@@ -438,6 +447,8 @@ class Session:
         Only GET or HEAD without query, on the same origin, under the rules of
         overview.webmap. Stops when the origin asks to be left alone or stops answering.
         """
+        if self.metadata_only:
+            raise web.ExecutionError("Metadata-only mode does not request referenced content.")
         label = f"web content {origin}"
         if self._skip_throttled(label, origin):
             return
@@ -517,6 +528,8 @@ class Session:
         self, url: str, words: Wordlist, options: web.DirOptions, *, required: bool = True
     ) -> bool:
         """Run Gobuster once per base URL: the base directory and, if needed, the origin root."""
+        if self.metadata_only:
+            raise web.ExecutionError("Gobuster is disabled in metadata-only mode.")
         groups = words.groups(url)
         if not groups:
             warn(f"No wordlist entry applies to {url}; gobuster was not run.")
@@ -732,8 +745,9 @@ class Session:
             live.note(console, " " * self.indent + answered)
         else:
             say(answered)
-        for operation in ("root", "robots", "options"):
-            self.curl(origin, operation, required=False)
+        if not self.metadata_only:
+            for operation in ("root", "robots", "options"):
+                self.curl(origin, operation, required=False)
         if words is not None:
             if step.port in selection.WINRM_PORTS:
                 self.records.append(
@@ -745,7 +759,7 @@ class Session:
                 )
             else:
                 self.gobuster(origin, words, options, required=False)
-        if step.port not in selection.WINRM_PORTS:
+        if not self.metadata_only and step.port not in selection.WINRM_PORTS:
             # After enumeration, so that the redirects it found are followed too.
             self.explore(origin, options.delay_ms)
         return origin

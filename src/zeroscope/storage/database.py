@@ -1,6 +1,7 @@
 """Transactional local storage of imports, source bytes, and observations."""
 
 import hashlib
+import json
 import sqlite3
 from contextlib import closing
 from datetime import UTC, datetime
@@ -86,8 +87,31 @@ def read_source(path: Path) -> bytes:
 
 
 def save_import(
-    root: Path, kind: str, source: Path, data: bytes, context: str, observations: Observations
+    root: Path,
+    kind: str,
+    source: Path,
+    data: bytes,
+    context: str,
+    observations: Observations,
+    *,
+    omit_http_body: bool = False,
 ) -> int:
+    if omit_http_body and kind not in {"curl", "har", "burp"}:
+        raise ImportDataError("Body omission is only supported for HTTP imports.")
+    bodies = (
+        [
+            {"size": len(item.body), "sha256": hashlib.sha256(item.body).hexdigest()}
+            if item.body is not None
+            else None
+            for item in observations.resources
+        ]
+        if omit_http_body
+        else []
+    )
+    if omit_http_body and kind in {"har", "burp"}:
+        for body in bodies:
+            if body is not None:
+                body["scope"] = "parsed-prefix"
     digest = hashlib.sha256(data).hexdigest()
     db = root / DATABASE
     try:
@@ -138,13 +162,32 @@ def save_import(
                     "target TEXT NOT NULL, port INTEGER NOT NULL, transport TEXT NOT NULL, "
                     "probe TEXT NOT NULL, name TEXT NOT NULL, value TEXT NOT NULL)"
                 )
+            if omit_http_body:
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS evidence_omissions ("
+                    "import_id INTEGER PRIMARY KEY REFERENCES imports(id), "
+                    "source_size INTEGER NOT NULL, bodies_json TEXT NOT NULL)"
+                )
             cursor = connection.execute(
                 "INSERT INTO imports(kind, source_path, sha256, context, imported_at, original)"
                 " VALUES (?, ?, ?, ?, ?, ?)",
-                (kind, str(source.resolve()), digest, context, datetime.now(UTC).isoformat(), data),
+                (
+                    kind,
+                    str(source.resolve()),
+                    digest,
+                    context,
+                    datetime.now(UTC).isoformat(),
+                    b"" if omit_http_body else data,
+                ),
             )
             import_id = cursor.lastrowid
             assert import_id is not None
+            if omit_http_body:
+                connection.execute(
+                    "INSERT INTO evidence_omissions(import_id, source_size, bodies_json)"
+                    " VALUES (?, ?, ?)",
+                    (import_id, len(data), json.dumps(bodies, sort_keys=True)),
+                )
             if kind == "nmap" and (
                 observations.source_tool_version is not None
                 or observations.source_arguments is not None
@@ -253,7 +296,7 @@ def save_import(
                         resource.size,
                         resource.redirect,
                         resource.content_type,
-                        resource.body,
+                        None if omit_http_body else resource.body,
                     ),
                 ).lastrowid
                 connection.executemany(
@@ -355,7 +398,8 @@ def list_rows(root: Path, kind: str) -> list[tuple]:
         raise ImportDataError(f"Cannot read database: {exc}") from exc
 
 
-def original_evidence(root: Path, import_id: int) -> bytes:
+def evidence_state(root: Path, import_id: int) -> tuple[bytes | None, dict]:
+    """Verify stored bytes, or explicitly describe an intentionally omitted original."""
     db = root / DATABASE
     if not db.exists():
         raise ImportDataError("No imports have been recorded.")
@@ -366,14 +410,96 @@ def original_evidence(root: Path, import_id: int) -> bytes:
             row = connection.execute(
                 "SELECT original, sha256 FROM imports WHERE id = ?", (import_id,)
             ).fetchone()
+            has_omissions = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'evidence_omissions'"
+            ).fetchone()
+            omitted = (
+                connection.execute(
+                    "SELECT source_size, bodies_json FROM evidence_omissions WHERE import_id = ?",
+                    (import_id,),
+                ).fetchone()
+                if has_omissions
+                else None
+            )
+            stored_bodies = (
+                connection.execute(
+                    "SELECT COUNT(*) FROM web_resources WHERE import_id=? AND body IS NOT NULL",
+                    (import_id,),
+                ).fetchone()[0]
+                if omitted
+                else 0
+            )
     except sqlite3.Error as exc:
         raise ImportDataError(f"Cannot read evidence: {exc}") from exc
     if row is None:
         raise ImportDataError(f"Import #{import_id} not found.")
     data, expected = row
+    if omitted:
+        if data != b"" or stored_bodies:
+            raise ImportDataError(f"Omitted evidence #{import_id} contains unexpected bytes.")
+        try:
+            bodies = json.loads(omitted[1])
+            if not isinstance(bodies, list) or type(omitted[0]) is not int or omitted[0] < 0:
+                raise ValueError("Invalid omission metadata")
+            for body in bodies:
+                if body is None:
+                    continue
+                if (
+                    not isinstance(body, dict)
+                    or type(body.get("size")) is not int
+                    or body["size"] < 0
+                    or not isinstance(body.get("sha256"), str)
+                    or len(body["sha256"]) != 64
+                    or any(c not in "0123456789abcdef" for c in body["sha256"])
+                    or body.get("scope") not in (None, "parsed-prefix", "stored-prefix")
+                ):
+                    raise ValueError("Invalid body metadata")
+        except (ValueError, TypeError) as exc:
+            raise ImportDataError(f"Invalid omission metadata for import #{import_id}.") from exc
+        return None, {"state": "omitted", "source_size": omitted[0], "bodies": bodies}
     if not isinstance(data, bytes) or hashlib.sha256(data).hexdigest() != expected:
         raise ImportDataError(f"Evidence hash mismatch for import #{import_id}.")
+    return data, {"state": "verified", "source_size": len(data)}
+
+
+def original_evidence(root: Path, import_id: int) -> bytes:
+    data, state = evidence_state(root, import_id)
+    if state["state"] == "omitted":
+        raise ImportDataError(
+            f"Evidence #{import_id} was intentionally omitted and cannot be restored."
+        )
+    assert data is not None
     return data
+
+
+def body_inventory(root: Path) -> list[dict]:
+    """List HTTP imports and observed body storage without changing any evidence."""
+    db = root / DATABASE
+    if not db.exists():
+        return []
+    try:
+        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as connection:
+            rows = connection.execute(
+                "SELECT i.id, i.kind, COUNT(r.id), "
+                "SUM(CASE WHEN length(r.body) > 0 THEN 1 ELSE 0 END) "
+                "FROM imports i LEFT JOIN web_resources r ON r.import_id = i.id "
+                "WHERE i.kind IN ('curl', 'har', 'burp') GROUP BY i.id ORDER BY i.id"
+            ).fetchall()
+    except sqlite3.Error as exc:
+        raise ImportDataError(f"Cannot inspect body retention: {exc}") from exc
+    result = []
+    for identifier, kind, resources, bodies in rows:
+        _, state = evidence_state(root, identifier)
+        result.append(
+            {
+                "id": identifier,
+                "kind": kind,
+                "resources": resources,
+                "stored_bodies": bodies,
+                "original": state["state"],
+            }
+        )
+    return result
 
 
 def import_details(root: Path, import_id: int) -> dict:

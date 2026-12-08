@@ -14,7 +14,7 @@ from zeroscope.overview.build import build
 from zeroscope.overview.correlate import identification, port_facts
 from zeroscope.overview.webtech import describe as describe_technology
 from zeroscope.overview.windows import describe_ad_service
-from zeroscope.storage.database import original_evidence
+from zeroscope.storage.database import evidence_state
 from zeroscope.storage.views import read_view
 
 BEGIN = "<!-- zeroscope:begin -->"
@@ -194,8 +194,8 @@ def report(root: Path, target: str | None = None, language: str = "es") -> str:
     imports = []
     for item in view.imports:
         try:
-            original_evidence(root, item["id"])
-            integrity = "OK"
+            _, evidence = evidence_state(root, item["id"])
+            integrity = "OK" if evidence["state"] == "verified" else "omitted (not verifiable)"
         except ImportDataError:
             integrity = "ERROR"
         imports.append([item["id"], item["kind"], item["imported_at"], item["sha256"], integrity])
@@ -430,12 +430,12 @@ def report(root: Path, target: str | None = None, language: str = "es") -> str:
         body += f"\n## {heading}\n\n{content}\n"
     body += (
         "\n## Limitaciones\n\nNo se han comprobado el estado actual ni los datos ausentes. "
-        "Las consultas y fragmentos de las URL se omiten; las evidencias originales permanecen "
-        "en el workspace. Revise manualmente los datos antes de compartir.\n"
+        "Las consultas y fragmentos de las URL se omiten; los originales conservados permanecen "
+        "en el workspace. Revise la integridad y las omisiones antes de compartir.\n"
         if es
         else "\n## Limitations\n\nCurrent state and missing information have not been verified. "
-        "URL queries and fragments are omitted; original evidence remains in the workspace. "
-        "Review data manually before sharing.\n"
+        "URL queries and fragments are omitted; retained originals remain in the workspace. "
+        "Review integrity and omissions before sharing.\n"
     )
     return body
 

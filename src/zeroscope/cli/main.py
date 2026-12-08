@@ -22,10 +22,12 @@ from zeroscope.findings.engine import analyze as analyze_findings
 from zeroscope.findings.engine import evidence_metadata, read_findings, review
 from zeroscope.overview.correlate import identification, port_facts
 from zeroscope.parsers import captures, curl, gobuster, nmap
-from zeroscope.reporting.audit import AuditedGroup, read_events
+from zeroscope.reporting.audit import AuditedGroup, link_command_import, read_events
 from zeroscope.reporting.package import export_package
 from zeroscope.reporting.reports import export_obsidian, report, write_managed
 from zeroscope.storage.database import (
+    body_inventory,
+    evidence_state,
     import_details,
     list_rows,
     original_evidence,
@@ -33,6 +35,7 @@ from zeroscope.storage.database import (
     save_import,
     workspace_root,
 )
+from zeroscope.storage.sanitized import sanitized_copy
 from zeroscope.storage.views import read_view
 from zeroscope.ui.terminal import console, error_console, safe, show_banner
 from zeroscope.ui.views import (
@@ -222,7 +225,9 @@ def report_export(
     console.print(Text.assemble(("Report written: ", "green"), safe(destination)))
 
 
-def _import_file(kind: str, source: Path, workspace: Path, context: str = "") -> None:
+def _import_file(
+    kind: str, source: Path, workspace: Path, context: str = "", *, omit_body: bool = False
+) -> None:
     try:
         root = workspace_root(workspace)
         data = read_source(source)
@@ -232,10 +237,15 @@ def _import_file(kind: str, source: Path, workspace: Path, context: str = "") ->
             observations = gobuster.parse(data, context)
         else:
             observations = curl.parse(data, context or None)
-        import_id = save_import(root, kind, source, data, context, observations)
+        import_id = save_import(
+            root, kind, source, data, context, observations, omit_http_body=omit_body
+        )
+        link_command_import(root, import_id)
     except (WorkspaceError, ImportDataError) as exc:
         _show_error(exc)
     console.print(Text.assemble(("Import saved: ", "green"), f"#{import_id} ({kind})"))
+    if omit_body:
+        console.print("Original response and bodies omitted; the input file remains unchanged.")
 
 
 @import_app.command("nmap")
@@ -263,14 +273,27 @@ def import_curl(
     url: Annotated[
         str | None, typer.Option("--url", help="Original response URL, if known.")
     ] = None,
+    omit_body: Annotated[
+        bool,
+        typer.Option(
+            "--omit-body",
+            help="Do not retain the imported response or its body; keep HTTP metadata and hashes.",
+        ),
+    ] = False,
     workspace: WorkspaceOption = Path("."),
 ) -> None:
     """Import HTTP response bytes saved locally."""
-    _import_file("curl", source, workspace, url or "")
+    _import_file("curl", source, workspace, url or "", omit_body=omit_body)
 
 
 def _import_capture(
-    kind: str, source: Path, url: str, names: list[str] | None, workspace: Path
+    kind: str,
+    source: Path,
+    url: str,
+    names: list[str] | None,
+    workspace: Path,
+    *,
+    omit_body: bool = False,
 ) -> None:
     parser = captures.parse_har if kind == "har" else captures.parse_burp
     try:
@@ -283,7 +306,10 @@ def _import_capture(
                 f"{capture.unusable} are unusable). If the capture uses a host name, add --name."
             )
         context = url + ("" if not names else "#NAMES:" + ",".join(sorted(names)))
-        import_id = save_import(root, kind, source, data, context, capture.observations)
+        import_id = save_import(
+            root, kind, source, data, context, capture.observations, omit_http_body=omit_body
+        )
+        link_command_import(root, import_id)
     except (WorkspaceError, ImportDataError) as exc:
         _show_error(exc)
     console.print(
@@ -293,10 +319,13 @@ def _import_capture(
             f"{capture.other_origins} of other origins and {capture.unusable} unusable left out.",
         )
     )
-    console.print(
-        "The capture file is kept unchanged as evidence, including any cookies, tokens or "
-        "form data it holds."
-    )
+    if omit_body:
+        console.print("Original capture and bodies omitted; the input file remains unchanged.")
+    else:
+        console.print(
+            "The capture file is kept unchanged as evidence, including any cookies, tokens or "
+            "form data it holds."
+        )
 
 
 CaptureUrl = Annotated[
@@ -306,6 +335,10 @@ CaptureNames = Annotated[
     list[str] | None,
     typer.Option("--name", help="Host name the capture used for this origin (repeatable)."),
 ]
+OmitBody = Annotated[
+    bool,
+    typer.Option("--omit-body", help="Omit original capture and request and response bodies."),
+]
 
 
 @import_app.command("har")
@@ -313,10 +346,11 @@ def import_har(
     source: Annotated[Path, typer.Argument(help="HAR file saved from a browser or proxy.")],
     url: CaptureUrl,
     name: CaptureNames = None,
+    omit_body: OmitBody = False,
     workspace: WorkspaceOption = Path("."),
 ) -> None:
     """Import the exchanges of one origin from a HAR capture. Sends nothing."""
-    _import_capture("har", source, url, name, workspace)
+    _import_capture("har", source, url, name, workspace, omit_body=omit_body)
 
 
 @import_app.command("burp")
@@ -324,10 +358,11 @@ def import_burp(
     source: Annotated[Path, typer.Argument(help="Burp Suite 'save items' XML file.")],
     url: CaptureUrl,
     name: CaptureNames = None,
+    omit_body: OmitBody = False,
     workspace: WorkspaceOption = Path("."),
 ) -> None:
     """Import the items of one origin saved from Burp Suite. Sends nothing."""
-    _import_capture("burp", source, url, name, workspace)
+    _import_capture("burp", source, url, name, workspace, omit_body=omit_body)
 
 
 def _import_query(kind: str, source: Path, target: str, port: int, workspace: Path) -> None:
@@ -446,7 +481,7 @@ def import_info(
     try:
         root = workspace_root(workspace)
         details = import_details(root, import_id)
-        original_evidence(root, import_id)
+        _, state = evidence_state(root, import_id)
     except (WorkspaceError, ImportDataError) as exc:
         _show_error(exc)
     for label, value in (
@@ -455,12 +490,58 @@ def import_info(
         ("Imported UTC", details["imported_at"]),
         ("Source", details["source_path"]),
         ("SHA-256", details["sha256"]),
-        ("Evidence integrity", "verified"),
+        ("Evidence integrity", "verified" if state["state"] == "verified" else "omitted by choice"),
+        ("Original size (bytes)", state["source_size"]),
         ("Nmap version reported in XML", details["reported_version"] or "unknown"),
         ("Nmap command reported in XML", details["reported_arguments"] or "unknown"),
     ):
         console.print(Text.assemble((label + ": ", "bold"), safe(value)))
+    if state["state"] == "omitted":
+        console.print(
+            "Original and body hashes were recorded, but cannot be verified from this workspace."
+        )
+        for index, body in enumerate(state["bodies"], start=1):
+            if body is not None:
+                scope = f" ({body['scope']})" if body.get("scope") else ""
+                console.print(
+                    f"Body {index}{scope}: {body['size']} bytes; SHA-256 {body['sha256']}"
+                )
     console.print("Component-level probe or NSE provenance is not established by this metadata.")
+
+
+@app.command("retention")
+def retention(workspace: WorkspaceOption = Path(".")) -> None:
+    """List retained HTTP imports that may contain response or request bodies."""
+    try:
+        rows = body_inventory(workspace_root(workspace))
+    except (WorkspaceError, ImportDataError, OSError) as exc:
+        _show_error(exc)
+    table = Table(title="HTTP evidence retention", show_lines=True)
+    for column in ("Import", "Type", "Original", "Stored nonempty bodies"):
+        table.add_column(column)
+    for row in rows:
+        original = (
+            "omitted by choice" if row["original"] == "omitted" else "retained; may include bodies"
+        )
+        table.add_row(str(row["id"]), row["kind"], original, str(row["stored_bodies"]))
+    console.print(table)
+    console.print("External files and audit outputs may also contain bodies; inspect separately.")
+
+
+@app.command("sanitize-workspace")
+def sanitize_workspace(
+    destination: Annotated[Path, typer.Argument(help="New workspace outside the source.")],
+    workspace: WorkspaceOption = Path("."),
+) -> None:
+    """Create a separate metadata-only copy; original evidence is left untouched."""
+    try:
+        root = workspace_root(workspace)
+        result = sanitized_copy(root, destination)
+    except (WorkspaceError, ImportDataError, OSError) as exc:
+        _show_error(exc)
+    console.print(Text.assemble(("Sanitized workspace created: ", "green"), safe(result)))
+    console.print("All original imports, body bytes, raw outputs and findings were omitted.")
+    console.print("Headers and other retained metadata may still contain sensitive information.")
 
 
 @app.command()

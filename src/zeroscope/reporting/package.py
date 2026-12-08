@@ -9,7 +9,7 @@ from pathlib import Path
 from zeroscope.core.observations import ImportDataError
 from zeroscope.reporting.audit import digest, fingerprint, read_events
 from zeroscope.reporting.reports import redact, report
-from zeroscope.storage.database import original_evidence
+from zeroscope.storage.database import evidence_state
 from zeroscope.storage.views import read_view
 
 EXTERNAL_TOOLS = frozenset(
@@ -31,8 +31,8 @@ def export_package(root: Path, output: Path, private: bool = False) -> None:
     manifest = []
     for row in view.imports:
         try:
-            data = original_evidence(root, row["id"])
-            state = "verified"
+            data, metadata = evidence_state(root, row["id"])
+            state = metadata["state"]
         except ImportDataError:
             raise ImportDataError(f"Evidence #{row['id']} failed integrity verification.") from None
         manifest.append(
@@ -42,9 +42,12 @@ def export_package(root: Path, output: Path, private: bool = False) -> None:
                 "sha256": row["sha256"],
                 "imported_at": row["imported_at"],
                 "integrity": state,
+                "source_size": metadata["source_size"],
+                **({"source": row["source_path"], "context": row["context"]} if private else {}),
+                **({"bodies": metadata["bodies"]} if state == "omitted" else {}),
             }
         )
-        if private:
+        if private and data is not None:
             files[f"evidence/{row['id']}.bin"] = data
     if private:
         evidence_root = (root / "evidence").resolve()
@@ -148,6 +151,7 @@ def export_package(root: Path, output: Path, private: bool = False) -> None:
             "redaction may miss secrets. It is not a complete record of output.\n"
         )
         + "Source fingerprints identify captured files, not proof of loaded Python bytecode.\n"
+        + "Intentionally omitted originals cannot be restored or verified from this package.\n"
         + "Events before audit logging was introduced cannot be reconstructed.\n",
     )
     add("SHA256SUMS", "".join(f"{digest(data)}  {name}\n" for name, data in sorted(files.items())))

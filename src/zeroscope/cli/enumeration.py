@@ -498,6 +498,7 @@ def _follow_ups(
     references = {
         "check_references": session.check_references,
         "max_references": session.max_references,
+        "metadata_only": session.metadata_only,
     }
     for kind in selection.KINDS:
         if kind in skip:
@@ -699,6 +700,7 @@ SETTING_NAMES = {
     "load": "--load",
     "wordlist": "the wordlist",
     "service_detection": "service detection",
+    "metadata_only": "--metadata-only",
 }
 
 
@@ -724,6 +726,7 @@ def _plan_lines(
     probe_unknown: bool,
     udp: bool = False,
     check_references: bool = False,
+    metadata_only: bool = False,
 ) -> list[str]:
     """What the command will do, in a few words. The exact commands are in --dry-run."""
     lines = [
@@ -752,7 +755,9 @@ def _plan_lines(
         lines.append("Unrecognised open ports: passive greeting read, then HTTP and HTTPS")
     if follow_words is not None:
         lines.append(f"gobuster ({follow_words.entries} entries) on origins that answer HTTP")
-    if "web" in kinds:
+    if "web" in kinds and metadata_only:
+        lines.append("Web: HEAD only; no content or reference requests")
+    elif "web" in kinds:
         lines.append(
             "Web: also request every same-origin reference (--check-references)"
             if check_references
@@ -767,6 +772,7 @@ def _tips(
     ports_only: bool,
     skipped: frozenset[str],
     wordlist_source: str,
+    metadata_only: bool = False,
 ) -> list[str]:
     tips = []
     if profile == "tcp-basic":
@@ -779,7 +785,7 @@ def _tips(
             "tcp-common checks 1,000 ports and leaves the other 64,535 unexamined; "
             "tcp-full (the default) checks all."
         )
-    if words is None and not ports_only and "web" not in skipped:
+    if words is None and not ports_only and "web" not in skipped and not metadata_only:
         tips.append(
             f"No --wordlist and no default list ({wordlist_source}): web paths are not "
             "enumerated; add --wordlist PATH."
@@ -860,6 +866,9 @@ def scan(
         typer.Option("--tls-port", min=1, max=65535, help="Authorized TLS handshake port."),
     ] = None,
     check_references: CheckReferences = False,
+    metadata_only: Annotated[
+        bool, typer.Option("--metadata-only", help="Use HEAD only; do not request web bodies.")
+    ] = False,
     max_references: MaxReferences = web_execution.DEFAULT_MAX_REFERENCES,
     wordlist: Wordlist = None,
     no_wordlist: Annotated[
@@ -891,6 +900,14 @@ def scan(
 ) -> None:
     """Examine the TCP ports of one authorized IP, identify services and query them."""
     try:
+        if metadata_only and (get or check_references or wordlist or gobuster_method != "HEAD"):
+            raise nmap_execution.ExecutionError(
+                "--metadata-only excludes --get, --check-references and Gobuster."
+            )
+        if metadata_only and service_detection:
+            raise nmap_execution.ExecutionError(
+                "--metadata-only excludes Nmap service detection because it can send HTTP GET."
+            )
         if profile not in nmap_execution.PROFILES:
             raise nmap_execution.ExecutionError("Unsupported scan profile.")
         budget = budgets.resolve(
@@ -924,8 +941,9 @@ def scan(
             raise nmap_execution.ExecutionError("--resume needs the workspace of an earlier scan.")
         previous = _previous_run(root, selected.target, selected.profile) if resume else None
         live.banner(console, "dry run" if dry_run else "running")
-        default, source = None, "turned off by --no-wordlist"
-        if not no_wordlist and not ports_only and "web" not in skipped:
+        default = None
+        source = "disabled by --metadata-only" if metadata_only else "turned off by --no-wordlist"
+        if not metadata_only and not no_wordlist and not ports_only and "web" not in skipped:
             default, source = wordlists.default_path()
         inputs = {
             "method": gobuster_method,
@@ -955,7 +973,7 @@ def scan(
     detect = (
         service_detection
         if service_detection is not None
-        else profile != "tcp-basic" and not ports_only
+        else profile != "tcp-basic" and not ports_only and not metadata_only
     )
     probe_unknown = profile != "tcp-basic"
     detailed = verbose or dry_run
@@ -1014,12 +1032,13 @@ def scan(
                     probe_unknown=probe_unknown,
                     udp=udp,
                     check_references=check_references,
+                    metadata_only=metadata_only,
                 )
             ),
         )
     )
     live.facts(console, rows)
-    for tip in _tips(selected.profile, shown_words, ports_only, skipped, source):
+    for tip in _tips(selected.profile, shown_words, ports_only, skipped, source, metadata_only):
         live.note(console, tip)
     if detailed:
         for tool, path in found.items():
@@ -1066,6 +1085,7 @@ def scan(
     session.budget = budget
     session.pause = budget.pause
     session.check_references = check_references
+    session.metadata_only = metadata_only
     session.max_references = max_references
     session.resume = resume
     session.skip = skipped
@@ -1076,6 +1096,7 @@ def scan(
         "load": budget.load,
         "wordlist": follow_words.sha256 if follow_words else None,
         "service_detection": detect,
+        "metadata_only": metadata_only,
     }
     changed = _changed_settings(previous or {}, session.settings)
     if changed:
@@ -1176,6 +1197,9 @@ def web_command(
         ),
     ] = False,
     check_references: CheckReferences = False,
+    metadata_only: Annotated[
+        bool, typer.Option("--metadata-only", help="Use HEAD only; do not request web bodies.")
+    ] = False,
     max_references: MaxReferences = web_execution.DEFAULT_MAX_REFERENCES,
     dry_run: DryRun = False,
     wordlist: Wordlist = None,
@@ -1206,6 +1230,10 @@ def web_command(
 ) -> None:
     """Query one HTTP(S) URL of the authorized IP and optionally enumerate paths."""
     try:
+        if metadata_only and (get or check_references or wordlist or gobuster_method != "HEAD"):
+            raise nmap_execution.ExecutionError(
+                "--metadata-only excludes --get, --check-references and Gobuster."
+            )
         selected = nmap_execution.plan(target)
         origin = web_execution.endpoint(selected.target, url)
         # The same budget as an integrated scan: a standalone command is not a faster one.
@@ -1237,6 +1265,7 @@ def web_command(
 
         def work(session: Session) -> None:
             session.check_references = check_references
+            session.metadata_only = metadata_only
             session.max_references = max_references
             session.budget = budget
             session.pause = budget.pause

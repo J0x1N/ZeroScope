@@ -264,6 +264,18 @@ def port_rows(
         if "greeting" in item.probes:
             _, banner = greeting_bytes(item, originals)
             if banner and banner.protocol:
+                if banner.ambiguous_product:
+                    highlights.append(
+                        Highlight(
+                            "contradiction",
+                            f"tcp/{number}: greeting contains conflicting product markers",
+                            "The greeting does not establish a product or version; "
+                            "other tool reports remain separate.",
+                            f"tcp/{number} · banner · {_ids(item.probe_imports['greeting'])}",
+                            number,
+                            f"{number:05d}a",
+                        )
+                    )
                 if (
                     probed
                     and (label or "").lower() not in ("ssl", "tls")

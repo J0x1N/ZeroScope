@@ -140,3 +140,32 @@ def test_conflicting_product_markers_do_not_assign_a_product_in_views(tmp_path):
     rendered = report(root, lab.TARGET, language="en")
     services = rendered.split("## Services from all the evidence", 1)[1].split("\n## ", 1)[0]
     assert "UnverifiedDB" not in services and "MariaDB" not in services
+
+
+@pytest.mark.parametrize("method", ["table", "probed"])
+def test_ambiguous_greeting_is_flagged_without_changing_independent_report(tmp_path, method):
+    root = init_workspace(tmp_path / "work")
+    xml = document("mysql").replace(b'method="table"', f'method="{method}"'.encode())
+    nmap_id = lab.store(root, "nmap", xml, "fixture:method", nmap.parse(xml))
+    payload = b"\x0a8.0.36-MariaDB-MySQL\x00" + bytes(30)
+    greeting = len(payload).to_bytes(3, "little") + b"\x00" + payload
+    greeting_id = lab.greeting(root, 3306, greeting)
+
+    overview = build(root, lab.TARGET)
+    (port,) = overview.open_ports
+    if method == "table":
+        assert port.product is None and port.version is None
+    else:
+        assert (port.product, port.version) == ("UnverifiedDB", "99.99")
+    warning = next(
+        item for item in overview.highlights if "conflicting product markers" in item.title
+    )
+    assert warning.kind == "contradiction"
+    assert f"#{greeting_id}" in warning.source
+    assert "other tool reports remain separate" in warning.why
+    assert original_evidence(root, nmap_id) == xml
+    assert original_evidence(root, greeting_id) == greeting
+
+    shown = CliRunner().invoke(app, ["summary", "--all", "-w", str(root)])
+    assert shown.exit_code == 0, (shown.output, shown.exception)
+    assert "conflicting product markers" in " ".join(shown.output.split())

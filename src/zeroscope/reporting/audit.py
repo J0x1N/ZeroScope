@@ -191,6 +191,7 @@ class _CommandAudit:
         self.started_at = datetime.now(UTC).isoformat()
         self.clock = time.monotonic()
         self.roots: list[Path] = []
+        self.import_ids: dict[Path, list[int]] = {}
 
     def attach(self, root: Path) -> None:
         """Persist the start event; a failure must prevent the operation."""
@@ -264,6 +265,8 @@ class _CommandAudit:
                     "evidence": evidence,
                     "generated_files": generated,
                 }
+                if self.import_ids.get(root):
+                    event["import_ids"] = list(self.import_ids[root])
                 if target is not None:
                     event["target"] = target
                 if evidence_error:
@@ -281,6 +284,13 @@ def attach_command_audit(root: Path) -> None:
     """Associate the running CLI invocation with a workspace selected after startup."""
     if _ACTIVE is not None:
         _ACTIVE.attach(root.expanduser().resolve())
+
+
+def link_command_import(root: Path, import_id: int) -> None:
+    """Link an import to the CLI invocation that actually created it."""
+    if _ACTIVE is not None:
+        root = root.expanduser().resolve()
+        _ACTIVE.import_ids.setdefault(root, []).append(import_id)
 
 
 # These commands may select or create their workspace after argument parsing.
