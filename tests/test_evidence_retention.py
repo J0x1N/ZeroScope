@@ -65,9 +65,15 @@ def test_manual_http_omission_keeps_metadata_and_exports_without_body(tmp_path):
     assert info.exit_code == 0 and "omitted by choice" in info.output
     assert hashlib.sha256(body).hexdigest() in "".join(info.output.split())
     report = runner.invoke(app, ["report", "--language", "en", "-w", str(root)])
-    assert (
-        report.exit_code == 0 and "omitted" in report.output and "not verifiable" in report.output
-    )
+    assert report.exit_code == 0
+    output = " ".join(report.output.split())
+    assert "The original marked omitted was not stored" in output
+    assert "SHA-256 hash is not verifiable from this workspace" in output
+    spanish = runner.invoke(app, ["report", "--language", "es", "-w", str(root)])
+    assert spanish.exit_code == 0
+    output_es = " ".join(spanish.output.split())
+    assert "El original indicado como omitido no se almacenó" in output_es
+    assert "no puede verificarse desde este workspace" in output_es
     restored = runner.invoke(
         app, ["evidence", "1", "--output", str(tmp_path / "out"), "-w", str(root)]
     )
@@ -83,11 +89,33 @@ def test_manual_http_omission_keeps_metadata_and_exports_without_body(tmp_path):
         with zipfile.ZipFile(package) as archive:
             manifest = json.loads(archive.read("evidence/manifest.json"))
             assert manifest[0]["integrity"] == "omitted"
+            exported_report = archive.read("reports/overview.md").decode("utf-8")
+            assert "El original indicado como omitido no se almacenó" in exported_report
+            assert "no puede verificarse desde este workspace" in exported_report
             assert ("source" in manifest[0]) is private
             assert manifest[0]["bodies"][0]["sha256"] == hashlib.sha256(body).hexdigest()
             assert "evidence/1.bin" not in archive.namelist()
             assert all(body not in archive.read(name) for name in archive.namelist())
     assert body not in b"".join(p.read_bytes() for p in root.rglob("*") if p.is_file())
+
+
+def test_omission_notice_only_applies_to_relevant_target(tmp_path):
+    root = init_workspace(tmp_path / "work")
+    source = tmp_path / "response.http"
+    source.write_bytes(b"HTTP/1.1 200 OK\r\n\r\nbody")
+    runner = CliRunner()
+    for target, option in (("192.0.2.10", ["--omit-body"]), ("192.0.2.20", [])):
+        imported = runner.invoke(
+            app,
+            ["import", "curl", str(source), "--url", f"http://{target}/", *option, "-w", str(root)],
+        )
+        assert imported.exit_code == 0, (imported.output, imported.exception)
+    for target, expected in (("192.0.2.10", True), ("192.0.2.20", False)):
+        shown = runner.invoke(
+            app, ["report", "--language", "en", "--target", target, "-w", str(root)]
+        )
+        assert shown.exit_code == 0, (shown.output, shown.exception)
+        assert ("original marked omitted" in " ".join(shown.output.split())) is expected
 
 
 def test_incomplete_response_never_creates_import(tmp_path):

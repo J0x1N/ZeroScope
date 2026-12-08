@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 import sqlite3
 import zipfile
 from pathlib import Path
@@ -14,6 +15,22 @@ from typer.testing import CliRunner
 from zeroscope.cli.main import app
 from zeroscope.core.workspace import init_workspace
 from zeroscope.reporting.audit import read_events, record_event
+
+
+@pytest.mark.parametrize("command", ["scan", "web"])
+def test_metadata_only_dry_run_only_plans_head(tmp_path, monkeypatch, command):
+    root = init_workspace(tmp_path / "work")
+    calls = fake_tools(monkeypatch, nmap_xml([(80, "http")]))
+    args = [command, TARGET, "--metadata-only", "--dry-run", "-w", str(root)]
+    if command == "web":
+        args += ["--url", f"http://{TARGET}/catalog"]
+    else:
+        args += ["--profile", "tcp-basic", "--web-url", f"http://{TARGET}/catalog"]
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert "--head" in result.output and not calls
+    assert not re.search(r"\b(?:GET|OPTIONS|gobuster)\b", result.output, re.IGNORECASE)
+    assert "Wordlist entries" not in result.output
 
 
 @pytest.mark.parametrize("kind", ["har", "burp"])

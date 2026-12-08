@@ -238,15 +238,19 @@ def _web_preview(
     check_references: bool = False,
     max_references: int = web_execution.DEFAULT_MAX_REFERENCES,
     load: budgets.Budget | None = None,
+    metadata_only: bool = False,
 ) -> list[str]:
     """Print (through ``echo``) and return the exact explicit web operations."""
     echo(f"Authorized web origin: {web_execution.origin_of(url)}; nothing outside it is requested.")
     base = urlsplit(url).path
     if base:
-        echo(
-            f"Base path: {base}. Wordlist entries beginning with / and entries outside it "
-            "are requested from the origin root; nothing leaves the origin."
-        )
+        if metadata_only:
+            echo(f"Base path: {base}.")
+        else:
+            echo(
+                f"Base path: {base}. Wordlist entries beginning with / and entries outside it "
+                "are requested from the origin root; nothing leaves the origin."
+            )
     if url.startswith("https://"):
         echo("HTTPS certificate trust is not verified for these queries.")
     get = get or check_references
@@ -268,7 +272,8 @@ def _web_preview(
         )
         planned.append(references_note(check_references, max_references))
     if load is not None:
-        planned.append(f"with this load budget ({load.load}): {load.describe_web()}")
+        budget = "HEAD requests one at a time" if metadata_only else load.describe_web()
+        planned.append(f"with this load budget ({load.load}): {budget}")
     for line in planned:
         echo("Planned: " + line)
     return planned
@@ -980,6 +985,7 @@ def scan(
     found = {
         tool: nmap_execution.executable() if tool == "nmap" else shutil.which(tool)
         for tool in ("nmap", "curl", "gobuster", "dig", "ldapsearch")
+        if not (metadata_only and tool == "gobuster")
     }
     _, timeout, description = nmap_execution.PROFILES[selected.profile]
     runs = discovery.blocks(selected.profile)
@@ -992,7 +998,16 @@ def scan(
     ]
     echo = say if detailed else _silent
     if origin:
-        planned += _web_preview(origin, words, options, get, echo, check_references, max_references)
+        planned += _web_preview(
+            origin,
+            words,
+            options,
+            get,
+            echo,
+            check_references,
+            max_references,
+            metadata_only=metadata_only,
+        )
     if tls_port is not None:
         line = (
             f"TLS handshake: {selected.target}:{tls_port}; certificate trust will not be verified."
@@ -1066,6 +1081,8 @@ def scan(
             console.print("Follow-ups on open ports only, shown exactly before they run:")
             for kind, text in CATALOGUE.items():
                 if kind not in skipped:
+                    if metadata_only and kind == "web":
+                        text = "curl HEAD on HTTP(S) ports"
                     say(f"  {kind}: {text}")
             if follow_words is not None:
                 summary = _gobuster_summary(follow_words, options)
@@ -1283,6 +1300,7 @@ def web_command(
                 check_references=check_references,
                 max_references=max_references,
                 load=budget,
+                metadata_only=metadata_only,
             ),
             work,
         )

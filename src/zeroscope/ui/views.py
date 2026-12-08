@@ -354,6 +354,31 @@ def show_target(console: Console, view: ViewData, *, verbose: bool = False) -> N
             for r in latest_ports(view.data["ports"])
         ],
     )
+    nmap_reports = []
+    for row in latest_ports(view.data["ports"]):
+        fact = facts[(row["target"], row["protocol"], row["number"])]
+        if (
+            row.get("service_method") not in (None, "unknown")
+            or row.get("port_based_label")
+            or not (row.get("product") or row.get("version"))
+            or (row.get("product"), row.get("version")) == (fact.product, fact.version)
+        ):
+            continue
+        nmap_reports.append(
+            (
+                f"{row['protocol']}/{row['number']}",
+                row.get("service") or "unknown",
+                " ".join(part for part in (row.get("product"), row.get("version")) if part),
+                f"{service_provenance(row)}; #{row['import_id']}",
+            )
+        )
+    if nmap_reports:
+        table(
+            console,
+            "Separate Nmap reports (not independently verified)",
+            ("Port", "Reported service", "Reported product / version", "Source"),
+            nmap_reports,
+        )
     console.print(
         Text("'target show --verbose' lists every imported record exactly as it was reported."),
         width=_width(console),

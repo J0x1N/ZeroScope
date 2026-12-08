@@ -192,10 +192,12 @@ def report(root: Path, target: str | None = None, language: str = "es") -> str:
     ]
     findings = [[r["id"], r["category"], r["title"], r["review_state"]] for r in view.findings]
     imports = []
+    omitted_originals = False
     for item in view.imports:
         try:
             _, evidence = evidence_state(root, item["id"])
             integrity = "OK" if evidence["state"] == "verified" else "omitted (not verifiable)"
+            omitted_originals |= evidence["state"] == "omitted"
         except ImportDataError:
             integrity = "ERROR"
         imports.append([item["id"], item["kind"], item["imported_at"], item["sha256"], integrity])
@@ -363,7 +365,16 @@ def report(root: Path, target: str | None = None, language: str = "es") -> str:
         ),
         (
             "Historial y evidencias" if es else "History and evidence",
-            _table(["Import", "Type", "UTC", "SHA-256", "Integrity"], imports),
+            _table(["Import", "Type", "UTC", "SHA-256", "Integrity"], imports)
+            + (
+                "\n\nEl original indicado como omitido no se almacenó en este workspace; "
+                "su hash SHA-256 no puede verificarse desde este workspace."
+                if omitted_originals and es
+                else "\n\nThe original marked omitted was not stored in this workspace; "
+                "its SHA-256 hash is not verifiable from this workspace."
+                if omitted_originals
+                else ""
+            ),
         ),
     ]
     if windows_inventory:

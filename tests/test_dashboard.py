@@ -101,6 +101,12 @@ def test_target_details_do_not_merge_unrelated_targets(demo):
     ):
         assert text in result.output
     assert "SHA-256" not in result.output
+    assert "FictionalServer" in result.output
+    assert "Separate Nmap reports" in result.output
+    assert "method unknown" in " ".join(result.output.split())
+    assert "Example Web 1.1" in " ".join(result.output.split())
+    assert "#2" in result.output
+    assert "Example Web 2.0" not in " ".join(result.output.split())
     assert "SHA-256" in command(demo, "target", "show", "192.0.2.10", "--verbose").output
     assert "files.example.test" not in result.output
     assert "second-target" not in result.output
