@@ -81,6 +81,11 @@ zeroscope status /path/to/workspace
 zeroscope import nmap /path/to/nmap.xml --workspace /path/to/workspace
 zeroscope import gobuster /path/to/gobuster.txt --base-url https://example.test --workspace /path/to/workspace
 zeroscope import curl /path/to/response.http --url https://example.test --workspace /path/to/workspace
+zeroscope import har /path/to/session.har --url https://192.0.2.10 --name app.lab.test -w /path/to/workspace
+zeroscope import burp /path/to/items.xml --url http://192.0.2.10:8080 -w /path/to/workspace
+zeroscope import ldap /path/to/ldapsearch.ldif --target 192.0.2.10 -w /path/to/workspace
+zeroscope import dns /path/to/dig.txt --target 192.0.2.10 -w /path/to/workspace
+zeroscope map --target 192.0.2.10 --state pending --relations -w /path/to/workspace
 zeroscope targets --workspace /path/to/workspace
 zeroscope services --workspace /path/to/workspace
 zeroscope resources --workspace /path/to/workspace
@@ -123,6 +128,7 @@ zeroscope inventory -w /path/to/workspace
 zeroscope scan 192.0.2.10 --domain lab.example.test
 zeroscope scan 192.0.2.10 --web-url http://192.0.2.10:8081 --get --tls-port 4443
 zeroscope web 192.0.2.10 --url http://192.0.2.10:8080 --get
+zeroscope web 192.0.2.10 --url http://192.0.2.10:8080 --check-references --load low
 zeroscope web 192.0.2.10 --url http://192.0.2.10:8080 --wordlist ./paths.txt --gobuster-method GET --extensions php,txt
 zeroscope tls 192.0.2.10 --port 443
 zeroscope banner 192.0.2.10 --port 21
@@ -171,7 +177,8 @@ queries. Otherwise the usual meaning of the port number does:
 | 389, 3268 (cleartext), 636, 3269 (TLS) | `ldap` |
 | 53 | `dns` |
 | 3389 | `rdp` |
-| 111 | `rpc` |
+| 111 | `rpc`; then the export list of `mountd`, if the portmapper registers it on TCP |
+| UDP 161 found open by `--udp` | `snmp` (one SNMPv3 engine discovery) |
 
 An open port that matches neither is still looked at (except with `tcp-basic`): a passive greeting
 read and, only if the server does not speak first, HTTP and then HTTPS. Silence there is recorded
@@ -190,7 +197,16 @@ given with `--web-url` applies only to that origin, and the other origins use th
 no response, skipped, omitted, pending or interrupted, with the reason, and open ports that nothing
 identified keep the enumeration marked incomplete. `scan TARGET --resume` continues the latest scan
 of that target in the same workspace: it examines only the ports without a reliable answer,
-identifies only what was not identified and repeats only the queries that did not finish.
+identifies only what was not identified and repeats only the queries that did not finish. Finished
+port blocks are noted as they end, so a killed process does not lose them. Operations already
+completed are not repeated with new settings, and ZeroScope says so when `--skip`, `--load`, the
+wordlist or other settings differ, or when Nmap changed version in between.
+
+**Finished is not the same as complete.** The exit code and the run outcome say how the execution
+ended. The overview, `target show` and the report also give the *reconnaissance coverage*:
+`incomplete` (something applicable is still unknown, such as an open port without an identified
+service), `limited` (only things nobody asked for are missing, such as UDP or referenced pages) or
+`no known gaps`.
 
 | Exit code | Meaning |
 | --- | --- |
@@ -267,21 +283,35 @@ bounds whatever is running.
 | Activity | `--load normal` (default) | `--load low` |
 | --- | --- | --- |
 | Nmap TCP discovery and identification | 500 probes/s, 32 awaiting an answer | 100 probes/s, 8 awaiting |
-| UDP profile | at most 100 probes/s | at most 100 probes/s |
-| Gobuster | 5 workers, 10 ms per worker | 2 workers, 100 ms per worker |
+| UDP profile | at most 100 probes/s, 32 awaiting | at most 100 probes/s, 8 awaiting |
+| Gobuster (in `scan` and in `web`) | 5 workers, 10 ms per worker | 2 workers, 100 ms per worker |
 | Pause between follow-up queries | none | 1 s |
 | `curl`, sockets, TLS, `dig`, `ldapsearch` | one request at a time; 10 s to connect, 30 s per request | same |
+
+`web` takes `--load`, `--max-rate` and `--max-connections` too, and `udp` takes `--load`: a
+standalone command is not a faster one. Single queries (`banner`, `smb`, `tls`, `dns`, `ldap`) send
+one fixed exchange each.
 
 `--max-rate` (1–5,000), `--max-parallelism` (1–256), `--threads` and `--delay` override single
 values; `--max-connections` caps Nmap and Gobuster together. Without `--delay`, Gobuster's delay is
 derived so that its workers stay within `--max-rate`. One ZeroScope execution runs per workspace
 **and per target address**.
 
-The ceilings only lower what Nmap would do: it still slows down and retransmits by itself. Nmap's
-`--max-rate` is an average, not a strict per-second limit. Measured packet by packet in the lab, a
-single block never exceeded 501 connection attempts in a second with a ceiling of 500 (101 with
-100), but during a complete 65,535-port run Nmap once caught up after a stall and sent about 1,000
-in one second (550/s averaged over the busiest 10 seconds). On a fragile target use `--load low`.
+The ceilings only lower what Nmap would do: it still slows down and retransmits by itself. They
+are targets, not guarantees, and they count different things:
+
+| What is counted | What bounds it |
+| --- | --- |
+| TCP connection attempts of a port scan (SYN packets, retransmissions included) | `--max-rate`, as an average |
+| Port-scan probes awaiting an answer | `--max-parallelism` |
+| Connections of version detection (`-sV`) | Nmap paces them itself; `--max-rate` does not describe them |
+| HTTP requests of Gobuster | workers and delay |
+| Other follow-up queries | one at a time |
+
+Measured packet by packet on loopback with a ceiling of 500: complete 65,535-port scans peaked at
+505 attempts in one second, but when ports silently dropped packets Nmap stalled and then caught
+up with 1,070 in one second (557/s over the busiest 10 seconds). On a fragile target use
+`--load low`.
 
 ZeroScope backs off when the target says it is struggling:
 
@@ -308,6 +338,16 @@ which one actually answers (the expected scheme is tried first).
 | root | `GET /` | `scan` follow-up, or `--get` |
 | robots | `GET /robots.txt` | `scan` follow-up, or `--get` |
 | options | `OPTIONS /` | `scan` follow-up, or `--get` |
+| content files | `GET /sitemap.xml`, `/.well-known/security.txt` and one path that should not exist | `scan` follow-up, or `--get` |
+| page resources | `GET` the same-origin scripts, source maps and redirect targets of stored pages | `scan` follow-up, or `--get` |
+| references | also `GET` links, API-looking paths and paths listed in `robots.txt` or a sitemap | only with `--check-references` |
+
+The path that should not exist shows how the server answers for missing pages; answers like it are
+marked `ambiguous` rather than found. Referenced paths are requested without query string, only on
+the same origin, never when they are form targets, write operations of an API description or look
+like actions (logout, delete, reset and similar). At most `--max-references` per origin (500 by
+default, up to 20,000); the rest stays `pending`. Requests stop when the server answers 429 or three
+in a row get no usable answer.
 
 `curl` ignores its configuration file and proxies, never follows redirects, allows only HTTP and
 HTTPS, limits connections to 10 s, requests to 30 s and bodies to 2 MiB. Every status code is
@@ -327,7 +367,7 @@ Gobuster directory enumeration:
 | --- | --- | --- |
 | `--gobuster-method` | `HEAD` | `HEAD` or `GET` |
 | `--threads` | 5 (Gobuster's own default is 10); 10 s per request | 1–100 |
-| `--delay` | 0 ms | 0–10,000 ms between requests of each worker |
+| `--delay` | from the load budget (10 ms with `--load normal`) | 0–10,000 ms between requests of each worker |
 | `--extensions` | none | up to 5 |
 | `--exclude-status` | only 404 hidden | up to 20 extra codes |
 | `--exclude-length` | none | up to 10; `GET` only |
@@ -375,6 +415,19 @@ virtual-host or `Host` header option.
 incorrectly; review the target and wordlist before authorizing. Responses can contain session
 cookies or other sensitive data, which are retained unredacted in the workspace.
 
+### Resource map and imported captures
+
+`zeroscope map` lists every resource of each origin with one state: `verified` (answered),
+`inaccessible` (401, 403 and the like), `ambiguous` (answers like a missing page), `pending`
+(referenced, not requested), `skipped` (referenced, deliberately never requested) or `absent`; and
+with `--relations`, which page referred to what. It reads only the workspace.
+
+`import har` and `import burp` bring in what you captured by hand with a browser or a proxy. Only
+entries of the origin given with `--url` (and the host names added with `--name`) are imported;
+query values are removed, cookie values redacted and request headers not stored. `import ldap` and
+`import dns` take `ldapsearch` and `dig` output. Imported data are marked as not obtained by
+ZeroScope.
+
 ## Other protocols
 
 Each query is fixed, sent before any authentication and recorded with the exact bytes sent and
@@ -390,6 +443,8 @@ and review status.
 | `netbios` (scan) | one node status request to UDP 137 | names with their roles, MAC address |
 | `rdp` (scan) | the X.224 negotiation request, then only the TLS handshake | selected security layer, certificate; no CredSSP, NTLM or logon |
 | `rpc` (scan) | portmapper `DUMP`, what `rpcinfo -p` asks | registered programs, versions and ports |
+| `nfs` (scan, after `rpc`) | MOUNT `EXPORT`, what `showmount -e` asks; nothing is mounted | exported paths and the clients allowed |
+| `snmp` (scan `--udp`) | one SNMPv3 engine discovery; **no community string, user or password** | engine identifier, vendor number, boots and uptime |
 | `dns` | `dig` to the target over TCP with recursion disabled: reverse lookup of the target, plus `SOA`/`NS` for `--domain` | status and records returned |
 | `ldap` | `ldapsearch -x` base-scope read of the rootDSE (anonymous bind), cleartext or `ldaps` (certificate not verified), fixed attribute list | naming contexts, host and server names, functional levels, SASL mechanisms, vendor |
 
@@ -419,11 +474,11 @@ NetBIOS answers, DNS records, certificates and what remains to verify. It sends 
 that a server declares domain-controller attributes **only** when its rootDSE publishes them;
 open ports never establish that.
 
-**Deliberately disabled:** NSE script scans (`-sC`, `--script`); SNMP queries (require community
-strings, which amounts to trying credentials); SMB share and user listing and anonymous sessions
+**Deliberately disabled:** NSE script scans (`-sC`, `--script`); SNMP reads (require community
+strings or users, which amounts to trying credentials); SMB share and user listing and anonymous sessions
 (access to potentially sensitive data); NTLM session setup; FTP and any other login, including
-anonymous (authentication); DNS zone transfers (bulk data retrieval); NFS export listing. Run such
-checks manually if the rules allow them, document them, and import the supported outputs.
+anonymous (authentication); DNS zone transfers (bulk data retrieval); mounting NFS exports. Run
+such checks manually if the rules allow them, document them, and import the supported outputs.
 
 ## Terminal output
 
@@ -452,7 +507,7 @@ The final overview has fixed sections, in the order a person reads them:
 
 | Section | What it shows |
 | --- | --- |
-| Header, target panel | Name, slogan, version and run state; target, **every open port**, workspace, profile, run time and how the scope was authorized |
+| Header, target panel | Name, slogan, version, run outcome and coverage; target, **every open port**, workspace, profile, run time, how the scope was authorized and what is still unknown or was not requested |
 | Incomplete coverage | Only when there is something not to assume: ports not examined or unreliable, open ports nobody identified, queries not run, failed or partial steps, an interrupted run |
 | Cards | Open ports (TCP and UDP counted apart), ports not open or not examined, services (confirmed or label only), distinct web paths, highlights to review, evidence |
 | Ports and services | `PORT STATE SERVICE PRODUCT VERSION SOURCE` for open ports; closed and filtered ports are only counted. The UDP line keeps `open`, `closed`, `filtered` and `open\|filtered` apart |
@@ -474,6 +529,9 @@ followed. Up to 256 KiB of each body are analysed; the stored evidence stays com
 
 How to read it:
 
+- `summary`, `target show`, `services`, `dashboard`, `findings` and the report use one correlation
+  of all the evidence of a port, so they name it the same way. Imported records are never changed;
+  `target show --verbose` lists them as they were reported.
 - Every value says where it came from. **Confirmed** means a ZeroScope query or an imported Nmap
   probe identified the protocol. **Declared** values are what a server says about itself (a banner,
   a `Server` header, a certificate); they can be wrong and are never verified. A **port label** is
@@ -553,7 +611,12 @@ queried.
 
 DNS, LDAP/LDAPS, SMB, NetBIOS and RPC are checked against real daemons (dnsmasq, slapd, Samba,
 rpcbind) with `scripts/lab/real-services.sh`, **only on a disposable system**: it needs root.
-NetBIOS needs the system's own non-loopback address (`ZEROSCOPE_LAB_ADDRESS`). Without Nmap and
+NetBIOS needs the system's own non-loopback address (`ZEROSCOPE_LAB_ADDRESS`).
+`ZEROSCOPE_LAB_DISPOSABLE=1 bash scripts/lab/real-services-extra.sh start|ad|stop DIR` starts
+further real daemons (vsftpd, Postfix, Dovecot, xrdp, snmpd, rpcbind with NFS-Ganesha, Redis,
+memcached, MariaDB, PostgreSQL) or, with `ad`, a Samba AD domain controller. It changes system
+configuration, so use a container you will throw away; the packages it needs are listed in its
+header. Without Nmap and
 Gobuster (for example on Windows) `scripts/lab/services.py` can still be used with `zeroscope web`,
 `tls` and `banner`, followed by `summary`, `report export`, `audit export` and
 `scripts/lab/verify_audit.py`.

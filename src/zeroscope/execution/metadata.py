@@ -233,8 +233,62 @@ def parse_rpc_dump(reply: bytes, xid: int) -> list[tuple[str, str]]:
 
 def rpc(exchange: Exchange, connection, xid: int) -> None:
     exchange.send(connection, rpc_dump_request(xid))
+    exchange.attributes = parse_rpc_dump(_record(exchange, connection), xid)
+
+
+MOUNT_PROGRAM, MOUNT_EXPORT = 100005, 5
+MAX_EXPORTS = 200
+
+
+def mount_export_request(xid: int, version: int) -> bytes:
+    """MOUNT EXPORT: the list ``showmount -e`` prints. Nothing is mounted."""
+    call = struct.pack(">10I", xid, 0, 2, MOUNT_PROGRAM, version, MOUNT_EXPORT, 0, 0, 0, 0)
+    return struct.pack(">I", 0x80000000 | len(call)) + call
+
+
+def parse_mount_exports(reply: bytes, xid: int) -> list[tuple[str, str]]:
+    offset = 0
+
+    def number() -> int:
+        nonlocal offset
+        if len(reply) < offset + 4:
+            raise ProtocolError("the export list is incomplete")
+        value = struct.unpack_from(">I", reply, offset)[0]
+        offset += 4
+        return value
+
+    def text() -> str:
+        nonlocal offset
+        size = number()
+        if size > 1024 or len(reply) < offset + size:
+            raise ProtocolError("the export list is incomplete")
+        value = _printable(reply[offset : offset + size])
+        offset += size + 3 & ~3
+        return value
+
+    if number() != xid or number() != 1 or number() != 0:
+        raise ProtocolError("the RPC call was not accepted")
+    number()  # verifier flavour
+    verifier = number()
+    offset += verifier + 3 & ~3
+    if number() != 0:
+        raise ProtocolError("mountd did not answer the export request")
+    exports = []
+    while number() == 1:
+        path, groups = text(), []
+        while number() == 1:
+            groups.append(text())
+        shown = ", ".join(groups[:20]) or "everyone"
+        exports.append(("nfs_export", f"{path} for {shown}"))
+        if len(exports) >= MAX_EXPORTS:
+            break
+    return exports or [("nfs_export", "none")]
+
+
+def _record(exchange: Exchange, connection) -> bytes:
+    """One RPC reply over TCP: record marking, bounded in size and time."""
     payload = bytearray()
-    start = 0
+    start = len(exchange.response)
     deadline = time.monotonic() + TIMEOUT
     while True:
         # Record marking: a 4-byte length per fragment, the top bit set on the last one.
@@ -248,12 +302,85 @@ def rpc(exchange: Exchange, connection, xid: int) -> None:
             payload += exchange.response[start + 4 : start + 4 + size]
             start += 4 + size
             if marker & 0x80000000:
-                exchange.attributes = parse_rpc_dump(bytes(payload), xid)
-                return
+                return bytes(payload)
         if time.monotonic() > deadline or len(exchange.response) >= LIMIT:
             raise ProtocolError("the RPC reply did not end within the limits")
         if not exchange.receive(connection):
             raise ProtocolError("connection closed during the RPC reply")
+
+
+def nfs(exchange: Exchange, connection, xid: int, version: int) -> None:
+    exchange.send(connection, mount_export_request(xid, version))
+    exchange.attributes = parse_mount_exports(_record(exchange, connection), xid)
+
+
+# The SNMPv3 discovery message of RFC 3414: no community, no user name, no password. It is the
+# same payload as the reviewed Nmap probe SNMPv3GetRequest.
+SNMP_DISCOVERY = bytes.fromhex(
+    "303a020103300f02024a69020300ffe30401040201030410300e040002010002010004000400040030"
+    "12040004 00a00c020237f00201000201003000".replace(" ", "")
+)
+ENTERPRISES = {
+    9: "Cisco",
+    11: "Hewlett-Packard",
+    311: "Microsoft",
+    674: "Dell",
+    2011: "Huawei",
+    2636: "Juniper",
+    6876: "VMware",
+    8072: "Net-SNMP",
+    12356: "Fortinet",
+    14988: "MikroTik",
+}
+
+
+def _tlv(data: bytes, offset: int) -> tuple[int, bytes, int]:
+    """One BER tag-length-value: (tag, value, offset after it)."""
+    if offset + 2 > len(data):
+        raise ProtocolError("the SNMP message is incomplete")
+    tag, length = data[offset], data[offset + 1]
+    offset += 2
+    if length & 0x80:
+        count = length & 0x7F
+        if not 1 <= count <= 3 or offset + count > len(data):
+            raise ProtocolError("the SNMP message is incomplete")
+        length = int.from_bytes(data[offset : offset + count], "big")
+        offset += count
+    if offset + length > len(data):
+        raise ProtocolError("the SNMP message is incomplete")
+    return tag, data[offset : offset + length], offset + length
+
+
+def parse_snmp_engine(reply: bytes) -> list[tuple[str, str]]:
+    tag, message, _ = _tlv(reply, 0)
+    if tag != 0x30:
+        raise ProtocolError("the answer is not an SNMP message")
+    _, version, offset = _tlv(message, 0)
+    if version != b"\x03":
+        raise ProtocolError("the answer is not an SNMPv3 message")
+    _, _, offset = _tlv(message, offset)  # message header
+    _, wrapped, _ = _tlv(message, offset)  # security parameters, an octet string
+    _, security, _ = _tlv(wrapped, 0)
+    _, engine, offset = _tlv(security, 0)
+    _, boots, offset = _tlv(security, offset)
+    _, uptime, _ = _tlv(security, offset)
+    if not 5 <= len(engine) <= 32:
+        raise ProtocolError("the SNMP engine identifier is not valid")
+    attributes = [("engine_id", engine.hex())]
+    if engine[0] & 0x80:
+        enterprise = int.from_bytes(engine[:4], "big") & 0x7FFFFFFF
+        name = ENTERPRISES.get(enterprise)
+        attributes.append(("enterprise", f"{enterprise} ({name})" if name else str(enterprise)))
+        kind, rest = engine[4], engine[5:]
+        if kind == 1 and len(rest) == 4:
+            attributes.append(("engine_ipv4", ".".join(map(str, rest))))
+        elif kind == 3 and len(rest) == 6:
+            attributes.append(("engine_mac", "-".join(f"{byte:02x}" for byte in rest)))
+        elif kind == 4:
+            attributes.append(("engine_text", _printable(rest)))
+    attributes.append(("engine_boots", str(int.from_bytes(boots, "big"))))
+    attributes.append(("engine_uptime_seconds", str(int.from_bytes(uptime, "big"))))
+    return attributes
 
 
 def netbios_request(transaction: int) -> bytes:

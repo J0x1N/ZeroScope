@@ -17,7 +17,9 @@ from zeroscope.core.workspace import (
 
 DATABASE = Path(".zeroscope") / "zeroscope.sqlite3"
 MAX_INPUT_SIZE = 50 * 1024 * 1024
-SERVICE_KINDS = frozenset({"greeting", "smb", "dns", "ldap", "starttls", "rdp", "rpc", "netbios"})
+SERVICE_KINDS = frozenset(
+    {"greeting", "smb", "dns", "ldap", "starttls", "rdp", "rpc", "netbios", "nfs", "snmp"}
+)
 
 SCHEMA = (
     """CREATE TABLE imports (
@@ -233,6 +235,12 @@ def save_import(
                             for name, output in port.scripts
                         ),
                     )
+            if any(resource.method for resource in observations.resources):
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS web_request_metadata ("
+                    "resource_id INTEGER PRIMARY KEY REFERENCES web_resources(id), "
+                    "method TEXT NOT NULL, parameters TEXT NOT NULL)"
+                )
             for resource in observations.resources:
                 resource_id = connection.execute(
                     "INSERT INTO web_resources(import_id, url, path, status, size, redirect,"
@@ -253,6 +261,12 @@ def save_import(
                     " VALUES (?, ?, ?, ?)",
                     ((import_id, resource_id, name, value) for name, value in resource.headers),
                 )
+                if resource.method:
+                    connection.execute(
+                        "INSERT INTO web_request_metadata(resource_id, method, parameters)"
+                        " VALUES (?, ?, ?)",
+                        (resource_id, resource.method, "\n".join(resource.parameters)),
+                    )
             return import_id
     except sqlite3.Error as exc:
         raise ImportDataError(f"Cannot store import: {exc}") from exc
@@ -277,7 +291,8 @@ QUERIES = {
     "resources": (
         "SELECT COALESCE(url, path, '(unknown)'), status, COALESCE(size, ''),"
         " COALESCE(redirect, ''), COALESCE(content_type, ''), import_id"
-        " FROM web_resources ORDER BY import_id, id"
+        " FROM web_resources WHERE import_id NOT IN"
+        " (SELECT id FROM imports WHERE context LIKE '%#NOTFOUND') ORDER BY import_id, id"
     ),
     "imports": (
         "SELECT id, kind, imported_at, source_path, sha256, context FROM imports ORDER BY id"

@@ -4,7 +4,8 @@
 Usage: python measure.py WORKSPACE MODE [MODE ...] [--stats LOG ...] [--syn REPORT]
 
 MODE is a key of services.INVENTORY. Every number comes from the workspace, from the STATS line
-the fictional services print on exit, or from the report syn_meter.py writes.
+the fictional services print on exit, or from the report syn_meter.py writes. The "matrix" entry
+lists, port by port and path by path, what was expected and what was recorded.
 Exit status 1 when an expected open port is missing, a protocol is identified wrongly or stored
 evidence does not match its hash.
 """
@@ -12,9 +13,13 @@ evidence does not match its hash.
 import argparse
 import json
 import sys
+from collections import Counter
 from pathlib import Path
 
-from services import INVENTORY
+# The interpreter may be started with -I or -P (pipx), which leaves this directory off sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from services import INVENTORY  # noqa: E402
 
 from zeroscope.overview.build import build
 
@@ -36,6 +41,23 @@ FAMILIES = {
     "domain": "dns",
     "dns": "dns",
     "rpcbind": "rpcbind",
+    "ftp": "ftp",
+    "pop3": "pop3",
+    "pop3s": "pop3",
+    "imap": "imap",
+    "imaps": "imap",
+    "mysql": "mysql",
+    "mysql protocol": "mysql",
+    "postgresql": "postgresql",
+    "redis": "redis",
+    "memcached": "memcached",
+    "memcache": "memcached",
+    "nfs": "nfs",
+    "mountd": "mountd",
+    "snmp": "snmp",
+    "kerberos-sec": "kerberos",
+    "msrpc": "msrpc",
+    "globalcatldap": "ldap",
 }
 
 
@@ -52,7 +74,7 @@ def main() -> int:
     parser.add_argument("--syn", type=Path)
     parser.add_argument("--target", default=TARGET, help="The lab's own address.")
     options = parser.parse_args()
-    data = build(options.workspace, options.target)
+    data = build(options.workspace.resolve(), options.target)
     expected: dict[int, str | None] = {}
     web: dict[int, list[str]] = {}
     udp: list[int] = []
@@ -63,11 +85,25 @@ def main() -> int:
     rows = {row.number: row for row in data.ports if row.protocol == "tcp" and row.state == "open"}
     missing = sorted(set(expected) - set(rows))
     correct, wrong, unknown = [], [], []
+    named = 0  # identifications ZeroScope claims
+    matrix = []
     for number in sorted(set(expected) & set(rows)):
         row, wanted = rows[number], expected[number]
+        matrix.append(
+            {
+                "port": number,
+                "expected": wanted or "unidentified",
+                "recorded": row.service if row.confirmed else None,
+                "tentative": row.tentative,
+                "product": " ".join(x for x in (row.product, row.version) if x) or None,
+                "evidence": row.source,
+                "cause": row.cause,
+            }
+        )
         if not row.confirmed:
             (correct if wanted is None else unknown).append(number)
             continue
+        named += 1
         got = family(row.service)
         # A TLS web server answers as both; either name is right for it.
         acceptable = {wanted, "http"} if wanted == "https" else {wanted}
@@ -83,24 +119,38 @@ def main() -> int:
         "identified_correctly": len(correct),
         "identified_wrongly": wrong,
         "left_unidentified": unknown,
+        "claimed_identifications": named,
+        "false_identifications": len(wrong),
     }
     paths_known = paths_seen = 0
-    unverified: list[str] = []
+    states: Counter = Counter()
+    pending: list[str] = []
     for port, paths in web.items():
-        observed = {
-            row.path.split("?")[0]
+        resources = {
+            item.path: item
             for origin in data.web
             if origin.port == port
-            for row in origin.rows
+            for item in origin.map.resources
         }
-        paths_known += len(paths)
-        paths_seen += len(observed & set(paths))
-        for origin in data.web:
-            if origin.port == port:
-                unverified += [r.value for r in origin.content.links if r.observed is None]
+        for path in paths:
+            found = resources.get(path)
+            seen = found is not None and found.state in ("verified", "inaccessible")
+            paths_known += 1
+            paths_seen += seen
+            matrix.append(
+                {
+                    "port": port,
+                    "path": path,
+                    "recorded": found.state if found else "not recorded",
+                    "status": found.status if found else None,
+                }
+            )
+        states.update(item.state for item in resources.values())
+        pending += [item.path for item in resources.values() if item.state == "pending"]
     result["web_paths_known"] = paths_known
     result["web_paths_observed"] = paths_seen
-    result["web_references_unverified"] = sorted(set(unverified))
+    result["web_resource_states"] = dict(sorted(states.items()))
+    result["web_resources_pending"] = sorted(set(pending))
     if udp:
         states = {row.number: row.state for row in data.ports if row.protocol == "udp"}
         result["udp_open_expected"] = udp
@@ -111,6 +161,11 @@ def main() -> int:
         for o in data.run.operations
         if o.get("status") != "completed"
     ]
+    result["coverage"] = {
+        "verdict": data.gaps.verdict,
+        "unfinished": list(data.gaps.unfinished),
+        "not_requested": list(data.gaps.not_requested),
+    }
     result["duration_seconds"] = data.run.seconds
     result["outcome"] = data.run.outcome
     result["evidence"] = (
@@ -123,6 +178,7 @@ def main() -> int:
                 result[f"server_load ({path.stem})"] = json.loads(line[6:])
     if options.syn and options.syn.is_file():
         result.update(json.loads(options.syn.read_text(encoding="utf-8")))
+    result["matrix"] = matrix
     print(json.dumps(result, indent=2))
     failed = missing or wrong or data.evidence.damaged
     failed = failed or result.get("udp_reported_closed_but_open")

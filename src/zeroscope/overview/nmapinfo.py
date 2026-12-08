@@ -37,6 +37,7 @@ class Service:
     product: str = ""
     version: str = ""
     extrainfo: str = ""
+    fingerprint: str = ""  # Nmap's servicefp: answers that no signature matched
 
     @property
     def label(self) -> str:
@@ -90,11 +91,10 @@ def services(xml: bytes) -> dict[tuple[str, int], Service]:
             number, element = port.get("portid") or "", port.find("service")
             if element is None or not (number.isascii() and number.isdigit()):
                 continue
+            fields = ("name", "tunnel", "method", "product", "version", "extrainfo")
             found[(port.get("protocol") or "", int(number))] = Service(
-                *(
-                    element.get(name) or ""
-                    for name in ("name", "tunnel", "method", "product", "version", "extrainfo")
-                )
+                *(element.get(name) or "" for name in fields),
+                fingerprint=element.get("servicefp") or "",
             )
     except (ElementTree.ParseError, DefusedXmlException, ValueError):
         return {}

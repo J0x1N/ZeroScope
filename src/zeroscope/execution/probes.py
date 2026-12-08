@@ -30,7 +30,7 @@ GREETING_LIMIT = 4096
 SMB_LIMIT = 64 * 1024
 SMB_DIALECTS = {0x0202: "SMB 2.0.2", 0x0210: "SMB 2.1", 0x0300: "SMB 3.0", 0x0302: "SMB 3.0.2"}
 SMB_HEADER = struct.Struct("<4sHHIHHIIQIIQ16s")
-PROBES = ("greeting", "smb", "starttls", "rdp", "rpc", "netbios")
+PROBES = ("greeting", "smb", "starttls", "rdp", "rpc", "netbios", "nfs", "snmp")
 # Name each query is recorded under.
 NAMES = {
     "greeting": "greeting",
@@ -39,8 +39,11 @@ NAMES = {
     "rdp": "rdp-negotiate",
     "rpc": "rpc-dump",
     "netbios": "netbios-status",
+    "nfs": "nfs-exports",
+    "snmp": "snmp-engine",
 }
-DATAGRAM = frozenset({"netbios"})
+DATAGRAM = frozenset({"netbios", "snmp"})
+MOUNT_VERSIONS = ("1", "2", "3")
 
 
 def validate(target: str, port: int) -> tuple[str, int]:
@@ -145,6 +148,12 @@ def _converse(connection, probe: str, variant: str | None, exchange) -> None:
         metadata.rdp(exchange, connection)
     elif probe == "rpc":
         metadata.rpc(exchange, connection, uuid.uuid4().int & 0xFFFFFFFF)
+    elif probe == "nfs":
+        metadata.nfs(exchange, connection, uuid.uuid4().int & 0xFFFFFFFF, int(variant))
+    elif probe == "snmp":
+        exchange.send(connection, metadata.SNMP_DISCOVERY)
+        exchange.receive(connection)
+        exchange.attributes = metadata.parse_snmp_engine(bytes(exchange.response))
     else:
         transaction = uuid.uuid4().int & 0xFFFF
         exchange.send(connection, metadata.netbios_request(transaction))
@@ -164,7 +173,8 @@ def run(
     """Perform one fixed query, retaining the exact bytes sent and received."""
     root = workspace_root(root)
     target, port = validate(target, port)
-    if probe not in PROBES or (probe == "starttls") != (variant in metadata.MAIL):
+    expected = {"starttls": tuple(metadata.MAIL), "nfs": MOUNT_VERSIONS}.get(probe, (None,))
+    if probe not in PROBES or variant not in expected:
         raise ExecutionError("Unsupported socket query.")
     if authorized is not True:
         raise ExecutionError("Explicit authorization is required.")

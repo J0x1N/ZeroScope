@@ -237,7 +237,10 @@ only reads, `summary` and `inventory` also work on workspaces filled by manual i
 | Module | Role |
 | --- | --- |
 | `overview.model` | Dataclasses (`Overview`, `PortRow`, `WebOrigin`, `Highlight`, `CoverageRow`, ...) and the provenance vocabulary |
-| `overview.build` | Port inventory, web grouping, highlights, coverage and evidence derived from SQLite, the audit log and the stored originals |
+| `overview.correlate` | What each port is, from all its evidence together; the single source for `summary`, `target show`, `services`, `dashboard`, the observation rules and reports |
+| `overview.identify` | Why an open port has no identification, and what the evidence only suggests (shown as tentative) |
+| `overview.webmap` | One state per web resource (verified, inaccessible, ambiguous, pending, skipped, absent), relations, and what may still be requested |
+| `overview.build` | Port inventory, web grouping, highlights, coverage, gaps and evidence derived from SQLite, the audit log and the stored originals |
 | `overview.banner` | Names a greeting only when it is self-describing (SSH, FTP, SMTP, POP3, IMAP, RFB/VNC, Telnet option negotiation, MySQL/MariaDB handshake); the product and version are the words the server printed |
 | `overview.webinfo` | Title, `generator`, `X-Powered-By`, `robots.txt` entries, `Allow` from a bounded body; repeats declared values, requests nothing |
 | `overview.nmapinfo` | `extraports` and `scaninfo` from the stored Nmap XML, to say how much of the port space a run covered (defusedxml, bounded ranges) |
@@ -246,7 +249,20 @@ only reads, `summary` and `inventory` also work on workspaces filled by manual i
 | `overview.certificate` | Bounded DER reader (size, depth, element count): subject, issuer, validity, key, names, SHA-256. Descriptive only |
 | `ui.overview` | Rich renderer; chooses a layout from the terminal width and a Unicode or ASCII symbol set |
 | `ui.live` | One-line step output for `scan` (`step`, `counter`, `facts`, `tools`, `note`) |
-| `cli.summary` | The `summary`, `inventory` and `windows` commands |
+| `cli.summary` | The `summary`, `inventory`, `windows` and `map` commands |
+| `parsers.captures` | HAR and Burp XML imports, limited to the authorized origin, with secrets removed |
+
+**One correlation.** `overview.correlate` reads the latest record of each port together with the
+greeting, certificate, protocol and HTTP answers recorded for it. Imported rows are never rewritten.
+The observation rules receive the same result as `data["services"]`; each observation cites the
+correlated record, earlier records that said the same and one record of each other kind of evidence.
+The rules about duplicates, changes and contradictions keep comparing the imported rows.
+
+**Execution and coverage.** The run outcome says how the commands ended. `Overview.gaps` separates
+what is still unknown (`unfinished`: ports left, steps or operations not finished, open ports without
+an identified service) from what nobody asked for (`not_requested`: ports outside the profile, UDP,
+references, path enumeration). The verdict is `incomplete`, `limited` or `no known gaps`; it never
+says that a target is fully known.
 
 **Provenance, not scores.** Every value carries one of five words: *confirmed* (ZeroScope sent a
 query and the server answered in that protocol), *declared* (the server or page states it about
@@ -305,7 +321,7 @@ as lines, never with live-updating widgets.
 | `execution.sensitive` | One list of ports and answering services that get no probe and no query |
 | `execution.metadata` | Fixed pre-authentication exchanges (mail upgrade, RDP, RPC, NetBIOS) and their bounded parsers |
 | `execution.selection` | Chooses queries by what answered, else by port number; the extension point for a new protocol family |
-| `execution.budget` | One load budget from which Nmap and Gobuster take their ceilings |
+| `execution.budget` | One load budget from which Nmap and Gobuster take their ceilings, in `scan` and in the standalone `web` and `udp` commands |
 
 A new protocol family needs a fixed operation (no free arguments), a parser with bounds, a
 selection rule, a side-effect entry in the compliance matrix and a test against a stand-in and,
@@ -314,8 +330,11 @@ where possible, a real daemon.
 **Coverage ledger.** `Session.operation(kind, port, status, reason)` keeps one state per applicable
 query: pending, completed, partial, failed, no response, skipped, omitted, not run or interrupted.
 It is written into the `run-summary` event together with the port coverage, the UDP states and the
-load budget. `--resume` reads the latest such event: examined port ranges, discovery and
-identification imports and completed queries are not repeated. The overview compares the two
+load budget, the settings of the run and the load events (rate limiting, a silent target, a tool
+stopped early). `--resume` reads the latest such event: examined port ranges, discovery and
+identification imports and completed queries are not repeated, and differences in settings or Nmap
+version are announced. A `scan-checkpoint` event after each finished port block covers a process
+that is killed before it can write its summary. The overview compares the two
 latest scans of a target; a port that the newer run did not examine is not reported as closed.
 
 ### Performance (phase 9)

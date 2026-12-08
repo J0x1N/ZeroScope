@@ -6,6 +6,7 @@ examined: a port is only called closed when a probe of this run got that answer.
 """
 
 import time
+import uuid
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -20,6 +21,7 @@ from zeroscope.execution import nmap as nmap_execution
 from zeroscope.execution import ports as port_ranges
 from zeroscope.overview import nmapinfo
 from zeroscope.parsers import nmap
+from zeroscope.reporting.audit import record_event
 from zeroscope.storage.database import original_evidence
 from zeroscope.ui import live
 from zeroscope.ui.terminal import console, error_console, safe
@@ -28,6 +30,9 @@ MAX_CONSECUTIVE_FAILURES = 2  # two failed blocks in a row: the problem is not o
 CANARIES = 3  # open ports tried before concluding that the target stopped answering
 NOT_A_SERVICE = frozenset({"", "unknown", "tcpwrapped"})
 DETECTION_LABEL = f"nmap {nmap_execution.SERVICE_DETECTION}"
+
+
+CHECKPOINT = "scan-checkpoint"  # audit record of the blocks finished so far
 
 
 @dataclass
@@ -78,6 +83,7 @@ class Discovery:
             "imports": list(self.imports),
             "gave_up": self.gave_up,
             "stopped": self.stopped,
+            "tool_version": self.tool_version,
             "service_detection": {**(self.detection or {}), "imports": list(self.detections)}
             if self.detection or self.detections
             else None,
@@ -191,6 +197,12 @@ def run(
         )
         found.tool_version = version
         say(f"Running {profile} with {version}...")
+        earlier = (previous or {}).get("tool_version")
+        if earlier and earlier != version:
+            warn(
+                f"--resume: the earlier ports were examined with {earlier}, the rest with "
+                f"{version}. Their records say which."
+            )
         planned = remaining(found) if previous else blocks(profile)
         if previous:
             live.note(
@@ -286,6 +298,7 @@ def _run_blocks(
                 found.observed += sum(len(host.ports) for host in observations.hosts)
                 found.suspect.extend(block)
                 found.silent = True
+                session.load_events.append(f"the target stopped answering during {what}")
                 found.stopped = (
                     f"the target stopped answering after {what}; the results of that block are "
                     "unreliable and the rest was not attempted"
@@ -295,10 +308,32 @@ def _run_blocks(
             if paused and index not in repeated:
                 # What was reported closed or filtered during the silence cannot be trusted.
                 repeated.add(index)
+                session.load_events.append(
+                    f"the target was silent for a while during {what}; examined again"
+                )
                 warn(f"The target answers again; {what} is examined once more.")
                 continue
         _accept(session, found, block, result, import_id, observations, elapsed)
         index += 1
+        if index < len(planned):
+            _checkpoint(session, found, target)
+
+
+def _checkpoint(session: Session, found: Discovery, target: str) -> None:
+    """Keep what is already examined, in case the process is killed before it can summarise."""
+    record_event(
+        session.root,
+        {
+            "event_id": uuid.uuid4().hex,
+            "status": "completed",
+            "command": "zeroscope",
+            "tool": "ZeroScope",
+            "operation": CHECKPOINT,
+            "target": target,
+            "workspace": str(session.root),
+            "discovery": found.summary(),
+        },
+    )
 
 
 def _accept(session, found: Discovery, block, result, import_id, observations, elapsed) -> None:

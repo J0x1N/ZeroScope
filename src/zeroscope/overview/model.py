@@ -6,7 +6,9 @@ vocabulary (``PROVENANCE``) that the documentation explains one term at a time.
 
 from dataclasses import dataclass, field
 
+from zeroscope.overview.identify import Diagnosis
 from zeroscope.overview.webcontent import Content
+from zeroscope.overview.webmap import Map
 from zeroscope.overview.windows import Inventory
 
 # How a value reached ZeroScope. The words are shown to the user; they are not ranks.
@@ -64,6 +66,9 @@ class PortRow:
     stale_by: int | None = None  # newer scan that covers this port without listing it as open
     note: str | None = None
     earlier: bool = False  # open in an earlier record that the latest run did not examine
+    tentative: str | None = None  # suggested by evidence; never counted as identified
+    cause: str | None = None  # why there is no identification (overview.identify)
+    reported: bool = False  # named by an import that does not say how it was obtained
 
 
 @dataclass(frozen=True)
@@ -110,6 +115,7 @@ class WebOrigin:
     total_paths: int = 0  # answers recorded by enumeration
     unique_paths: int = 0  # distinct paths with any recorded answer
     content: Content = field(default_factory=Content)  # read from stored responses
+    map: Map = field(default_factory=Map)  # every resource with its state
 
 
 @dataclass
@@ -141,6 +147,23 @@ class EvidenceInfo:
 
 
 @dataclass(frozen=True)
+class Gaps:
+    """What is still unknown, whatever the outcome of the execution was.
+
+    A run can complete every step it was asked for and still leave the target partly unexamined.
+    """
+
+    unfinished: tuple[str, ...] = ()  # attempted or applicable, and still not known
+    not_requested: tuple[str, ...] = ()  # outside what the executed commands asked for
+
+    @property
+    def verdict(self) -> str:
+        if self.unfinished:
+            return "incomplete"
+        return "limited" if self.not_requested else "no known gaps"
+
+
+@dataclass(frozen=True)
 class RunInfo:
     profile: str | None
     started: str | None
@@ -149,6 +172,8 @@ class RunInfo:
     scope: str  # how the target was authorized, in words
     discovery: dict | None = None  # which ports the latest run examined, from the audit trail
     operations: tuple[dict, ...] = ()  # applicable operations and their state
+    references: str | None = None  # "all" when the run asked to check references
+    load_events: tuple[str, ...] = ()  # signs that the target could not keep up
 
 
 @dataclass
@@ -169,7 +194,9 @@ class Overview:
     footnotes: list[str] = field(default_factory=list)
     warnings: tuple[str, ...] = ()  # what the latest run does not know
     windows: Inventory | None = None
+    unidentified: tuple[Diagnosis, ...] = ()  # open ports without an identified service
     changes: tuple[str, ...] | None = None  # None: there is no earlier run to compare
+    gaps: Gaps = field(default_factory=Gaps)
 
     @property
     def open_ports(self) -> list[PortRow]:

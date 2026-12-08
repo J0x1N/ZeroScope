@@ -10,6 +10,8 @@ from urllib.parse import urlsplit, urlunsplit
 
 from zeroscope.core.observations import ImportDataError
 from zeroscope.core.provenance import service_provenance
+from zeroscope.overview.build import build
+from zeroscope.overview.correlate import identification, port_facts
 from zeroscope.storage.database import original_evidence
 from zeroscope.storage.views import read_view
 
@@ -137,6 +139,19 @@ def report(root: Path, target: str | None = None, language: str = "es") -> str:
         ]
         for r in view.data["ports"]
     ]
+    facts = port_facts(root, view.data, view.imports)
+    services = [
+        [
+            address,
+            protocol,
+            number,
+            fact.state,
+            identification(fact, language),
+            fact.source,
+            ", ".join(str(item) for item in fact.imports),
+        ]
+        for (address, protocol, number), fact in facts.items()
+    ]
     resources = [
         [
             safe_url(r["url"]),
@@ -166,9 +181,40 @@ def report(root: Path, target: str | None = None, language: str = "es") -> str:
         except ImportDataError:
             integrity = "ERROR"
         imports.append([item["id"], item["kind"], item["imported_at"], item["sha256"], integrity])
+    coverage = []
+    for address in [view.target] if view.target else sorted({key[0] for key in facts}):
+        overview = build(root, address)
+        coverage.append(
+            [
+                address,
+                overview.run.outcome or "-",
+                overview.gaps.verdict,
+                "; ".join(overview.gaps.unfinished) or "-",
+                "; ".join(overview.gaps.not_requested) or "-",
+            ]
+        )
     sections = [
         (
-            "Puertos, servicios y versiones" if es else "Ports, services and versions",
+            "Ejecución y cobertura" if es else "Execution and coverage",
+            _table(["Target", "Execution", "Coverage", "Still unknown", "Not requested"], coverage),
+        ),
+        (
+            "Servicios según todas las evidencias" if es else "Services from all the evidence",
+            _table(
+                [
+                    "Target",
+                    "Protocol",
+                    "Port",
+                    "State",
+                    "Identified as",
+                    "Evidence",
+                    "Imports",
+                ],
+                services,
+            ),
+        ),
+        (
+            "Registros de puertos importados" if es else "Imported port records",
             _table(
                 [
                     "Target",

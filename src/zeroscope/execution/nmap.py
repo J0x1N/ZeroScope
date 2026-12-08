@@ -3,6 +3,7 @@
 import ipaddress
 import json
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -62,6 +63,10 @@ UDP_MAX_RATE = 100
 CONTROLLED = (SERVICE_DETECTION, UDP)
 SCRIPT_CHECK = "script-check"  # local: proves the data directory offers Nmap no version script
 DATADIR = "<ZeroScope data directory>"  # shown in plans before the workspace exists
+# Version detection writes its XML to a file, so that Nmap's own report of what it loaded stays on
+# standard output: with ``-oX -`` Nmap prints nothing else.
+XML_FILE = "<XML evidence file>"
+SCRIPTS_LOADED = re.compile(rb"^NSE: Loaded (\d+) scripts for scanning\.", re.MULTILINE)
 
 
 @dataclass(frozen=True)
@@ -149,7 +154,7 @@ def plan(
             "-Pn",
             "--disable-arp-ping",
             "-sU" if profile == UDP else "-sT",
-            *(("-sV",) if profile == SERVICE_DETECTION else ()),
+            *(("-sV", "-v") if profile == SERVICE_DETECTION else ()),
             *(("--datadir", datadir or DATADIR) if profile in CONTROLLED else ()),
             "--max-parallelism",
             str(limits.max_parallelism),
@@ -157,7 +162,7 @@ def plan(
             str(rate),
             *selection,
             "-oX",
-            "-",
+            XML_FILE if profile == SERVICE_DETECTION else "-",
             normalized,
         ),
         ports,
@@ -220,8 +225,11 @@ def run_operation(
     else:
         raise ExecutionError("Unsupported operation, target or missing explicit authorization.")
     local = operation in ("version", SCRIPT_CHECK)
-    command = [binary, *arguments]
     event_id = uuid.uuid4().hex
+    detection = operation == SERVICE_DETECTION
+    xml_path = root / "evidence" / f"nmap-{event_id}-result.xml"
+    arguments = tuple(str(xml_path) if item == XML_FILE else item for item in arguments)
+    command = [binary, *arguments]
     start = datetime.now(UTC).isoformat()
     try:
         record_event(
@@ -284,7 +292,7 @@ def run_operation(
                 "and the truncated output was retained."
             )
         elif code != 0 and operation != SCRIPT_CHECK:
-            # For the script check a failure is the wanted answer: nothing matched "version".
+            # For the script check a failure is the wanted answer (_read_script_check).
             status = "failed"
     except subprocess.TimeoutExpired:
         assert process is not None
@@ -305,9 +313,26 @@ def run_operation(
         stop_progress.set()
         if progress_thread is not None:
             progress_thread.join()
+    outputs = [("stderr", stderr)]
+    if detection:
+        stdout, log = _detection_output(xml_path, stdout)
+        outputs.append(("log", log))
+        if failure is None and status == "completed":
+            if SCRIPTS_LOADED.findall(log) != [b"0"]:
+                status = "failed"
+                failure = (
+                    "Nmap did not confirm that it loaded no NSE script, so this identification "
+                    "was not accepted. Check the Nmap installation before using -sV again."
+                )
+    interpretation = None
+    if operation == SCRIPT_CHECK and failure is None:
+        interpretation, failure = _read_script_check(code, stdout, stderr)
+        if failure:
+            status = "failed"
+    outputs.insert(0, ("stdout", stdout))
     files = []
     try:
-        for label, data in (("stdout", stdout), ("stderr", stderr)):
+        for label, data in outputs:
             path = root / "evidence" / f"nmap-{event_id}-{label}.bin"
             with path.open("xb") as stream:
                 stream.write(data)
@@ -328,6 +353,7 @@ def run_operation(
                     else tool_version
                 ),
                 "error": failure,
+                **({"interpretation": interpretation} if interpretation else {}),
             },
         )
     except Exception as exc:
@@ -342,14 +368,45 @@ def run_operation(
     return Result(stdout, stderr, code, status, event_id, tuple(files))
 
 
-def _check_no_scripts(root: Path, tool_version: str | None) -> None:
-    """Ask Nmap, without any traffic, which version scripts the data directory gives it."""
-    result = run_operation(root, SCRIPT_CHECK, tool_version=tool_version)
-    if b"Categories:" in result.stdout:
-        raise ExecutionError(
+def _detection_output(path: Path, interactive: bytes) -> tuple[bytes, bytes]:
+    """The XML Nmap wrote and its interactive report. The XML is kept once, as evidence."""
+    try:
+        with path.open("rb") as stream:
+            xml = stream.read(MAX_INPUT_SIZE + 1)
+        path.unlink()
+    except OSError:
+        xml = b""
+    return xml, interactive
+
+
+def _read_script_check(code: int, stdout: bytes, stderr: bytes) -> tuple[str | None, str | None]:
+    """(what the result means, why it is not acceptable) for the local script check.
+
+    The check passes when Nmap finds nothing, and Nmap reports that as an error: exit 1 and
+    "'version' did not match a category, filename, or directory". Any other failure proves
+    nothing about the scripts, so it is refused too.
+    """
+    if b"Categories:" in stdout:
+        return None, (
             "Nmap still finds version scripts despite ZeroScope's data directory; version "
             "detection and UDP scanning were not started."
         )
+    if code != 0 and b"did not match a category" not in stdout + stderr:
+        return None, (
+            f"The local script check failed for another reason (exit {code}), so it did not show "
+            "that Nmap finds no version script; version detection and UDP scanning were not "
+            "started."
+        )
+    return (
+        f"Passed. Exit {code} is the expected answer: with ZeroScope's data directory Nmap finds "
+        "no script in the 'version' category. Local check; nothing is sent to the target.",
+        None,
+    )
+
+
+def _check_no_scripts(root: Path, tool_version: str | None) -> None:
+    """Ask Nmap, without any traffic, which version scripts the data directory gives it."""
+    run_operation(root, SCRIPT_CHECK, tool_version=tool_version)
 
 
 def needs_privileges(result: Result) -> bool:

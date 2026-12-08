@@ -38,6 +38,7 @@ arguments. This is the complete catalogue; no command accepts free-form tool arg
 | Nmap service identification | `-sT -sV --datadir` on the open ports only: reviewed probes, no NSE script ([review](#nmap-version-detection-review)); on by default except for `tcp-basic` and `--ports-only` |
 | Nmap UDP profile (only with `--udp` or `udp`) | `-sU --datadir` on 22 fixed ports, at most 100 probes/s; reviewed payloads, no `-sV`, no NSE |
 | curl | `HEAD /`, `GET /`, `GET /robots.txt`, `OPTIONS /`; no redirects |
+| curl, content and references | `GET /sitemap.xml`, `/.well-known/security.txt`, one path that should not exist, and the same-origin scripts, source maps and redirect targets of stored pages; with `--check-references` also links and listed or API-looking paths. No query strings, form targets, write operations or action-like names; at most 500 per origin by default |
 | Gobuster `dir` | `HEAD` or `GET` of the paths in a wordlist (dirb `common.txt` by default in `scan`), on the authorized origin only; 5 threads by default |
 | Python TLS | one handshake; certificate not verified |
 | Greeting read | TCP connection; nothing sent. Also on open ports whose service is not recognised, followed by the web queries if the server stays silent |
@@ -47,6 +48,8 @@ arguments. This is the complete catalogue; no command accepts free-form tool arg
 | NetBIOS | one node status request to UDP 137 when 139 or 445 is open |
 | RDP | X.224 negotiation request; when TLS or CredSSP is selected, only the TLS handshake |
 | RPC | one portmapper `DUMP` call |
+| NFS | when the portmapper registers `mountd` on TCP, one MOUNT `EXPORT` call (`showmount -e`); nothing is mounted |
+| SNMP (only after `scan --udp` finds 161 open) | one SNMPv3 engine discovery (RFC 3414); no community, user or password |
 | dig | reverse lookup of the target, optional `SOA`/`NS` of a user-supplied zone; no recursion or transfer |
 | ldapsearch | anonymous base-scope read of the rootDSE, cleartext or LDAPS (certificate not verified); fixed attributes |
 
@@ -58,24 +61,29 @@ listed as open (a connect scan touches them).
 
 "Real" means exercised against the distribution's own daemon in a disposable Kali container;
 "fictional" means a stand-in written for the lab; "unit" means only prepared bytes in tests. All
-review is the developer's engineering review, not an OffSec determination.
+review is the developer's engineering review, not an OffSec determination. No protocol was tested
+against a Microsoft Windows server: the Active Directory results come from a Samba AD domain
+controller, which implements the same protocols with different software.
 
-| Protocol | Information collected | Operation | Possible side effects | Tested |
-| --- | --- | --- | --- | --- |
-| SSH | version banner | greeting read; `NULL` and generic probes | a connection in the server log | fictional |
-| FTP | greeting, features, certificate | greeting, `FEAT`, `AUTH TLS` | logged connection; no login | unit |
-| SMTP | greeting, capabilities, certificate | `EHLO`, `STARTTLS` | logged; no mail transaction, no `VRFY`/`EXPN` | fictional |
-| POP3 / IMAP | greeting, capabilities, certificate | `CAPA`/`CAPABILITY`, upgrade | logged; no login | unit |
-| DNS | PTR; SOA and NS of a named zone | `dig`, no recursion | query log; no transfer | real (dnsmasq) |
-| SMB / NetBIOS | dialect, signing; names, roles, MAC | `NEGOTIATE`; node status | logged; no session | real (Samba) |
-| LDAP / LDAPS | rootDSE attributes | anonymous base search | logged anonymous bind | real (OpenLDAP); Active Directory not tested |
-| Kerberos | whether a KDC answers | Nmap `Kerberos` probe: an AS-REQ for a principal that does not exist | a failed request in the KDC log | not tested against a KDC |
-| RPC / NFS | registered programs | portmapper `DUMP` | logged | real (rpcbind); NFS export listing disabled |
-| RDP | security layer, certificate | negotiation and handshake | logged connection; no logon | fictional; Windows not tested |
-| WinRM | HTTP headers, authentication offered | web queries without enumeration | logged | unit; Windows not tested |
-| SNMP | agent presence over UDP | SNMPv3 discovery payload or empty datagram | none beyond the datagram | not tested against an agent; queries disabled |
-| Databases | product/version when a probe matches | Nmap probes (for example Redis `INFO`, memcached `stats`, MongoDB status, MS SQL pre-login, Oracle TNS version) | logged connection; these read server status without credentials | not tested against real databases |
-| TLS | protocol, cipher, certificate | one handshake | logged | real (OpenLDAP) and fictional |
+No operation takes a user name or a password. Everything below needs only network reach to the
+port, except UDP discovery, which needs the privileges Nmap needs for `-sU`.
+
+| Protocol | Information collected | Operation | Possible side effects | Limits | Tested |
+| --- | --- | --- | --- | --- | --- |
+| SSH | version banner | greeting read; `NULL` and generic probes | a connection in the server log | no key exchange, so no host keys or algorithms | fictional |
+| FTP | greeting, features, certificate | greeting, `FEAT`, `AUTH TLS` | logged connection | no login, anonymous included; nothing listed | real (vsftpd without TLS); `AUTH TLS` unit |
+| SMTP | greeting, capabilities, certificate | `EHLO`, `STARTTLS` | logged | no mail transaction, no `VRFY`/`EXPN` | real (Postfix) |
+| POP3 / IMAP | greeting, capabilities, certificate | `CAPA`/`CAPABILITY`, upgrade | logged | no login; capabilities offered after login stay unknown | real (Dovecot) |
+| DNS | PTR; SOA and NS of a named zone | `dig`, no recursion | query log | no transfer, no name guessing; the zone must be given | real (dnsmasq, Samba AD DNS) |
+| SMB / NetBIOS | dialect, signing; names, roles, MAC | `NEGOTIATE`; node status | logged | no session, so no shares or users | real (Samba, also as AD controller) |
+| LDAP / LDAPS | rootDSE attributes | anonymous base search | logged anonymous bind | no directory entries | real (OpenLDAP, Samba AD) |
+| Kerberos | whether a KDC answers | Nmap `Kerberos` probe: an AS-REQ for a principal that does not exist | a failed request in the KDC log | no user enumeration, no ticket requests for real principals | real (Samba AD KDC) |
+| RPC / NFS | registered programs; export paths and allowed clients | portmapper `DUMP`; MOUNT `EXPORT` when `mountd` is registered on TCP | logged | nothing is mounted or read; MS-RPC endpoints are not queried | real (rpcbind, NFS-Ganesha) |
+| RDP | security layer, certificate | negotiation and handshake | logged connection | no logon; Nmap names xrdp "Microsoft Terminal Service", so that product name is not proof of Windows | real (xrdp) and fictional |
+| WinRM | HTTP headers, authentication offered | web queries without enumeration | logged | no request to the WS-Management service itself | unit |
+| SNMP | engine ID and vendor number | one SNMPv3 engine discovery, after `scan --udp` finds 161 open | the agent may count an unknown engine | no community, user or object read; the standalone `udp` command only reports the port | real (Net-SNMP) |
+| Databases | product/version when a probe matches | Nmap probes (for example Redis `INFO`, memcached `stats`, MongoDB status, MS SQL pre-login, Oracle TNS version) | logged connection; these read server status without credentials | no login, no queries | real (MariaDB, PostgreSQL, Redis, memcached); others not tested |
+| TLS | protocol, cipher, certificate | one handshake | logged | trust is not verified | real (OpenLDAP, Postfix, Dovecot) and fictional |
 
 The LDAP rootDSE read uses an anonymous bind. It returns server description attributes and no
 directory entries; it is listed in the plan and can be omitted with `--skip ldap`. Review
@@ -141,11 +149,11 @@ attack or test credentials, spoof or poison, generate payloads, or integrate AI 
 | Nmap probes outside the fixed list | some ask a server to compile, print, list jobs or log in; the rest were not reviewed |
 | Version probes and queries on sensitive ports and services | printers print what they receive; controllers and brokers can be disturbed or disclose messages |
 | UDP version detection and UDP outside the 22-port set | not reviewed; Nmap's default UDP payloads include the SNMP community `public` |
-| SNMP queries | require a community string; supplying or guessing one is credential testing |
+| SNMP reads (any OID) | require a community string or a user; supplying or guessing one is credential testing |
 | SMB shares, users, anonymous sessions; NTLM or CredSSP messages | access through a session, or authentication |
 | FTP or other logins, including anonymous | authentication |
 | DNS zone transfer | bulk retrieval of zone data |
-| NFS export listing | not reviewed |
+| Mounting NFS exports or reading their files | access to data |
 
 Disabled means ZeroScope does not run them; it does not state that the rules forbid them.
 Previously imported NSE output remains unclassified text. Deterministic rules and highlights only
@@ -220,6 +228,24 @@ The analysis of stored pages, the Windows view and the history comparison send n
 added here exploits, tests credentials, scans for vulnerabilities, spoofs or uses AI, and no
 observation is classified as a vulnerability.
 
+## Enumeration depth and precision review
+
+This review **changed network behaviour**:
+
+| Change | Traffic | Safeguard |
+| --- | --- | --- |
+| Content files and page resources | a few `GET` per web origin | same origin, no query, bounded, stops on 429 or three failures; `--skip web` |
+| `--check-references` | one `GET` per referenced path | only on request; forms, writes and action names never requested |
+| NFS export list | one call after `rpc` | `--skip nfs` |
+| SNMPv3 engine discovery | one datagram | only after an answered `--udp` scan; `--skip snmp` |
+| `web` uses the load budget | less than before | same ceilings as `scan` |
+
+The resource map, the correlation of services, the capture imports and the coverage verdict send
+nothing. Capture imports accept only the origin given by the user.
+
+**To decide before an exam:** the export list and the SNMP discovery are descriptive,
+unauthenticated queries that OffSec has not specifically confirmed.
+
 ## Documentation obligations
 
 Each tool or socket query records its start before running, then exact arguments, version, timing,
@@ -248,15 +274,23 @@ open port. No documented option disables them.
 `-sU`, ZeroScope builds a directory in the workspace holding an empty `scripts/script.db` and a
 reduced copy of the installed `nmap-service-probes`: its header (including `Exclude`) and only the
 probes in a fixed list (40 TCP, 13 UDP). Before each run it asks `nmap --datadir D --script-help
-version`, which sends nothing, and refuses to continue if any script is listed. The audit records
-the directory, the hash of the source file and the probes kept and removed. If the XML nevertheless
-contains script output, ZeroScope warns.
+version`, which sends nothing. **That check passes by failing:** with nothing in the category Nmap
+exits 1 with "'version' did not match a category, filename, or directory", and the audit event
+records that this is the expected answer. A listed script, or a failure for any other reason, stops
+identification. After the run, the result is accepted only if Nmap's own report says it loaded 0
+scripts; otherwise it is discarded and the step fails. If the XML nevertheless contains script
+output, ZeroScope warns.
 
-Limits of this control: it relies on Nmap's documented data-file lookup; an installation that
-ignores `--datadir` is detected by the preflight for scripts, not for probes. A new Nmap version
-can change what a probe with a reviewed name sends; review it again after upgrading. Identification
-is narrower than a plain `-sV`: some services stay unidentified. Probes still send data and can
-disturb fragile services; `--no-service-detection` sends none.
+The audit records the directory, the SHA-256 of the installed probe file, of the reduced copy and of
+the script database, how many probes were kept and which were removed or changed. A probe is used only when both its
+name and the SHA-256 of its payload match the reviewed ones (Nmap 7.94 and 7.991), so an upgrade
+cannot change what is sent: a changed probe is left out until reviewed.
+
+Limits of this control: it relies on Nmap's documented data-file lookup. The post-run report shows
+which scripts were loaded, not which data file the probes were read from. Match rules and soft
+matches are copied from the installation and are not reviewed. Identification is narrower than a
+plain `-sV`: some services stay unidentified. Probes still send data and can disturb fragile
+services; `--no-service-detection` sends none.
 
 For externally collected Nmap XML, `table` and `probed` are values reported by the source, not a
 guarantee. The stored confidence is Nmap's scale, not a probability. Importing such XML does not
@@ -266,7 +300,7 @@ execute its scripts. Do not infer vulnerabilities from versions or labels.
 
 The [OffSec exam guide](https://help.offsec.com/hc/en-us/articles/360040165632-OSCP-Exam-Guide)
 and [exam FAQ](https://help.offsec.com/hc/en-us/articles/4412170923924-OSCP-Exam-FAQ) **could not
-be retrieved** by the automated review (HTTP 403), so nothing here is confirmed against their
+be retrieved** by the automated review (HTTP 403, last tried on 8 December 2026), so nothing here is confirmed against their
 current text, and unofficial copies are not treated as confirmation. General permission for a tool
 is not approval of every option or use of it. **Read the current official pages yourself** before
 relying on any default. No approval of ZeroScope and no clarification about AI-assisted

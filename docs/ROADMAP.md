@@ -157,14 +157,27 @@ Requested after a default scan missed an open port 3000 on an authorized machine
 - Behaviour changed on purpose: fewer probes than before, new follow-up queries, and a 10 ms
   Gobuster delay derived from the shared rate.
 
+## Enumeration depth, precision and load (2026-12-08)
+
+- Done: resource map with states and relations; local reading of more web metadata; opt-in checking
+  of references; HAR, Burp, LDAP and DNS imports; reasons for unidentified services and tentative
+  names kept apart; proof from Nmap's own log that no script was loaded and probe contents pinned by
+  hash; NFS export list and SNMPv3 engine discovery; Windows evidence correlated; one correlation of
+  services for every view; coverage reported apart from the run outcome; one load budget for
+  standalone commands; load events recorded; `--resume` checks; lab fixes reported from a real Kali.
+- Behaviour changed on purpose: web follow-ups request standard content files and the scripts and
+  redirect targets of stored pages; `web` now uses a Gobuster delay.
+
 ## Pending
 
-- NSE scripts, SNMP queries, SMB share listing, NFS export listing, virtual hosts and DNS zone
+- NSE scripts, SNMP reads, SMB share listing, mounting NFS exports, virtual hosts and DNS zone
   transfer remain disabled or unimplemented (see
   [OSCP+ compliance](OSCP_COMPLIANCE.md#excluded-and-disabled)).
-- Not tested against Windows, Active Directory, a Kerberos KDC, SNMP agents or real databases.
+- Not tested against Microsoft Windows or Microsoft Active Directory; the directory results come
+  from a Samba AD domain controller. WinRM has only unit tests.
 - Identification is narrower than a plain `-sV`; reviewing more probes is the way to widen it.
-- The probe list is reviewed by name: review it again after upgrading Nmap.
+- Probe contents are pinned by hash: after an Nmap upgrade a changed probe is left out until it is
+  reviewed.
 - Ceilings and stop thresholds were measured on local services only; real VPN paths may need a
   lower `--max-rate` or `--load low`.
 - Low and informational items P-01 to P-12 of the [security audit](SECURITY_AUDIT.md#5-pending-low-and-informational-items).

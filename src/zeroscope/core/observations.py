@@ -35,6 +35,8 @@ class WebResource:
     content_type: str | None = None
     headers: list[tuple[str, str]] = field(default_factory=list)
     body: bytes | None = None
+    method: str | None = None  # known only for imported captures
+    parameters: tuple[str, ...] = ()  # names sent with the captured request; never values
 
 
 @dataclass

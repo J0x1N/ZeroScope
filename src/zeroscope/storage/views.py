@@ -8,8 +8,10 @@ from ipaddress import ip_address
 from pathlib import Path
 
 from zeroscope.core.observations import ImportDataError
+from zeroscope.core.ports import latest_ports
 from zeroscope.findings.engine import snapshot
 from zeroscope.findings.rules import Snapshot
+from zeroscope.overview.correlate import port_facts
 from zeroscope.storage.database import DATABASE
 
 
@@ -115,20 +117,9 @@ def read_view(root: Path, target: str | None = None) -> ViewData:
     return ViewData(root, selected, known, data, findings, imports, last_import, freshness)
 
 
-def latest_ports(rows: list[dict]) -> list[dict]:
-    latest = {}
-    for row in rows:
-        key = (row["target"], row["protocol"], row["number"])
-        if key not in latest or (row["import_id"], row["id"]) > (
-            latest[key]["import_id"],
-            latest[key]["id"],
-        ):
-            latest[key] = row
-    return sorted(latest.values(), key=lambda row: (row["target"], row["protocol"], row["number"]))
-
-
 def summary(view: ViewData) -> dict[str, int]:
     ports = latest_ports(view.data["ports"])
+    facts = list(port_facts(view.root, view.data, view.imports).values())
     resources = {(row["target"], row["resource_key"]) for row in view.data["resources"]}
     result = {
         "Targets": len(view.known_targets)
@@ -136,9 +127,7 @@ def summary(view: ViewData) -> dict[str, int]:
         else int(view.target in view.known_targets),
         "Open ports": sum(row["state"] == "open" for row in ports),
         # Names taken from a port table are not identifications and are counted apart.
-        "Identified services": sum(
-            bool(row["service"]) and not row.get("port_based_label") for row in ports
-        ),
+        "Identified services": sum(fact.confirmed or fact.reported for fact in facts),
         "Web resources": len(resources),
         "Observations": len(view.findings),
         "Pending review": sum(row["review_state"] == "unreviewed" for row in view.findings),
@@ -146,8 +135,7 @@ def summary(view: ViewData) -> dict[str, int]:
     }
     if any(row.get("port_based_label") for row in ports):
         result["Port-based labels (open ports)"] = sum(
-            bool(row["service"] and row.get("port_based_label") and row["state"] == "open")
-            for row in ports
+            fact.state == "open" and fact.source == "port label" for fact in facts
         )
     if view.data["tls"]:
         result["TLS observations"] = len(view.data["tls"])

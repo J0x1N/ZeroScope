@@ -12,6 +12,9 @@ from rich.text import Text
 from zeroscope.core.observations import ImportDataError
 from zeroscope.core.provenance import service_provenance
 from zeroscope.findings.rules import STANDARD_HEADERS
+from zeroscope.overview.build import build
+from zeroscope.overview.correlate import identification, port_facts
+from zeroscope.overview.model import PortRow
 from zeroscope.storage.views import ViewData, latest_ports, summary
 from zeroscope.ui.terminal import safe
 
@@ -168,36 +171,28 @@ def _highlight_rows(view: ViewData) -> list[tuple]:
         ("Port difference", f"{port}: {change}", source)
         for port, change, source in _port_differences(view.data["ports"])
     ]
-    open_rows = [row for row in latest_ports(view.data["ports"]) if row["state"] == "open"]
-    missing = [
-        row
-        for row in open_rows
-        if row["service"] and not row["version"] and not row.get("port_based_label")
-    ]
-    for row in missing:
-        rows.append(
-            (
-                "Incomplete",
-                f"{row['protocol']}/{row['number']}: version not reported",
-                f"#{row['import_id']}",
-            )
-        )
-    for row in open_rows:
-        if not row["service"]:
-            rows.append(
-                (
-                    "Incomplete",
-                    f"{row['protocol']}/{row['number']}: service not reported",
-                    f"#{row['import_id']}",
-                )
-            )
-    versions = [row for row in latest_ports(view.data["ports"]) if row["version"]]
+    facts = port_facts(view.root, view.data, view.imports)
+    latest = {
+        (row["target"], row["protocol"], row["number"]): row
+        for row in latest_ports(view.data["ports"])
+    }
+    for key, fact in facts.items():
+        if fact.state != "open":
+            continue
+        source = f"#{latest[key]['import_id']}"
+        where = f"{fact.protocol}/{fact.number}"
+        named = (fact.service or "").lower() not in ("", "unknown", "tcpwrapped")
+        if not named or not (fact.confirmed or fact.reported):
+            rows.append(("Incomplete", f"{where}: {identification(fact)}", source))
+        elif not fact.version:
+            rows.append(("Incomplete", f"{where}: version not reported", source))
+    versions = [key for key, fact in facts.items() if fact.version]
     if versions:
         rows.append(
             (
                 "Versions",
-                f"{len(versions)} latest port records include versions; see inventory",
-                _imports(versions),
+                f"{len(versions)} ports have a reported version; see inventory",
+                _imports(latest[key] for key in versions),
             )
         )
     resources = _resource_groups(view)
@@ -232,6 +227,25 @@ def _highlight_rows(view: ViewData) -> list[tuple]:
     return rows
 
 
+def _port_cells(record: dict, fact: PortRow) -> tuple[str, str, str, str]:
+    """One port: what all the evidence says it is, where that comes from and which imports."""
+    known = identification(fact)
+    source = fact.source
+    if source in ("Nmap probe", "port label", "reported", "-") and (
+        record["service"] or record.get("service_method") or record["product"]
+    ):
+        # Nothing but Nmap's own report: say how Nmap says it obtained it.
+        source = service_provenance(record)
+    if fact.source == "port label" and fact.service:
+        known = f"{fact.service}? not identified"
+    return (
+        f"{record['protocol']}/{record['number']}",
+        record["state"],
+        known if source == "-" else f"{known} ({source})",
+        ", ".join(f"#{number}" for number in fact.imports),
+    )
+
+
 def show_target(console: Console, view: ViewData, *, verbose: bool = False) -> None:
     console.print(
         Text(safe(f"Target: {view.target} | Analysis (workspace): {view.freshness}")),
@@ -245,32 +259,27 @@ def show_target(console: Console, view: ViewData, *, verbose: bool = False) -> N
         general.append(("Latest host state", f"{latest['state']} (#{latest['import_id']})"))
     for name in sorted({row["name"] for row in names}):
         general.append(("Hostname", f"{name} ({_imports(r for r in names if r['name'] == name)})"))
+    if view.target is not None and view.target in view.known_targets:
+        gaps = build(view.root, view.target).gaps
+        general.append(("Reconnaissance coverage", gaps.verdict))
+        if gaps.unfinished:
+            general.append(("Still unknown", "; ".join(gaps.unfinished)))
+        if gaps.not_requested:
+            general.append(("Not requested", "; ".join(gaps.not_requested)))
     table(console, "General", ("Field", "Observed"), general)
 
-    ports = latest_ports(view.data["ports"])
+    facts = port_facts(view.root, view.data, view.imports)
     table(
         console,
-        "Ports and services (latest recorded; historical)",
-        ("Port", "State", "Service / product / version", "Import"),
+        "Ports and services (all evidence; latest recorded; historical)",
+        ("Port", "State", "Identified as (evidence)", "Imports"),
         [
-            (
-                f"{r['protocol']}/{r['number']}",
-                r["state"],
-                " / ".join(
-                    str(r[key]) if r[key] else "-" for key in ("service", "product", "version")
-                )
-                + (
-                    f" ({service_provenance(r)})"
-                    if r["service"] or r.get("service_method") or r["product"] or r["version"]
-                    else ""
-                ),
-                f"#{r['import_id']}",
-            )
-            for r in ports
+            _port_cells(r, facts[(r["target"], r["protocol"], r["number"])])
+            for r in latest_ports(view.data["ports"])
         ],
     )
     console.print(
-        Text("For unmarked service names, inspect the source to determine identification method."),
+        Text("'target show --verbose' lists every imported record exactly as it was reported."),
         width=_width(console),
     )
     if view.data["tls"]:
@@ -555,8 +564,13 @@ def show_findings(
         )
         first = group[0]
         records = values(first)
+        # The correlated record says what the port is; the others are what it was read from.
+        correlated = [record for record in records if record.get("correlated")]
         latest = (
-            max(records, key=lambda record: (record.get("import_id", 0), record.get("id", 0)))
+            max(
+                correlated or records,
+                key=lambda record: (record.get("import_id", 0), record.get("id", 0)),
+            )
             if records
             else None
         )
@@ -565,7 +579,7 @@ def show_findings(
             if is_resource and len(group) > 1
             else _comparison_summary(group)
             if _comparison_key(first) is not None
-            else _grouped_brief(records) or _record_brief(latest)
+            else (None if correlated else _grouped_brief(records)) or _record_brief(latest)
             if latest
             else "(none)"
         )

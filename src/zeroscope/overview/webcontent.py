@@ -5,11 +5,14 @@ a page is only *referenced*; it counts as *observed* when a response for it is r
 values are never kept.
 """
 
+import json
 import re
 from dataclasses import dataclass, field
 from html import unescape
 from html.parser import HTMLParser
 from urllib.parse import parse_qsl, urljoin, urlsplit
+
+from zeroscope.overview import webinfo
 
 # Bytes of each response that are analysed. The stored evidence always stays complete.
 MAX_ANALYZED = 256 * 1024
@@ -22,6 +25,14 @@ API_PATH = re.compile(
     r"(?i)(?:/(?:api|graphql|rest|swagger|openapi|wsdl|v\d{1,2})(?:[/.?-]|$)"
     r"|/xmlrpc\.php|\.(?:json|wsdl)(?:\?|$))"
 )
+# A quoted string in script text that has the shape of a path, without query or spaces.
+PATH_STRING = re.compile(r"/[A-Za-z0-9_.~%-]{2,}(?:/[A-Za-z0-9_.~%{}-]*)*")
+SOURCE_MAP = re.compile(r"[#@]\s*sourceMappingURL=([^\s*'\"]{1,300})")
+SITEMAP_LOCATION = re.compile(r"(?is)<loc>\s*([^<\s]{1,500})\s*</loc>")
+SECURITY_LINK = re.compile(r"(?im)^[A-Za-z-]+:\s*(https?://\S{1,300}|/\S{1,300})\s*$")
+LINK_HEADER = re.compile(r"<([^<>\s]{1,500})>")
+CSP_HOST = re.compile(r"(?i)(?:https?://|wss?://)([a-z0-9][a-z0-9.-]{1,200}\.[a-z]{2,24})")
+HTTP_METHODS = ("get", "head", "post", "put", "patch", "delete")
 VERSIONED_SCRIPT = re.compile(
     r"(?i)/(jquery|jquery-ui|bootstrap|angular|vue|react|lodash|moment)[-./@]"
     r"v?(\d+\.\d+(?:\.\d+)?)(?:[./-]|$)"
@@ -98,6 +109,8 @@ class Content:
     forms: list[Form] = field(default_factory=list)
     parameters: list[str] = field(default_factory=list)
     hostnames: list[tuple[str, str]] = field(default_factory=list)  # name, where it appears
+    # (page, how it is referenced, path on this origin or full URL elsewhere)
+    relations: list[tuple[str, str, str]] = field(default_factory=list)
 
     def __bool__(self) -> bool:
         return bool(
@@ -226,7 +239,13 @@ class _Collector:
             if marker in path:
                 self.indicate(technology, f"referenced path {marker}")
 
-    def reference(self, bucket: str, raw: str, base: str, page: str) -> None:
+    def reference(
+        self, bucket: str, raw: str, base: str, page: str, kind: str | None = None
+    ) -> None:
+        """Note one address. Buckets "resources" and "strings" feed only the resource map."""
+        kind = kind or {"links": "link", "scripts": "script", "resources": "asset"}.get(
+            bucket, "string"
+        )
         raw = raw.strip()
         if not raw or len(raw) > 500 or raw.lower().startswith(SKIPPED_SCHEMES):
             return
@@ -248,12 +267,14 @@ class _Collector:
             self.host(url, f"URL on {page}")
             shown = url.split("#", 1)[0]
             self.add("external", shown, Reference(shown, page))
+            self.add("relations", (page, kind, shown), (page, kind, shown))
             return
         value = _local(parts)
         item = Reference(value, page, self.observed.get(parts.path or "/"))
+        self.add("relations", (page, kind, value), (page, kind, value))
         if API_PATH.search(value):
             self.add("api", value, item)
-        elif bucket != "resources":
+        elif bucket not in ("resources", "strings"):
             self.add(bucket, value, item)
 
     def strings(self, text: str, base: str, page: str) -> None:
@@ -262,7 +283,12 @@ class _Collector:
             value = match[1]
             self.path_hints(value)
             if value.startswith(("//", "http")) or API_PATH.search(value):
-                self.reference("links", value, base, page)
+                self.reference("links", value, base, page, "string")
+            elif PATH_STRING.fullmatch(value):
+                self.reference("strings", value, base, page, "string")
+        for match in SOURCE_MAP.finditer(text):
+            if not match[1].startswith("data:"):
+                self.reference("resources", match[1], base, page, "sourcemap")
 
     def headers(self, response: Response, page: str) -> None:
         for name, value in response.headers:
@@ -270,7 +296,17 @@ class _Collector:
             if lowered == "set-cookie":
                 self.cookie(value)
             elif lowered in ("location", "content-location"):
-                self.reference("links", value, response.url, page)
+                kind = "redirect" if lowered == "location" else "header"
+                self.reference("links", value, response.url, page, kind)
+            elif lowered == "link":
+                for address in LINK_HEADER.findall(value)[:20]:
+                    self.reference("resources", address, response.url, page, "header")
+            elif lowered in ("sourcemap", "x-sourcemap"):
+                self.reference("resources", value, response.url, page, "sourcemap")
+            elif lowered.startswith("content-security-policy"):
+                for host in CSP_HOST.findall(value)[:30]:
+                    if host.lower() != self.target:
+                        self.add("hostnames", host.lower(), (host.lower(), f"CSP on {page}"))
 
     def cookie(self, header: str) -> None:
         first, *rest = header.split(";")
@@ -302,14 +338,32 @@ class _Collector:
         kind = response.content_type.lower()
         path = urlsplit(response.url).path.lower()
         text = data.decode("utf-8", errors="replace")
+        if path == "/robots.txt":
+            if response.status == 200:
+                self.robots(data, response.url, page)
+            return
         script = "javascript" in kind or path.endswith(".js")
-        markup = not script and ("html" in kind or text.lstrip()[:1] == "<")
-        if not (script or markup or "json" in kind):
+        sitemap = not script and ("<urlset" in text[:2000] or "<sitemapindex" in text[:2000])
+        security = path.endswith("/security.txt")
+        markup = not script and not sitemap and ("html" in kind or text.lstrip()[:1] == "<")
+        mapping = path.endswith(".map")
+        if not (script or markup or sitemap or security or mapping or "json" in kind):
             return
         self.content.pages += 1
         self.content.truncated += response.truncated
+        if sitemap:
+            for address in SITEMAP_LOCATION.findall(text):
+                self.reference("resources", unescape(address), response.url, page, "sitemap")
+            return
+        if security:
+            for address in SECURITY_LINK.findall(text):
+                self.reference("resources", address, response.url, page, "link")
+            return
         if not markup:
-            self.strings(text, response.url, page)
+            if not (
+                ("json" in kind or path.endswith(".json")) and self.api_description(response, page)
+            ):
+                self.strings(text, response.url, page)
             return
         parsed = _Page()
         try:
@@ -335,6 +389,43 @@ class _Collector:
         for method, action, fields in parsed.forms:
             self.form(method, action, tuple(dict.fromkeys(fields)), base, page)
 
+    def robots(self, data: bytes, base: str, page: str) -> None:
+        """Paths a robots.txt names; they are listed by the site, not verified."""
+        for directive, value in webinfo.robots_entries(data):
+            bucket = "sitemap" if directive == "Sitemap" else "robots"
+            if value.startswith(("/", "http://", "https://")):
+                self.reference("resources", value, base, page, bucket)
+
+    def api_description(self, response: Response, page: str) -> bool:
+        """Paths and parameter names declared by an OpenAPI or Swagger document."""
+        try:
+            document = json.loads(response.body)
+        except (ValueError, RecursionError):
+            return False
+        if not isinstance(document, dict):
+            return False
+        declared = document.get("openapi") or document.get("swagger")
+        paths = document.get("paths")
+        if not declared or not isinstance(paths, dict):
+            return False
+        base = document.get("basePath")
+        base = base.rstrip("/") if isinstance(base, str) and base.startswith("/") else ""
+        label = f"{str(declared)[:20]}, {len(paths)} paths on {page}"
+        self.add("metadata", ("api description", label), ("api description", label))
+        for name, item in list(paths.items())[:2000]:
+            if not isinstance(name, str) or not name.startswith("/") or not isinstance(item, dict):
+                continue
+            methods = [method for method in HTTP_METHODS if method in item]
+            kind = "api-spec" if "get" in methods else "api-spec-write"
+            self.reference("resources", base + name, response.url, page, kind)
+            for method in methods:
+                operation = item[method] if isinstance(item[method], dict) else {}
+                for parameter in operation.get("parameters", []) or []:
+                    label = parameter.get("name") if isinstance(parameter, dict) else None
+                    if isinstance(label, str) and 0 < len(label) <= 80:
+                        self.add("parameters", label, label)
+        return True
+
     def form(self, method: str, action: str, fields: tuple, base: str, page: str) -> None:
         try:
             url = urljoin(base, action.strip())
@@ -345,6 +436,8 @@ class _Collector:
         shown = _local(parts) if key == self.origin else url[:300]
         if key and key != self.origin:
             self.host(url, f"form action on {page}")
+        if key:
+            self.add("relations", (page, "form", shown), (page, "form", shown))
         item = Form(page, method, shown, fields)
         self.add("forms", (method, shown, fields), item)
         for name, _ in fields:
@@ -352,7 +445,11 @@ class _Collector:
 
 
 def analyze(
-    origin: str, target: str, responses: list[Response], observed: dict[str, str]
+    origin: str,
+    target: str,
+    responses: list[Response],
+    observed: dict[str, str],
+    redirects: list[tuple[str, str]] = (),
 ) -> Content:
     """Everything the stored responses of one origin mention, without duplicates.
 
@@ -362,7 +459,8 @@ def analyze(
     for response in responses:
         page = _local(urlsplit(response.url))
         collector.headers(response, page)
-        # robots.txt is a list of directives, read separately.
-        if urlsplit(response.url).path != "/robots.txt":
-            collector.body(response, page)
+        collector.body(response, page)
+    # Redirects reported by a tool that did not keep the response headers.
+    for url, location in redirects:
+        collector.reference("resources", location, url, _local(urlsplit(url)), "redirect")
     return collector.content

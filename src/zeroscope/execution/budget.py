@@ -55,6 +55,14 @@ class Budget:
             text += f"; {self.pause:g}s between queries"
         return text
 
+    def describe_web(self) -> str:
+        """The same budget for the standalone web command."""
+        text = (
+            f"gobuster {self.threads} workers, {self.delay_ms} ms delay each; other requests one "
+            f"at a time, {max(self.pause * 1000, self.delay_ms):.0f} ms apart"
+        )
+        return text + f" (at most about {self.rate} requests/s)"
+
     def summary(self) -> dict:
         return {
             "load": self.load,

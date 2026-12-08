@@ -75,10 +75,15 @@ history, page analysis and the Windows view). `tests/conftest.py` supplies a fic
 changed with the behaviour: the NetBIOS query joins SMB follow-ups, four new kinds are listed as
 not applicable, and the UDP hint now names `zeroscope udp`.
 
-The lab has three parts: `scripts/lab/services.py` (fictional services and their inventory),
-`scripts/lab/real-services.sh` (real daemons, disposable system only) and
-`scripts/lab/measure.py` (compares a workspace with the inventory). `scripts/lab/syn_meter.py`
-counts connection attempts packet by packet.
+The lab has these parts: `scripts/lab/services.py` (fictional services and the expected
+inventories), `scripts/lab/real-services.sh` and `scripts/lab/real-services-extra.sh` (the
+distribution's daemons; disposable system only) and `scripts/lab/measure.py`, which prints an
+expected-versus-recorded matrix per port and web path with identification, coverage, load and
+evidence figures. `scripts/lab/syn_meter.py` counts connection attempts packet by packet. Fictional
+lab ports stay below Linux's ephemeral range so that a client connection cannot occupy one.
+
+`overview.correlate` is the only place that decides what a port is: a new view reads it instead of
+interpreting port records itself.
 
 `python scripts/benchmark.py [--scale 0.1]` prints the time of the local data paths on synthetic
 fictional data (wordlist, parsing, SQLite imports, analysis, views, report and audit export). Run

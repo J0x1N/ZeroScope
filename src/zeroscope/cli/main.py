@@ -1,5 +1,6 @@
 """The ZeroScope command-line entry point."""
 
+import ipaddress
 import json
 import os
 from enum import StrEnum
@@ -14,11 +15,13 @@ from rich.text import Text
 from zeroscope.cli import enumeration, summary
 from zeroscope.cli.common import WorkspaceOption
 from zeroscope.cli.common import show_error as _show_error
-from zeroscope.core.observations import ImportDataError
+from zeroscope.core.observations import ImportDataError, Observations, ServiceObservation
 from zeroscope.core.workspace import WorkspaceError, init_workspace, inspect_workspace
+from zeroscope.execution import protocols
 from zeroscope.findings.engine import analyze as analyze_findings
 from zeroscope.findings.engine import evidence_metadata, read_findings, review
-from zeroscope.parsers import curl, gobuster, nmap
+from zeroscope.overview.correlate import identification, port_facts
+from zeroscope.parsers import captures, curl, gobuster, nmap
 from zeroscope.reporting.audit import AuditedGroup, read_events
 from zeroscope.reporting.package import export_package
 from zeroscope.reporting.reports import export_obsidian, report, write_managed
@@ -266,9 +269,132 @@ def import_curl(
     _import_file("curl", source, workspace, url or "")
 
 
+def _import_capture(
+    kind: str, source: Path, url: str, names: list[str] | None, workspace: Path
+) -> None:
+    parser = captures.parse_har if kind == "har" else captures.parse_burp
+    try:
+        root = workspace_root(workspace)
+        data = read_source(source)
+        capture = parser(data, url, tuple(names or ()))
+        if not capture.imported:
+            raise ImportDataError(
+                f"No exchange with {url} found ({capture.other_origins} belong to other origins, "
+                f"{capture.unusable} are unusable). If the capture uses a host name, add --name."
+            )
+        context = url + ("" if not names else "#NAMES:" + ",".join(sorted(names)))
+        import_id = save_import(root, kind, source, data, context, capture.observations)
+    except (WorkspaceError, ImportDataError) as exc:
+        _show_error(exc)
+    console.print(
+        Text.assemble(
+            ("Import saved: ", "green"),
+            f"#{import_id} ({kind}): {capture.imported} exchanges; "
+            f"{capture.other_origins} of other origins and {capture.unusable} unusable left out.",
+        )
+    )
+    console.print(
+        "The capture file is kept unchanged as evidence, including any cookies, tokens or "
+        "form data it holds."
+    )
+
+
+CaptureUrl = Annotated[
+    str, typer.Option("--url", help="Origin on the target, e.g. http://10.0.0.5:8080.")
+]
+CaptureNames = Annotated[
+    list[str] | None,
+    typer.Option("--name", help="Host name the capture used for this origin (repeatable)."),
+]
+
+
+@import_app.command("har")
+def import_har(
+    source: Annotated[Path, typer.Argument(help="HAR file saved from a browser or proxy.")],
+    url: CaptureUrl,
+    name: CaptureNames = None,
+    workspace: WorkspaceOption = Path("."),
+) -> None:
+    """Import the exchanges of one origin from a HAR capture. Sends nothing."""
+    _import_capture("har", source, url, name, workspace)
+
+
+@import_app.command("burp")
+def import_burp(
+    source: Annotated[Path, typer.Argument(help="Burp Suite 'save items' XML file.")],
+    url: CaptureUrl,
+    name: CaptureNames = None,
+    workspace: WorkspaceOption = Path("."),
+) -> None:
+    """Import the items of one origin saved from Burp Suite. Sends nothing."""
+    _import_capture("burp", source, url, name, workspace)
+
+
+def _import_query(kind: str, source: Path, target: str, port: int, workspace: Path) -> None:
+    probe = "ldap-rootdse" if kind == "ldap" else "dns-imported"
+    try:
+        root = workspace_root(workspace)
+        data = read_source(source)
+        parse = protocols.parse_ldif if kind == "ldap" else protocols.parse_dig
+        try:
+            address = ipaddress.ip_address(target).compressed
+        except ValueError as exc:
+            raise ImportDataError("--target must be a literal IP address.") from exc
+        observation = ServiceObservation(address, port, probe, parse(data))
+        context = f"manual:{probe}:{address}:{port}"
+        observations = Observations(services=[observation])
+        import_id = save_import(root, kind, source, data, context, observations)
+    except (WorkspaceError, ImportDataError) as exc:
+        _show_error(exc)
+    console.print(Text.assemble(("Import saved: ", "green"), f"#{import_id} ({kind})"))
+
+
+TargetAddress = Annotated[str, typer.Option("--target", help="The IP the query was sent to.")]
+
+
+@import_app.command("ldap")
+def import_ldap(
+    source: Annotated[Path, typer.Argument(help="LDIF of an ldapsearch rootDSE read.")],
+    target: TargetAddress,
+    port: Annotated[int, typer.Option("--port", min=1, max=65535)] = 389,
+    workspace: WorkspaceOption = Path("."),
+) -> None:
+    """Import rootDSE attributes you read by hand. Other LDIF attributes are ignored."""
+    _import_query("ldap", source, target, port, workspace)
+
+
+@import_app.command("dns")
+def import_dns(
+    source: Annotated[Path, typer.Argument(help="Saved dig output.")],
+    target: TargetAddress,
+    port: Annotated[int, typer.Option("--port", min=1, max=65535)] = 53,
+    workspace: WorkspaceOption = Path("."),
+) -> None:
+    """Import the records of a dig answer you obtained by hand."""
+    _import_query("dns", source, target, port, workspace)
+
+
+def _with_identification(root: Path, rows: list[tuple]) -> list[tuple]:
+    """Under an imported record, what all the evidence says when it knows more."""
+    view = read_view(root)
+    facts = port_facts(root, view.data, view.imports)
+    result = []
+    for row in rows:
+        protocol, number = row[1].split("/")
+        fact = facts.get((row[0].split(", ")[0], protocol, int(number)))
+        known = row[3]
+        if fact and (fact.tentative or (fact.confirmed and fact.source != "Nmap probe")):
+            known = f"{known}\nnow: {identification(fact)} ({fact.source})".strip()
+        result.append((*row[:3], known, *row[4:]))
+    return result
+
+
 def _list(kind: str, workspace: Path, columns: tuple[str, ...]) -> None:
     try:
-        rows = list_rows(workspace_root(workspace), kind)
+        root = workspace_root(workspace)
+        rows = list_rows(root, kind)
+        if kind == "services" and rows:
+            rows = _with_identification(root, rows)
     except (WorkspaceError, ImportDataError) as exc:
         _show_error(exc)
     if not rows:

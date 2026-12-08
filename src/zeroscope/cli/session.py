@@ -1,27 +1,33 @@
 """Run authorized descriptive steps one at a time, keeping every result that succeeds."""
 
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from rich.text import Text
 
 from zeroscope.core.observations import ImportDataError
 from zeroscope.core.workspace import WorkspaceError
-from zeroscope.execution import probes, protocols, selection, web
+from zeroscope.execution import probes, protocols, selection, sensitive, web
 from zeroscope.execution import tls as tls_execution
 from zeroscope.execution.nmap import ExecutionError
 from zeroscope.execution.process import DependencyError, ImportOutcome
 from zeroscope.execution.selection import Step
 from zeroscope.execution.wordlist import Group, Wordlist
+from zeroscope.overview import build as overview_build
+from zeroscope.overview import webmap
 from zeroscope.ui import live
 from zeroscope.ui.terminal import console, error_console, safe
 
 ERRORS = (ExecutionError, WorkspaceError, ImportDataError, OSError)
 FAILED = frozenset({"failed", "partial", "interrupted"})
 TOOLS = {"web": "curl", "dns": "dig", "ldap": "ldapsearch"}
+# Requests in a row without a usable answer after which an origin is left alone.
+MAX_UNANSWERED = 3
 
 
 @dataclass
@@ -46,7 +52,7 @@ def show_files(files) -> None:
 
 
 def label_of(kind: str, port: int) -> str:
-    return f"{kind} {'udp' if kind == 'netbios' else 'tcp'}/{port}"
+    return f"{kind} {'udp' if kind in selection.UDP_KINDS else 'tcp'}/{port}"
 
 
 def settle(records: list["Record"]) -> tuple[str, str]:
@@ -67,6 +73,20 @@ def settle(records: list["Record"]) -> tuple[str, str]:
     return "pending", reason
 
 
+def mountd_endpoint(attributes: list[tuple[str, str]]) -> tuple[int, str] | None:
+    """The TCP port and newest version of mountd in a portmapper list, if it may be queried."""
+    found = []
+    for name, value in attributes:
+        match = re.fullmatch(r"mountd v([123]) tcp/(\d{1,5})", value)
+        if name == "rpc_program" and match and 1 <= int(match[2]) <= 65535:
+            if not sensitive.reason(int(match[2])):
+                found.append((match[1], int(match[2])))
+    if not found:
+        return None
+    version, port = max(found)
+    return port, version
+
+
 def describe(
     step: Step,
     target: str,
@@ -74,6 +94,8 @@ def describe(
     domain: str | None = None,
     words: Wordlist | None = None,
     options: web.DirOptions | None = None,
+    check_references: bool = False,
+    max_references: int = web.DEFAULT_MAX_REFERENCES,
 ) -> list[str]:
     """Spell out exactly what a selected step will do before it is authorized."""
     prefix = label_of(step.kind, step.port) + ": "
@@ -83,8 +105,13 @@ def describe(
         other = "https" if scheme == "http" else "http"
         lines = [
             prefix + "curl " + " ".join(web.plan("curl", operation, origin))
-            for operation in web.CURL_OPERATIONS
+            for operation in web.ORIGIN_OPERATIONS
         ]
+        lines.append(
+            prefix
+            + "then GET /sitemap.xml, /.well-known/security.txt and one path that should not exist"
+        )
+        lines.append(prefix + references_note(check_references, max_references))
         lines.append(prefix + f"if {scheme} does not answer, the same queries over {other}")
         if step.tentative:
             note = "unrecognised service: only if the server does not speak first"
@@ -124,7 +151,10 @@ def describe(
             "certificate; no logon"
         ]
     if step.kind == "rpc":
-        return [prefix + "portmapper DUMP: registered RPC programs; no mount or file access"]
+        return [
+            prefix + "portmapper DUMP: registered RPC programs; no mount or file access",
+            prefix + "if mountd is registered on TCP, its export list (as showmount -e)",
+        ]
     operations = _query_operations(step, domain)
     tool = protocols.TOOLS[step.kind]
     return [
@@ -136,6 +166,19 @@ def describe(
         )
         for operation in operations
     ]
+
+
+def references_note(check_references: bool, max_references: int) -> str:
+    """What will be requested from what the stored pages refer to."""
+    what = (
+        "every same-origin link, API path, script, redirect and listed path"
+        if check_references
+        else "same-origin scripts and redirects of stored pages (--check-references adds links)"
+    )
+    return (
+        f"then GET {what}; at most {max_references}; no query strings, form actions or "
+        "action-like names"
+    )
 
 
 def _query_operations(step: Step, domain: str | None) -> list[str]:
@@ -166,6 +209,13 @@ class Session:
         self.udp: dict | None = None  # coverage of the optional UDP scan
         self.budget = None  # the load budget of a scan (execution.budget)
         self.pause = 0.0  # seconds between follow-ups under a reduced load budget
+        self.check_references = False  # request what stored pages link to, not only scripts
+        self.max_references = web.DEFAULT_MAX_REFERENCES
+        self.resume = False  # continuing an earlier run: request only what is still pending
+        self.settings: dict = {}  # what a later --resume must compare itself with
+        self.load_events: list[str] = []  # signs that the target or a tool could not keep up
+        self.skip: frozenset[str] = frozenset()  # follow-up kinds the operator turned off
+        self.mountd: tuple[int, str] | None = None  # (TCP port, version) from the portmapper
         self._versions: dict[str, str | Exception] = {}
 
     @property
@@ -177,7 +227,7 @@ class Session:
         self.operations[(kind, port)] = {
             "kind": kind,
             "port": port,
-            "transport": "udp" if kind == "netbios" else "tcp",
+            "transport": "udp" if kind in selection.UDP_KINDS else "tcp",
             "status": status,
             "reason": reason[:200],
         }
@@ -296,6 +346,7 @@ class Session:
         if site in self.throttled:
             return
         self.throttled.add(site)
+        self.load_events.append(f"{site} answered {answer}; nothing more was sent to it")
         warn(f"{site} answered {answer}: nothing more is sent to it in this run.")
         self.records.append(
             Record(
@@ -342,6 +393,120 @@ class Session:
         if limited:
             self._throttle(origin, limited[0])
         return done
+
+    def _send(self, url: str, operation: str) -> str | None:
+        """One request that is not a step of its own. Returns why it failed, or None."""
+        try:
+            version = self.version(
+                "curl", lambda: web.detect_version(self.root, self.target, "curl")
+            )
+            result = web.run(
+                self.root,
+                self.target,
+                "curl",
+                operation,
+                url=url,
+                tool_version=version,
+                authorized=True,
+            )
+            self.keep(
+                "curl", web.import_result(self.root, "curl", url, result, operation=operation)
+            )
+        except ERRORS as exc:
+            if getattr(exc, "status", None) == "interrupted":
+                raise KeyboardInterrupt from exc
+            self.detail(f"curl {operation} {url}: {exc}")
+            return str(exc)
+        answer = web.rate_limited(result.stdout)
+        if answer:
+            self._throttle(url, answer)
+        return None
+
+    def resource_map(self, origin: str) -> webmap.Map:
+        overview = overview_build.build(self.root, self.target)
+        found = next((item for item in overview.web if item.origin == origin), None)
+        return found.map if found else webmap.Map()
+
+    def explore(self, origin: str, delay_ms: int = 0, *, content_files: bool = True) -> None:
+        """Read the standard content files, then request what stored pages refer to.
+
+        Only GET or HEAD without query, on the same origin, under the rules of
+        overview.webmap. Stops when the origin asks to be left alone or stops answering.
+        """
+        label = f"web content {origin}"
+        if self._skip_throttled(label, origin):
+            return
+        wait = max(self.pause, delay_ms / 1000)
+        sent = failed = streak = referenced = left = 0
+        stopped = ""
+
+        def send(url: str, operation: str) -> bool:
+            nonlocal sent, failed, streak, stopped
+            if web.origin_of(origin) in self.throttled:
+                stopped = "the server asked to be queried less"
+                return False
+            if streak >= MAX_UNANSWERED:
+                stopped = f"{MAX_UNANSWERED} requests in a row got no usable answer"
+                self.load_events.append(f"{origin}: {stopped}; no more were sent")
+                return False
+            if wait and sent:
+                time.sleep(wait)
+            sent += 1
+            if self._send(url, operation) is None:
+                streak = 0
+            else:
+                failed += 1
+                streak += 1
+            if sent % 25 == 0:
+                live.note(console, " " * self.indent + f"web content: {sent} requests so far")
+            return True
+
+        def action():
+            nonlocal referenced, left
+            attempted = {"/"}
+            if content_files:
+                for operation in web.CONTENT_OPERATIONS:
+                    url = web.target_url(origin, operation)
+                    attempted.add(urlsplit(url).path)
+                    if not send(url, operation):
+                        break
+                attempted.add("/robots.txt")
+            while not stopped:
+                batch = [
+                    (path, operation)
+                    for path, operation in self.resource_map(origin).candidates(
+                        everything=self.check_references, again=not self.resume
+                    )
+                    if path not in attempted
+                ]
+                if not batch:
+                    break
+                for position, (path, operation) in enumerate(batch):
+                    if referenced >= self.max_references:
+                        left = len(batch) - position
+                        break
+                    attempted.add(path)
+                    if not send(origin + path, operation):
+                        break
+                    referenced += 1
+                if left:
+                    break
+            parts = [f"{sent} requests ({referenced} referenced paths)"]
+            if failed:
+                parts.append(f"{failed} without a usable answer")
+            if stopped:
+                parts.append(f"stopped: {stopped}")
+                warn(f"{origin}: {stopped}; the rest stays pending.")
+            if left:
+                parts.append(
+                    f"{left} or more left pending (--max-references {self.max_references})"
+                )
+            self.note = parts[0]
+            # An unreadable content file is ordinary; stopping early is not.
+            status = "partial" if stopped or left or (referenced and failed) else "completed"
+            return status, "; ".join(parts[1:])
+
+        self.attempt(label, action, required=False)
 
     def gobuster(
         self, url: str, words: Wordlist, options: web.DirOptions, *, required: bool = True
@@ -412,6 +577,7 @@ class Session:
                     "were not requested; rerun with --delay or fewer --threads."
                 )
                 detail = f"stopped early: {watch.reason}"
+                self.load_events.append(f"gobuster stopped early on {group.url}: {watch.reason}")
                 return "partial", f"{detail}; {kept[1]}" if kept else detail
             self.files(result.files)
             if result.return_code != 0:
@@ -430,6 +596,7 @@ class Session:
             limited = web.throttled_answers(result)
             if limited >= web.LoadWatch.LIMITS["HTTP 429 answers"]:
                 self.throttled.add(web.origin_of(group.url))
+                self.load_events.append(f"{group.url} answered HTTP 429 to {limited} requests")
                 warn(f"gobuster got {limited} HTTP 429 answers; paths are incomplete.")
                 return "partial", f"{detail}; rate limited ({limited} answers with HTTP 429)"
             errors = web.request_errors(result)
@@ -482,6 +649,8 @@ class Session:
                 return "completed", "no data received"
             if probe == "greeting":
                 self.greeted.add(port)
+            if probe == "rpc":
+                self.mountd = mountd_endpoint(result["attributes"])
             shown = result["attributes"][:1] if probe == "greeting" else result["attributes"][:2]
             self.note = "; ".join(
                 v if probe == "greeting" else f"{n.replace('_', ' ')}: {v}" for n, v in shown
@@ -570,6 +739,9 @@ class Session:
                 )
             else:
                 self.gobuster(origin, words, options, required=False)
+        if step.port not in selection.WINRM_PORTS:
+            # After enumeration, so that the redirects it found are followed too.
+            self.explore(origin, options.delay_ms)
         return origin
 
     def follow_up(
@@ -621,8 +793,15 @@ class Session:
             return origin
         if step.kind == "tls":
             self.tls(step.port, required=False)
-        elif step.kind in ("greeting", "smb", "rdp", "rpc"):
+        elif step.kind in ("greeting", "smb", "rdp"):
             self.probe(step.kind, step.port, required=False, tentative=step.tentative)
+        elif step.kind == "rpc":
+            self.mountd = None
+            self.probe(step.kind, step.port, required=False)
+            if self.mountd and "nfs" not in self.skip:
+                port, version = self.mountd
+                self.probe("nfs", port, required=False, variant=version)
+                self.operation("nfs", port, self.records[-1].status, self.records[-1].detail)
         elif step.kind == "netbios":
             # Silence to a UDP request says nothing about the host.
             self.probe(step.kind, step.port, required=False, tentative=True)

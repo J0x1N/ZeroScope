@@ -28,11 +28,48 @@ LAB=$(cd -- "$LAB" && pwd)
 export ZEROSCOPE_HOME="$LAB/home"
 WS="$ZEROSCOPE_HOME/ip-$TARGET"
 
+# stop PID: end one lab server that this script started, and wait until it is gone. No other
+# process is ever signalled.
+stop() {
+    local pid=$1
+    [ -n "$pid" ] || return 0
+    kill "$pid" 2>/dev/null
+    for _ in $(seq 50); do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.2
+    done
+    kill -KILL "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+    return 0
+}
+
 cleanup() {
-    [ -n "$server" ] && kill "$server" 2>/dev/null
-    [ -n "$stress" ] && kill "$stress" 2>/dev/null
+    stop "$server"
+    stop "$stress"
 }
 trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+# The interpreter ZeroScope is installed in (virtualenv or pipx), as a command with its arguments:
+# pipx writes "#!/path/to/python -E", which is two words and not one file name.
+find_python() {
+    local launcher first
+    launcher=$(readlink -f -- "$(command -v zeroscope)")
+    first=$(head -n 1 -- "$launcher")
+    read -r -a PYTHON <<<"${first#\#!}"
+    # For very long paths the launcher is a shell script that names Python on its second line.
+    if [ "${PYTHON[0]:-}" = /bin/sh ]; then
+        PYTHON=("$(sed -n "2s/^'''exec' [\"']\{0,1\}\([^\"' ]*\).*/\1/p" "$launcher")")
+    fi
+    "${PYTHON[@]}" -c 'import zeroscope' 2>/dev/null && return 0
+    PYTHON=("$(dirname -- "$launcher")/python")
+    "${PYTHON[@]}" -c 'import zeroscope' 2>/dev/null && return 0
+    PYTHON=(python3)
+    "${PYTHON[@]}" -c 'import zeroscope' 2>/dev/null && return 0
+    echo "Cannot find the Python that ZeroScope is installed in." >&2
+    return 1
+}
+find_python || exit 2
 
 step() {
     printf '\n=== %s ===\n$' "$1"
@@ -104,8 +141,6 @@ if [ ! -d "$WS" ]; then
 fi
 step "Services on usual and unusual ports were found" \
     found_ports 2121 2222 3000 8080 8443 61234
-# The interpreter ZeroScope is installed in, which measure.py needs to read the workspace.
-PYTHON=$(head -n 1 "$(command -v zeroscope)" | sed 's/^#!//')
 step "Web enumeration with Gobuster GET" \
     zeroscope web "$TARGET" --url "http://$TARGET:8080" --wordlist "$WORDS" \
     --gobuster-method GET -w "$WS"
@@ -132,11 +167,10 @@ step "Audit package integrity and expected tools" \
     python3 "$REPO/scripts/lab/verify_audit.py" "$LAB/audit-private.zip" \
     nmap curl gobuster python-ssl python-socket
 
-kill "$server" 2>/dev/null
-wait "$server" 2>/dev/null
+stop "$server"
 server=""
 step "Measured against the known inventory" \
-    "$PYTHON" "$REPO/scripts/lab/measure.py" "$WS" main --stats "$LAB/services.log"
+    "${PYTHON[@]}" "$REPO/scripts/lab/measure.py" "$WS" main --stats "$LAB/services.log"
 
 start "$LAB/protocols.log" --protocols
 server=$started
@@ -147,15 +181,18 @@ step "Stored pages show forms and unverified references" \
     expect 0 "referenced, unverified" zeroscope summary -w "$PROTOCOLS" --all
 step "Cookie values are not shown" \
     sh -c '! zeroscope summary -w "$0" --all | grep -q fictional-secret-value' "$PROTOCOLS"
+step "Referenced pages are checked only on request" \
+    zeroscope web "$TARGET" --url "http://$TARGET:8081" --check-references -w "$PROTOCOLS"
+step "The resource map states what was verified and what was left alone" \
+    expect 0 "skipped" zeroscope map --target "$TARGET" -w "$PROTOCOLS"
 step "Windows view claims nothing from ports" \
     expect 0 "do not establish" zeroscope windows -w "$PROTOCOLS"
 step "A second run reports what changed" \
     expect 0 "SINCE THE PREVIOUS RUN" zeroscope scan "$TARGET" --skip web -w "$PROTOCOLS"
-kill "$server" 2>/dev/null
-wait "$server" 2>/dev/null
+stop "$server"
 server=""
 step "Measured against the known inventory" \
-    "$PYTHON" "$REPO/scripts/lab/measure.py" "$PROTOCOLS" protocols --stats "$LAB/protocols.log"
+    "${PYTHON[@]}" "$REPO/scripts/lab/measure.py" "$PROTOCOLS" protocols --stats "$LAB/protocols.log"
 
 start "$LAB/stress.log" --stress
 stress=$started

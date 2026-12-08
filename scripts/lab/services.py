@@ -10,7 +10,7 @@ accepts connections and never answers on 8012.
 
 With --protocols, instead: an SMTP-like service with STARTTLS on 2525, an RDP-like negotiation on
 3389, a web portal with links and a form on 8081, and three awkward services: one that answers
-nonsense (40001), one that resets every connection (40002) and one that greets late (40003).
+nonsense (29001), one that resets every connection (29002) and one that greets late (29003).
 
 INVENTORY lists what each mode really exposes; measure.py compares ZeroScope's records with it.
 On exit every mode prints a STATS line: connections accepted, the most open at once and the most
@@ -40,7 +40,11 @@ HTTP_PORT, HTTPS_PORT, GREETING_PORT = 8080, 8443, 2121
 SSH_PORT, APP_PORT, HIGH_PORT = 2222, 3000, 61234
 SLOW_PORT, LIMITED_PORT, SILENT_PORT = 8010, 8011, 8012
 SMTP_PORT, RDP_PORT, PORTAL_PORT = 2525, 3389, 8081
-NOISE_PORT, RESET_PORT, LATE_PORT = 40001, 40002, 40003
+# Below Linux's ephemeral range (32768-60999). A client connection that was given one of these
+# numbers as its source port would stay in TIME_WAIT and block the listener ("Address already in
+# use"), which is what happened with ports 40001-40003 after a scenario full of connections.
+NOISE_PORT, RESET_PORT, LATE_PORT = 29001, 29002, 29003
+BIND_WAIT = 15.0  # seconds a port that is just being released is waited for
 LATE_SECONDS = 4.0
 SLOW_SECONDS = 2.0
 ALLOWED_REQUESTS = 20  # then the limited server answers 429
@@ -80,6 +84,43 @@ INVENTORY = {
             LATE_PORT: None,
         },
         "web": {PORTAL_PORT: ["/", "/portal/login", "/api/v1/status", "/static/app.js"]},
+    },
+    # Started by real-services-extra.sh (start): more of the distribution's own daemons.
+    "extra": {
+        "ports": {
+            21: "ftp",
+            25: "smtp",
+            110: "pop3",
+            111: "rpcbind",
+            143: "imap",
+            993: "imap",
+            995: "pop3",
+            2049: "nfs",
+            3306: "mysql",
+            3389: "rdp",
+            5432: "postgresql",
+            6379: "redis",
+            11211: "memcached",
+            20048: "mountd",
+        },
+        "udp_open": [111, 161],
+        "web": {},
+    },
+    # Started by real-services-extra.sh (ad): a Samba domain controller, not Microsoft's.
+    "ad": {
+        "ports": {
+            53: "dns",
+            88: "kerberos",
+            135: "msrpc",
+            139: "smb",
+            389: "ldap",
+            445: "smb",
+            464: None,
+            636: "ldap",
+            3268: "ldap",
+            3269: "ldap",
+        },
+        "web": {},
     },
     # Started by real-services.sh with the distribution's own daemons.
     "real": {
@@ -292,7 +333,7 @@ class Application(http.server.BaseHTTPRequestHandler):
 
 def application(port: int, **settings):
     handler = type("Handler", (Application,), settings)
-    return Web((HOST, port), handler)
+    return listen(Web, port, handler)
 
 
 class Threaded(Counting, socketserver.ThreadingTCPServer):
@@ -318,6 +359,23 @@ def stop(signum, frame) -> None:
     raise KeyboardInterrupt
 
 
+def listen(factory, port: int, handler):
+    """Bind one lab port. A busy port is waited for briefly, then reported; nothing is stopped."""
+    deadline = time.monotonic() + BIND_WAIT
+    while True:
+        try:
+            return factory((HOST, port), handler)
+        except OSError as exc:
+            if time.monotonic() >= deadline:
+                raise SystemExit(
+                    f"Port {port} on {HOST} is not available: {exc}\n"
+                    f"See who holds it:  ss -tanp 'sport = :{port}'\n"
+                    "Lab servers left by an earlier run:  pgrep -af scripts/lab/services.py\n"
+                    "Nothing was stopped."
+                ) from exc
+            time.sleep(0.5)
+
+
 def serve(servers, ready: str) -> None:
     for server in servers:
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -341,7 +399,7 @@ def main() -> None:
             (
                 application(SLOW_PORT, delay=SLOW_SECONDS),
                 application(LIMITED_PORT, delay=0.05, allowed=ALLOWED_REQUESTS),
-                Threaded((HOST, SILENT_PORT), Silent),
+                listen(Threaded, SILENT_PORT, Silent),
             ),
             f"READY slow {SLOW_PORT} limited {LIMITED_PORT} silent {SILENT_PORT}",
         )
@@ -354,12 +412,12 @@ def main() -> None:
             SmtpLike.context = RdpLike.context = context
             serve(
                 (
-                    Threaded((HOST, SMTP_PORT), SmtpLike),
-                    Threaded((HOST, RDP_PORT), RdpLike),
-                    Web((HOST, PORTAL_PORT), Portal),
-                    Threaded((HOST, NOISE_PORT), Noise),
-                    Threaded((HOST, RESET_PORT), Reset),
-                    Threaded((HOST, LATE_PORT), Late),
+                    listen(Threaded, SMTP_PORT, SmtpLike),
+                    listen(Threaded, RDP_PORT, RdpLike),
+                    listen(Web, PORTAL_PORT, Portal),
+                    listen(Threaded, NOISE_PORT, Noise),
+                    listen(Threaded, RESET_PORT, Reset),
+                    listen(Threaded, LATE_PORT, Late),
                 ),
                 f"READY smtp {SMTP_PORT} rdp {RDP_PORT} portal {PORTAL_PORT} noise {NOISE_PORT} "
                 f"reset {RESET_PORT} late {LATE_PORT}",
@@ -373,8 +431,8 @@ def main() -> None:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text, encoding="utf-8")
         handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(site))
-        plain = Web((HOST, HTTP_PORT), handler)
-        secure = Web((HOST, HTTPS_PORT), handler)
+        plain = listen(Web, HTTP_PORT, handler)
+        secure = listen(Web, HTTPS_PORT, handler)
         cert, key = certificate(base)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(cert, key)
@@ -385,8 +443,8 @@ def main() -> None:
         servers = (
             plain,
             secure,
-            Threaded((HOST, GREETING_PORT), Greeting),
-            Threaded((HOST, SSH_PORT), SshGreeting),
+            listen(Threaded, GREETING_PORT, Greeting),
+            listen(Threaded, SSH_PORT, SshGreeting),
             application(APP_PORT),
             application(HIGH_PORT),
         )

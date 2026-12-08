@@ -47,6 +47,18 @@ def label_only_closed(record: Record) -> bool:
     )
 
 
+def services_of(data: Snapshot) -> list[Record]:
+    """Correlated services when the analysis provides them (overview.correlate)."""
+    return data.get("services", data["ports"])
+
+
+def cited(rows: list[Record]) -> list[Record]:
+    """The rows and the other evidence they were correlated with."""
+    extra = ("history", "supporting")
+    plain = [{k: v for k, v in row.items() if k not in extra} for row in rows]
+    return plain + [record for row in rows for key in extra for record in row.get(key, ())]
+
+
 def open_ports(data: Snapshot) -> Iterable[Finding]:
     """Group explicitly open Nmap ports by address and protocol."""
     for key, rows in grouped(
@@ -63,19 +75,20 @@ def open_ports(data: Snapshot) -> Iterable[Finding]:
 
 
 def identified_services(data: Snapshot) -> Iterable[Finding]:
-    """Record each reported service, product and version for its port."""
+    """Record what each port was identified as, with its product and version."""
     for key, rows in grouped(
-        (r for r in data["ports"] if r["service"] and not label_only_closed(r)),
+        (r for r in services_of(data) if r["service"] and not label_only_closed(r)),
         ("target", "protocol", "number", "service"),
     ).items():
         labels = any(row.get("port_based_label") for row in rows)
         probed = any(row.get("service_method") == "probed" for row in rows)
         unknown = any(row.get("service_method") == "unknown" for row in rows)
         mixed = probed and not all(row.get("service_method") == "probed" for row in rows)
+        evidence = sorted({r["evidence"] for r in rows if r.get("confirmed")})
         yield make(
             "identified_services",
             key,
-            rows,
+            cited(rows),
             "observed",
             (
                 "Reported service including port-based labels"
@@ -93,6 +106,8 @@ def identified_services(data: Snapshot) -> Iterable[Finding]:
                 if mixed or unknown
                 else "Nmap reports identification by probes; verify the original evidence."
                 if probed
+                else f"Identified from: {', '.join(evidence)}; port state is retained."
+                if evidence
                 else "Reported service, product and version; port state is retained."
             ),
             key[3],
@@ -105,7 +120,7 @@ def missing_versions(data: Snapshot) -> Iterable[Finding]:
     for key, rows in grouped(
         (
             r
-            for r in data["ports"]
+            for r in services_of(data)
             if r["service"] and not r["version"] and not r.get("port_based_label")
         ),
         ("target", "protocol", "number", "service"),
@@ -113,7 +128,7 @@ def missing_versions(data: Snapshot) -> Iterable[Finding]:
         yield make(
             "missing_versions",
             key,
-            rows,
+            cited(rows),
             "incomplete",
             "Service version not reported",
             "The imported service observation does not include a version.",
@@ -126,13 +141,15 @@ WEB_NAMES = frozenset({"http", "https", "http-alt", "https-alt", "ssl/http"})
 
 def multiple_web(data: Snapshot) -> Iterable[Finding]:
     """Flag multiple distinct explicitly named open web-service ports on one address."""
+    # Correlated rows describe the current picture, whichever import each one came from.
+    scope = ("target",) if "services" in data else ("target", "import_id")
     for key, rows in grouped(
         (
             r
-            for r in data["ports"]
+            for r in services_of(data)
             if r["state"] == "open" and (r["service"] or "").lower() in WEB_NAMES
         ),
-        ("target", "import_id"),
+        scope,
     ).items():
         if len({(r["protocol"], r["number"]) for r in rows}) > 1:
             labels = any(row.get("port_based_label") for row in rows)
@@ -318,7 +335,7 @@ def incomplete(data: Snapshot) -> Iterable[Finding]:
     for key, rows in grouped(
         (
             r
-            for r in data["ports"]
+            for r in services_of(data)
             if not r["service"] and r.get("state") not in ("closed", "filtered")
         ),
         ("target", "protocol", "number"),
@@ -326,7 +343,7 @@ def incomplete(data: Snapshot) -> Iterable[Finding]:
         yield make(
             "incomplete",
             ("service", *key),
-            rows,
+            cited(rows),
             "incomplete",
             "Service not identified",
             "The imported port observation does not include a service name.",

@@ -8,6 +8,7 @@ import typer
 from zeroscope.cli.common import WorkspaceOption, show_error
 from zeroscope.core.observations import ImportDataError
 from zeroscope.core.workspace import WorkspaceError
+from zeroscope.overview import webmap
 from zeroscope.overview.build import build
 from zeroscope.storage.database import workspace_root
 from zeroscope.ui import overview as overview_ui
@@ -53,7 +54,34 @@ def windows(
     overview_ui.render_windows(console, _overview(workspace, target))
 
 
+def web_map(
+    workspace: WorkspaceOption = Path("."),
+    target: TargetOption = None,
+    origin: Annotated[
+        str | None, typer.Option("--origin", help="One origin, e.g. http://10.0.0.5:8080.")
+    ] = None,
+    state: Annotated[
+        str | None,
+        typer.Option("--state", help="Only one state: " + ", ".join(webmap.STATES) + "."),
+    ] = None,
+    relations: Annotated[
+        bool, typer.Option("--relations", help="Also list which page references what.")
+    ] = False,
+) -> None:
+    """Map the web resources of one target: state, provenance and relations. Sends no traffic."""
+    if state is not None and state not in webmap.STATES:
+        show_error(ImportDataError("--state accepts: " + ", ".join(webmap.STATES) + "."))
+    overview_ui.render_map(
+        console,
+        _overview(workspace, target),
+        origin=origin.rstrip("/") if origin else None,
+        state=state,
+        relations=relations,
+    )
+
+
 def register(app: typer.Typer) -> None:
     app.command()(summary)
     app.command()(inventory)
     app.command()(windows)
+    app.command("map")(web_map)

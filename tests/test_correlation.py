@@ -1,0 +1,184 @@
+"""Every view and report must say the same thing about a port (overview.correlate)."""
+
+from test_integrated import TARGET, invoke
+
+from zeroscope.core.observations import (
+    Observations,
+    ServiceObservation,
+    TLSObservation,
+    WebResource,
+)
+from zeroscope.execution import selection
+from zeroscope.findings.engine import analyze, read_findings
+from zeroscope.overview.build import _gaps, build
+from zeroscope.overview.model import CoverageRow, PortStats, RunInfo
+from zeroscope.storage.database import original_evidence, save_import
+from zeroscope.storage.views import read_view, summary
+
+# What a port-table-only discovery reports for unusual ports: guesses, or nothing.
+DISCOVERY = f"""<?xml version="1.0"?><nmaprun scanner="nmap">
+<scaninfo type="connect" protocol="tcp" numservices="65535" services="1-65535"/>
+<host><status state="up"/><address addr="{TARGET}" addrtype="ipv4"/><ports>
+<port protocol="tcp" portid="2222"><state state="open"/>
+<service name="EtherNetIP-1" method="table" conf="3"/></port>
+<port protocol="tcp" portid="3000"><state state="open"/>
+<service name="ppp" method="table" conf="3"/></port>
+<port protocol="tcp" portid="61234"><state state="open"/></port>
+</ports></host><runstats><finished exit="success"/></runstats></nmaprun>""".encode()
+
+
+def workspace(tmp_path):
+    root = tmp_path / "w"
+    assert invoke(["init", str(root)]).exit_code == 0
+    source = tmp_path / "discovery.xml"
+    source.write_bytes(DISCOVERY)
+    assert invoke(["import", "nmap", str(source), "-w", str(root)]).exit_code == 0
+    greeting = "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5"
+    save_import(
+        root,
+        "greeting",
+        tmp_path / "greeting.txt",
+        (greeting + "\r\n").encode(),
+        "zeroscope:greeting",
+        Observations(
+            services=[ServiceObservation(TARGET, 2222, "greeting", [("greeting", greeting)])]
+        ),
+    )
+    for port, server in ((3000, "Werkzeug/3.0.1"), (61234, None)):
+        headers = [("Server", server)] if server else []
+        url = f"http://{TARGET}:{port}/"
+        save_import(
+            root,
+            "curl",
+            tmp_path / f"{port}.http",
+            f"HTTP/1.1 200 OK {port}".encode(),
+            url,
+            Observations(resources=[WebResource(url, "/", 200, headers=headers)]),
+        )
+    return root
+
+
+def flat(*arguments):
+    result = invoke(list(arguments))
+    assert result.exit_code == 0, (result.output, result.exception)
+    text = result.output.replace("│", " ").replace("┃", " ")
+    if arguments[0] == "report":
+        text = text.replace(chr(92), "")  # Markdown escapes
+    return " ".join(text.split())
+
+
+def test_views_report_and_observations_agree(tmp_path):
+    root = workspace(tmp_path)
+    before = original_evidence(root, 1)
+    assert summary(read_view(root, TARGET))["Identified services"] == 3
+    for command in (
+        ("summary", "-w", str(root)),
+        ("target", "show", TARGET, "-w", str(root)),
+        ("services", "-w", str(root)),
+        ("report", "-w", str(root)),
+    ):
+        shown = flat(*command)
+        assert "OpenSSH" in shown and "9.6p1" in shown, command
+        assert "Werkzeug" in shown, command
+    shown = flat("target", "show", TARGET, "-w", str(root))
+    assert "ppp?" not in shown and "service not reported" not in shown
+    assert "tcp/61234: version not reported" in shown
+
+    analyze(root)
+    rows = read_findings(root)
+    named = {row["service"] for row in rows if row["rule"] == "identified_services"}
+    assert named == {"SSH", "http"}
+    unversioned = [row for row in rows if row["rule"] == "missing_versions"]
+    assert len(unversioned) == 1 and "61234" in unversioned[0]["values_json"]
+    assert not [row for row in rows if row["title"] == "Service not identified"]
+    assert any(row["rule"] == "multiple_web" for row in rows)
+    listed = flat("findings", "-w", str(root), "--verbose")
+    assert "tcp/2222 open SSH OpenSSH 9.6p1" in listed
+    # What was imported is exactly what it was.
+    assert original_evidence(root, 1) == before
+    assert "EtherNetIP-1" in flat("target", "show", TARGET, "--verbose", "-w", str(root))
+
+
+def test_a_finished_run_is_not_a_complete_reconnaissance(tmp_path):
+    root = workspace(tmp_path)
+    gaps = build(root, TARGET).gaps
+    assert gaps.verdict == "limited" and not gaps.unfinished
+    assert "UDP not scanned" in gaps.not_requested
+    assert "no path enumeration on 2 web origins" in gaps.not_requested
+    assert "coverage limited" in flat("summary", "-w", str(root))
+    assert "Not requested" in flat("target", "show", TARGET, "-w", str(root))
+    assert "Execution and coverage" in flat("report", "--language", "en", "-w", str(root))
+
+    silent = DISCOVERY.replace(
+        b"</ports>", b'<port protocol="tcp" portid="9999"><state state="open"/></port></ports>'
+    )
+    source = tmp_path / "later.xml"
+    source.write_bytes(silent)
+    assert invoke(["import", "nmap", str(source), "-w", str(root)]).exit_code == 0
+    gaps = build(root, TARGET).gaps
+    assert gaps.verdict == "incomplete"
+    assert gaps.unfinished == ("1 open port without an identified service",)
+    assert "coverage incomplete" in flat("summary", "-w", str(root))
+
+
+def test_a_tentative_probe_without_answer_is_not_an_unfinished_step():
+    run = RunInfo(None, None, None, None, "test")
+    stats = PortStats(import_id=1, scanned=65535)
+    silent = [CoverageRow("web tcp/464", "no response")]
+    assert not _gaps(run, stats, silent, [], [], None).unfinished
+    failed = [*silent, CoverageRow("web tcp/80", "failed")]
+    gaps = _gaps(run, stats, failed, [], [], None)
+    assert gaps.unfinished == ("1 step did not finish",)
+
+
+# As Nmap 7.991 reported real Dovecot, NFS-Ganesha and rpcbind (no NSE scripts).
+REAL = f"""<?xml version="1.0"?><nmaprun scanner="nmap">
+<scaninfo type="connect" protocol="tcp" numservices="3" services="993,2049,40000"/>
+<host><status state="up"/><address addr="{TARGET}" addrtype="ipv4"/><ports>
+<port protocol="tcp" portid="993"><state state="open"/>
+<service name="imap" product="Dovecot imapd" tunnel="ssl" method="probed" conf="10"/></port>
+<port protocol="tcp" portid="2049"><state state="open"/>
+<service name="rpcbind" method="probed" conf="10"/></port>
+<port protocol="tcp" portid="40000"><state state="open"/>
+<service name="rpcbind" method="probed" conf="10"/></port>
+</ports></host><runstats><finished exit="success"/></runstats></nmaprun>""".encode()
+
+
+def test_real_server_names_survive_the_correlation(tmp_path):
+    root = tmp_path / "w"
+    assert invoke(["init", str(root)]).exit_code == 0
+    source = tmp_path / "real.xml"
+    source.write_bytes(REAL)
+    assert invoke(["import", "nmap", str(source), "-w", str(root)]).exit_code == 0
+    save_import(
+        root,
+        "tls",
+        tmp_path / "cert.der",
+        b"not a certificate",
+        "zeroscope:tls",
+        Observations(tls=[TLSObservation(TARGET, 993, "TLSv1.3", "cipher", "0" * 64)]),
+    )
+    listing = "nfs v3 tcp/2049"
+    save_import(
+        root,
+        "rpc",
+        tmp_path / "dump.bin",
+        listing.encode(),
+        "zeroscope:rpc",
+        Observations(
+            services=[ServiceObservation(TARGET, 111, "rpc-dump", [("rpc_program", listing)])]
+        ),
+    )
+    rows = {row.number: row for row in build(root, TARGET).ports}
+    assert rows[993].service == "imap" and "TLS" in rows[993].source
+    assert rows[2049].service == "nfs" and "portmapper list" in rows[2049].source
+    assert rows[40000].service == "rpc"  # speaks RPC, and nothing says which program
+
+
+def test_the_portmapper_query_goes_to_the_portmapper(tmp_path):
+    identified = {111: "rpcbind", 2049: "rpcbind", 20048: "rpcbind"}
+    ports = [(number, "rpcbind") for number in identified]
+    steps, _ = selection.select(ports, identified=identified)
+    assert [step.port for step in steps if step.kind == "rpc"] == [111]
+    elsewhere, _ = selection.select([(32771, "rpcbind")], identified={32771: "rpcbind"})
+    assert [step.port for step in elsewhere if step.kind == "rpc"] == [32771]

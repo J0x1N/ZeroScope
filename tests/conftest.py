@@ -57,3 +57,19 @@ def isolate_from_this_machine(monkeypatch, tmp_path_factory):
     monkeypatch.setenv("ZEROSCOPE_WORDLIST", "none")
     monkeypatch.setattr(lock, "lock_directory", lambda: locks)
     monkeypatch.setattr(health, "COOLDOWN", 0)
+
+
+@pytest.fixture(autouse=True)
+def detection_output(monkeypatch):
+    """Process doubles do not write files: their standard output stands for the XML file."""
+    from zeroscope.execution import nmap
+
+    original = nmap._detection_output
+
+    def collect(path, interactive):
+        if path.exists():
+            return original(path, interactive)
+        return interactive, b"NSE: Loaded 0 scripts for scanning.\n"
+
+    monkeypatch.setattr(nmap, "_detection_output", collect)
+    return original

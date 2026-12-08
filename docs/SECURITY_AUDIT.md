@@ -450,3 +450,35 @@ Not verified: Windows or Active Directory targets, a Kerberos KDC, SNMP agents, 
 real mail or RDP servers, POP3, IMAP and FTP upgrades against any server, latency, packet loss, a
 VPN or any remote target, and `pip-audit`.
 
+## 11. Enumeration depth, precision and load addendum (2026-12-08)
+
+| Operation | Executed form | Restriction considered | Verification |
+| --- | --- | --- | --- |
+| Content files, scripts and redirect targets | `curl` `GET`, same origin only | no JavaScript executed, no form sent, no parameter changed | unit; fictional lab |
+| Referenced pages (`--check-references`, off by default) | `curl` `GET`, bounded by `--max-references` | forms, actions and other origins left alone | unit; new lab step not yet run |
+| NFS export list | one MOUNT `EXPORT` call | nothing mounted | real (NFS-Ganesha) |
+| SNMP engine discovery | one SNMPv3 discovery datagram | no community, user or object read | real (Net-SNMP) |
+| HAR, Burp, LDAP and DNS imports | local files only | no traffic; XML through defusedxml | unit |
+| Script check before `-sV` | `nmap --script-help version` | exit 1 with "did not match a category" is the expected negative result | real (Nmap 7.991) |
+
+Verification record (local environments only; no public system was contacted):
+
+| Check | Result |
+| --- | --- |
+| `pytest`, Windows 11, Python 3.13.7 | 699 passed, 6 skipped, before the last correlation and coverage fixes; only the affected test files were run after them |
+| `ruff check`, `ruff format --check` | passed |
+| `scripts/lab/run-lab-test.sh`, pipx install, Kali container | all steps OK, before the two reference-checking steps were added |
+| Fictional inventory, main mode | 6/6 ports; 6 identified rightly, none wrongly; 5/5 web paths; 223 s; 51/51 evidence verified |
+| Real daemons (mail, FTP, RDP, SNMP, NFS, databases) | 14/14 ports; 14 rightly, none wrongly; 160 s; 28/28 evidence verified |
+| Samba AD domain controller | 10/10 ports; 9 identified, 464 rightly left unidentified; 204 s; 21/21 evidence verified |
+| Connection attempts, ceiling 500, complete scan | at most 505 in one second |
+| Connection attempts, ceiling 500, 600 dropped ports | 1,070 in one second; with `--scan-delay 2ms` 501, 19 s instead of 18 s |
+| Every port dropped, ceiling 500 | Nmap slows itself down: 1,000 ports in 202 s, at most 20 attempts in one second |
+
+`--scan-delay` is not part of the plans: how it behaves with network latency has not been measured
+(the container kernel has no `netem`).
+
+Not verified: Microsoft Windows or Active Directory, WinRM against any server, `AUTH TLS` against an
+FTP server, latency, packet loss, a VPN or any remote target, a wheel build of these changes, the
+test suite on Linux, and `pip-audit`.
+

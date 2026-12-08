@@ -12,7 +12,13 @@ from dataclasses import dataclass
 from zeroscope.core.observations import Observations
 from zeroscope.execution import metadata, sensitive
 
-KINDS = ("web", "tls", "greeting", "starttls", "smb", "netbios", "ldap", "dns", "rdp", "rpc")
+# "nfs" follows a portmapper answer and "snmp" a UDP scan: no TCP port selects them.
+KINDS = (
+    *("web", "tls", "greeting", "starttls", "smb", "netbios", "ldap", "dns", "rdp", "rpc"),
+    *("nfs", "snmp"),
+)
+FOLLOWING = frozenset({"nfs", "snmp"})
+UDP_KINDS = frozenset({"netbios", "snmp"})
 # WinRM answers HTTP, but it is a management endpoint: no path enumeration there.
 WINRM_PORTS = frozenset({5985, 5986, 47001})
 WEB_PORTS = frozenset(
@@ -132,6 +138,8 @@ def select(
     omitted: list[Step] = []
     counts: dict[str, int] = {}
     queued: set[tuple[str, int]] = set()
+    # Nmap calls any Sun RPC service "rpcbind": with a portmapper on 111, only it is asked.
+    portmapper = any(number == 111 for number, _ in ports)
     for number, label in ports:
         if sensitive.reason(number, identified.get(number)):
             continue
@@ -143,6 +151,8 @@ def select(
                 Step("greeting", number, tentative=True),
                 Step("web", number, "http", tentative=True),
             ]
+        if portmapper and number != 111:
+            steps = [step for step in steps if step.kind != "rpc"]
         for step in steps:
             key = (step.kind, step.port)
             if step.kind in skip or key in covered or key in queued:

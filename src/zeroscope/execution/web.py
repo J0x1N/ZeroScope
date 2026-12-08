@@ -1,5 +1,6 @@
 """Closed HTTP query and directory operations for a single authorized IP."""
 
+import hashlib
 import ipaddress
 import re
 import time
@@ -31,18 +32,25 @@ PROCESS_TIMEOUT = REQUEST_TIMEOUT + 15
 TIME_LIMIT = (60, 172_800)
 AUTO_TIMEOUT = (600, 43_200)
 
-# operation -> (request goes to the origin root, curl arguments, HTTP method). The catalogue is
-# closed: ``robots`` always asks the origin root, every other operation asks the given URL.
+# operation -> (fixed path at the origin root or None, curl arguments, HTTP method). The
+# catalogue is closed: an operation with a fixed path asks exactly that, the others ask the given
+# URL, which must be on the authorized origin. Nothing sends a body, a query or a credential.
+_GET = ("--include", "--max-filesize", str(MAX_BODY))
 CURL_OPERATIONS = {
-    "headers": (False, ("--head",), "HEAD"),
-    "root": (False, ("--include", "--max-filesize", str(MAX_BODY)), "GET"),
-    "robots": (True, ("--include", "--max-filesize", str(MAX_BODY)), "GET"),
-    "options": (
-        False,
-        ("--include", "--request", "OPTIONS", "--max-filesize", str(MAX_BODY)),
-        "OPTIONS",
-    ),
+    "headers": (None, ("--head",), "HEAD"),
+    "root": (None, _GET, "GET"),
+    "robots": ("/robots.txt", _GET, "GET"),
+    "options": (None, ("--include", "--request", "OPTIONS", *_GET[1:]), "OPTIONS"),
+    "sitemap": ("/sitemap.xml", _GET, "GET"),
+    "securitytxt": ("/.well-known/security.txt", _GET, "GET"),
+    "notfound": (None, _GET, "GET"),  # a path chosen not to exist, to recognise such answers
+    "resource": (None, _GET, "GET"),  # a path that a stored response refers to
 }
+# What every web origin is asked, in this order.
+ORIGIN_OPERATIONS = ("headers", "root", "robots", "options")
+CONTENT_OPERATIONS = ("sitemap", "securitytxt", "notfound")
+DEFAULT_MAX_REFERENCES = 500
+HARD_MAX_REFERENCES = 20_000
 VERSION_PATTERNS = {
     "curl": re.compile(r"^curl\s+(?:version\s+)?\d+\.\d+"),
     "gobuster": re.compile(r"^(?:gobuster\s+(?:version\s+)?)?v?\d+\.\d+(?:\.\d+)?\b"),
@@ -236,9 +244,18 @@ def origin_of(url: str) -> str:
     return f"{parts.scheme}://{parts.netloc}"
 
 
+def not_found_url(url: str) -> str:
+    """A path that should not exist: stable for an origin, so repeated answers deduplicate."""
+    origin = origin_of(url)
+    return origin + "/nf-" + hashlib.sha256(origin.encode()).hexdigest()[:20]
+
+
 def target_url(url: str, operation: str) -> str:
     """The URL a curl operation requests."""
-    return origin_of(url) + "/robots.txt" if CURL_OPERATIONS[operation][0] else url
+    if operation == "notfound":
+        return not_found_url(url)
+    path = CURL_OPERATIONS[operation][0]
+    return origin_of(url) + path if path else url
 
 
 def display_url(url: str, operation: str) -> str:
@@ -476,8 +493,9 @@ def import_result(
                 raise ExecutionError("Incomplete HTTP responses are retained, not imported.")
             full = target_url(url, operation)
             observations = curl.parse(data, full, headers_only=operation == "headers")
-            # The marker keeps OPTIONS responses out of cross-request comparisons.
-            context = full + ("#OPTIONS" if operation == "options" else "")
+            # The markers keep these answers out of cross-request comparisons and of the
+            # list of resources.
+            context = full + {"options": "#OPTIONS", "notfound": "#NOTFOUND"}.get(operation, "")
         elif tool == "gobuster":
             complete = data[: data.rfind(b"\n") + 1] if partial else data
             observations = gobuster.parse(complete, url, allow_empty=True)

@@ -1,11 +1,13 @@
 """Windows and Active Directory inventory, built only from what the workspace already records.
 
 A port number never establishes a role. The one statement about a directory comes from attributes
-that the server itself declares in its LDAP rootDSE, and it stays labelled as declared.
+that the server itself declares in its LDAP rootDSE, and it stays labelled as declared. Names from
+different sources are put side by side: agreement is listed with every source, disagreement is said.
 """
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from datetime import datetime
 
 # Ports worth listing next to each other on a Windows host, with their conventional use. The
 # name describes the convention, not what ZeroScope found there.
@@ -43,6 +45,32 @@ DIRECTORY_ATTRIBUTES = (
     "isGlobalCatalogReady",
     "supportedSASLMechanisms",
 )
+# Fields that Windows-related Nmap scripts print, from XML the operator obtained and imported.
+SCRIPT_NAMES = (
+    "rdp-ntlm-info",
+    "smb-os-discovery",
+    "smtp-ntlm-info",
+    "http-ntlm-info",
+    "imap-ntlm-info",
+    "pop3-ntlm-info",
+    "ms-sql-ntlm-info",
+)
+SCRIPT_FIELDS = {
+    "dns_domain_name": "domain",
+    "domain name": "domain",
+    "netbios_domain_name": "netbios domain",
+    "netbios domain name": "netbios domain",
+    "dns_computer_name": "computer",
+    "fqdn": "computer",
+    "netbios_computer_name": "computer",
+    "netbios computer name": "computer",
+    "computer name": "computer",
+    "product_version": "system",
+    "os": "system",
+    "forest name": "forest",
+    "dns_tree_name": "forest",
+}
+KERBEROS_TOLERANCE = 300  # seconds of clock difference Kerberos accepts by default
 # Attributes that only an Active Directory domain controller publishes in its rootDSE.
 CONTROLLER_ATTRIBUTES = ("domainControllerFunctionality", "isGlobalCatalogReady")
 
@@ -65,6 +93,8 @@ class Inventory:
     dns: list[Fact] = field(default_factory=list)
     statement: str = ""
     pending: list[str] = field(default_factory=list)
+    system: list[Fact] = field(default_factory=list)  # version or clock the host declares
+    conflicts: list[str] = field(default_factory=list)  # sources that disagree
 
 
 def _domain_of(context: str) -> str | None:
@@ -79,8 +109,62 @@ def _domain_of(context: str) -> str | None:
 
 
 def _add(facts: list[Fact], value: str, source: str) -> None:
-    if value and all(item.value.casefold() != value.casefold() for item in facts):
-        facts.append(Fact(value, source))
+    """Add a name, or add this source to the name already listed."""
+    if not value:
+        return
+    for index, item in enumerate(facts):
+        if item.value.casefold() == value.casefold():
+            if source not in item.source.split("; "):
+                facts[index] = replace(item, source=f"{item.source}; {source}")
+            return
+    facts.append(Fact(value, source))
+
+
+def _imported_scripts(found: Inventory, scripts: list[dict]) -> None:
+    for row in scripts:
+        if row["name"] not in SCRIPT_NAMES:
+            continue
+        source = f"imported Nmap script {row['name']} #{row['import_id']}"
+        for line in row["output"].splitlines():
+            label, separator, value = line.partition(":")
+            kind = SCRIPT_FIELDS.get(label.strip().casefold())
+            value = value.replace("\\x00", "").strip()[:120]
+            if not separator or not kind or not value:
+                continue
+            if kind == "computer":
+                _add(found.computers, value, source)
+            elif kind == "system":
+                _add(found.system, value, source)
+            else:
+                _add(found.domains, value, source if kind == "domain" else f"{source} ({kind})")
+
+
+def _clock(found: Inventory, responses: list[dict], imported_at: dict[int, str]) -> None:
+    """The SMB2 negotiation states the server's time: compare it with when it was received."""
+    for row in responses:
+        if row["name"] != "server_time" or row["import_id"] not in imported_at:
+            continue
+        try:
+            server = datetime.fromisoformat(row["value"])
+            here = datetime.fromisoformat(imported_at[row["import_id"]])
+            skew = round((server - here).total_seconds())
+        except (ValueError, TypeError):
+            continue
+        text = f"server clock {skew:+d} s from this machine"
+        if abs(skew) > KERBEROS_TOLERANCE:
+            text += "; beyond the 300 s Kerberos accepts by default"
+        _add(found.system, text, f"SMB2 time tcp/{row['port']}")
+
+
+def _disagreements(found: Inventory) -> None:
+    """Compare the first label of every full name: different hosts or domains are worth a look."""
+    for title, facts in (("computer", found.computers), ("domain", found.domains)):
+        full = [item for item in facts if "." in item.value]
+        if len({item.value.casefold() for item in full}) > 1:
+            found.conflicts.append(
+                f"sources give different {title} names: "
+                + ", ".join(f"{item.value} ({item.source})" for item in full[:4])
+            )
 
 
 def build(
@@ -88,6 +172,8 @@ def build(
     responses: list[dict],
     certificates: list[tuple[int, str, tuple[str, ...]]],
     web: list,
+    scripts: list[dict] = (),
+    imported_at: dict[int, str] | None = None,
 ) -> Inventory | None:
     """Return None when nothing recorded points to a Windows or directory service.
 
@@ -97,7 +183,10 @@ def build(
     answered: dict[str, list[dict]] = {}
     for row in responses:
         answered.setdefault(row["probe"], []).append(row)
-    if not (TRIGGERS & set(open_ports) or any(name in answered for name in PROBES)):
+    windows_script = any(row["name"] in SCRIPT_NAMES for row in scripts)
+    if not (
+        TRIGGERS & set(open_ports) or any(name in answered for name in PROBES) or windows_script
+    ):
         return None
     found = Inventory()
     for number in sorted(PORTS):
@@ -178,6 +267,10 @@ def build(
             continue
         shown = ", ".join(dict.fromkeys(n for n in (common_name, *names) if n))
         _add(found.certificates, shown, f"certificate tcp/{port}")
+
+    _imported_scripts(found, list(scripts))
+    _clock(found, answered.get("smb2-negotiate", []), imported_at or {})
+    _disagreements(found)
 
     controller = [name for name in CONTROLLER_ATTRIBUTES if name in attributes]
     if controller:

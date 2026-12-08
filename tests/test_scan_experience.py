@@ -169,7 +169,7 @@ def test_an_interrupted_run_lists_the_steps_it_never_started(root, monkeypatch):
         "detail": "interrupted before it started",
         "seconds": None,
     }
-    assert [row[1] for row in list_rows(root, "imports")].count("curl") == 4  # kept
+    assert [row[1] for row in list_rows(root, "imports")].count("curl") == 7  # kept
     assert any(
         line.startswith("ZEROSCOPE") and "interrupted" in line
         for line in result.output.splitlines()

@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 from zeroscope.core.observations import ImportDataError
 from zeroscope.findings.model import canonical
 from zeroscope.findings.rules import RULES, Snapshot
+from zeroscope.overview.correlate import service_records
 from zeroscope.storage.database import DATABASE
 
 MIGRATION = (
@@ -122,6 +123,19 @@ def snapshot(connection: sqlite3.Connection) -> Snapshot:
     for record in data["resources"]:
         if record["import_id"] in options_imports:
             record["request_method"] = "OPTIONS"
+    if connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'web_request_metadata'"
+    ).fetchone():
+        captured = {
+            row[0]: (row[1], row[2])
+            for row in connection.execute(
+                "SELECT resource_id, method, parameters FROM web_request_metadata"
+            )
+        }
+        for record in data["resources"]:
+            if record["id"] in captured:
+                record["request_method"], names = captured[record["id"]]
+                record["request_parameters"] = tuple(names.split("\n")) if names else ()
     metadata = (
         {
             row["port_id"]: dict(row)
@@ -149,6 +163,14 @@ def snapshot(connection: sqlite3.Connection) -> Snapshot:
             record["resource_key"] = (
                 record["url"] if record["url"] else f"unknown:{record['import_id']}:{resource_id}"
             )
+    # The answers to a path chosen not to exist describe the server, not a resource.
+    missing = {
+        row[0]
+        for row in connection.execute("SELECT id FROM imports WHERE context LIKE '%#NOTFOUND'")
+    }
+    data["baselines"] = [row for row in data["resources"] if row["import_id"] in missing]
+    for kind in ("resources", "headers"):
+        data[kind] = [row for row in data[kind] if row["import_id"] not in missing]
     return data
 
 
@@ -175,6 +197,10 @@ def analyze(root: Path) -> int:
             elif version != 3:
                 raise ImportDataError(f"Unsupported database schema version: {version}.")
             data = snapshot(connection)
+            imports = [
+                dict(row) for row in connection.execute("SELECT id, kind, context FROM imports")
+            ]
+            data["services"] = service_records(root, data, imports)
             findings = [finding for rule in RULES for finding in rule(data)]
             if len({item.id for item in findings}) != len(findings):
                 raise ImportDataError("Rules produced duplicate finding identities.")

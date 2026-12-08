@@ -23,6 +23,7 @@ from zeroscope.cli.session import (
     Session,
     describe,
     label_of,
+    references_note,
     say,
     warn,
 )
@@ -133,6 +134,43 @@ SkipUnsafe = Annotated[
 ]
 
 
+CheckReferences = Annotated[
+    bool,
+    typer.Option(
+        "--check-references",
+        help="GET what stored pages link to on the same origin; never queries or forms.",
+    ),
+]
+MaxReferences = Annotated[
+    int,
+    typer.Option(
+        "--max-references",
+        min=0,
+        max=web_execution.HARD_MAX_REFERENCES,
+        help="Most referenced paths requested per origin; the rest stays pending.",
+    ),
+]
+
+
+Load = Annotated[
+    str,
+    typer.Option("--load", help="Load budget for all tools: normal or low (fragile hosts)."),
+]
+MaxRate = Annotated[
+    int | None,
+    typer.Option(
+        "--max-rate",
+        min=nmap_execution.RATE_RANGE[0],
+        max=nmap_execution.RATE_RANGE[1],
+        help="Ceiling of probes and requests per second for every tool (default 500).",
+    ),
+]
+MaxConnections = Annotated[
+    int | None,
+    typer.Option("--max-connections", min=1, help="Most connections open at once, for every tool."),
+]
+
+
 def _numbers(text: str | None, name: str) -> tuple[int, ...]:
     if not text:
         return ()
@@ -197,9 +235,12 @@ def _web_preview(
     options: web_execution.DirOptions,
     get: bool,
     echo: Callable[[str], None] = say,
+    check_references: bool = False,
+    max_references: int = web_execution.DEFAULT_MAX_REFERENCES,
+    load: budgets.Budget | None = None,
 ) -> list[str]:
     """Print (through ``echo``) and return the exact explicit web operations."""
-    echo(f"Authorized web origin: {web_execution.origin_of(url)}; redirects will not be followed.")
+    echo(f"Authorized web origin: {web_execution.origin_of(url)}; nothing outside it is requested.")
     base = urlsplit(url).path
     if base:
         echo(
@@ -208,7 +249,8 @@ def _web_preview(
         )
     if url.startswith("https://"):
         echo("HTTPS certificate trust is not verified for these queries.")
-    operations = ["headers"] + (["root", "robots", "options"] if get else [])
+    get = get or check_references
+    operations = list(web_execution.ORIGIN_OPERATIONS) if get else ["headers"]
     planned = ["curl " + " ".join(web_execution.plan("curl", item, url)) for item in operations]
     if words is not None:
         echo(_gobuster_summary(words, options))
@@ -220,6 +262,13 @@ def _web_preview(
                 "gobuster", "directories", group.url, Path("<validated-wordlist>"), options
             )
             planned.append(f"gobuster ({group.count} entries) " + " ".join(arguments))
+    if get:
+        planned.append(
+            "then GET /sitemap.xml, /.well-known/security.txt and one path that should not exist"
+        )
+        planned.append(references_note(check_references, max_references))
+    if load is not None:
+        planned.append(f"with this load budget ({load.load}): {load.describe_web()}")
     for line in planned:
         echo("Planned: " + line)
     return planned
@@ -232,12 +281,18 @@ def _explicit_web(
     options: web_execution.DirOptions,
     get: bool,
 ) -> None:
-    session.curl(url, "headers")
+    get = get or session.check_references
+    answered = session.curl(url, "headers")
     if get:
         for operation in ("root", "robots", "options"):
+            if session.pause:
+                time.sleep(session.pause)
             session.curl(url, operation)
     if words is not None:
         session.gobuster(url, words, options)
+    if get and answered:
+        delay = session.budget.delay_ms if session.budget else 0
+        session.explore(web_execution.origin_of(url), max(options.delay_ms, delay))
 
 
 def _select_workspace(option: Path | None, target: str, *, echo: bool = True) -> tuple[Path, bool]:
@@ -352,6 +407,9 @@ def _record_run(session: Session, outcome: str) -> None:
             "udp": session.udp,
             "operations": list(session.operations.values()),
             "load": session.budget.summary() if session.budget else None,
+            "references": "all" if session.check_references else "page",
+            "settings": session.settings,
+            "load_events": session.load_events,
             "outcome": outcome,
             "started_at": session.started.isoformat(),
             "duration_seconds": round(session.seconds, 1),
@@ -437,6 +495,10 @@ def _follow_ups(
     no_paths_reason: str | None,
     done: frozenset[tuple[str, int]] = frozenset(),
 ) -> None:
+    references = {
+        "check_references": session.check_references,
+        "max_references": session.max_references,
+    }
     for kind in selection.KINDS:
         if kind in skip:
             session.records.append(Record(kind, "skipped", f"--skip {kind}"))
@@ -450,6 +512,7 @@ def _follow_ups(
         ports, skip=skip, covered=covered, identified=identified, probe_unknown=probe_unknown
     )
     handled = {step.kind for step in (*steps, *omitted)} | {kind for kind, _ in covered}
+    handled |= selection.FOLLOWING
     session.not_applicable = [
         kind for kind in selection.KINDS if kind not in skip and kind not in handled
     ]
@@ -477,7 +540,9 @@ def _follow_ups(
 
     planned = []
     for step in steps:
-        lines = describe(step, session.target, domain=domain, words=words, options=options)
+        lines = describe(
+            step, session.target, domain=domain, words=words, options=options, **references
+        )
         if tls_after(step):
             lines.append(f"web tcp/{step.port}: if HTTPS answers, one TLS handshake")
         tool = TOOLS.get(step.kind)
@@ -516,6 +581,7 @@ def _follow_ups(
                 silent = 0
                 if not answers:
                     warn("The target stopped answering; the remaining follow-ups were not run.")
+                    session.load_events.append("the target stopped answering during the queries")
                     session.records.append(
                         Record("target health", "failed", "stopped answering during follow-ups")
                     )
@@ -572,15 +638,47 @@ CATALOGUE = {
     "dns": "DNS reverse lookup on the target with recursion disabled",
     "rdp": "RDP security negotiation and certificate; no logon",
     "rpc": "portmapper list of RPC programs",
+    "nfs": "if the portmapper lists mountd, its export list (nothing is mounted)",
+    "snmp": "with --udp and 161 open: one SNMPv3 engine discovery (no community, no user)",
 }
 
 
+SNMP_PORT = 161
+
+
+def _snmp_after_udp(session: Session, authorize: Callable[[list[str]], None]) -> None:
+    """One engine discovery, only when the UDP scan got an answer from the SNMP port."""
+    if not session.udp or SNMP_PORT not in session.udp.get("open", ()):
+        return
+    authorize([f"snmp udp/{SNMP_PORT}: one SNMPv3 engine discovery; no community, no user"])
+    session.probe("snmp", SNMP_PORT, required=False, tentative=True)
+    record = session.records[-1]
+    session.operation("snmp", SNMP_PORT, record.status, record.detail)
+
+
+def _check_earlier_origins(session: Session, ports: set[int]) -> None:
+    """On resume with --check-references: origins whose web queries are not repeated."""
+    if not ports:
+        return
+    for item in build_overview(session.root, session.target).web:
+        if item.port in ports and item.port not in selection.WINRM_PORTS:
+            _record_authorization(
+                session.root,
+                session.target,
+                [f"{item.origin}: " + references_note(True, session.max_references)],
+            )
+            session.explore(item.origin, content_files=False)
+
+
 def _previous_run(root: Path, target: str, profile: str) -> dict:
-    """The latest recorded scan of this target, which --resume continues."""
+    """The latest recorded scan of this target, which --resume continues.
+
+    A run that was killed left no summary, only checkpoints of the port blocks it finished.
+    """
     runs = [
         event
         for event in read_events(root)
-        if event.get("operation") == "run-summary"
+        if event.get("operation") in ("run-summary", discovery.CHECKPOINT)
         and event.get("target") == target
         and event.get("discovery")
     ]
@@ -592,6 +690,25 @@ def _previous_run(root: Path, target: str, profile: str) -> dict:
             "pass the same --profile."
         )
     return runs[-1]
+
+
+SETTING_NAMES = {
+    "skip": "--skip",
+    "ports_only": "--ports-only",
+    "check_references": "--check-references",
+    "load": "--load",
+    "wordlist": "the wordlist",
+    "service_detection": "service detection",
+}
+
+
+def _changed_settings(previous: dict, current: dict) -> list[str]:
+    earlier = previous.get("settings") or {}
+    return [
+        name
+        for key, name in SETTING_NAMES.items()
+        if key in earlier and earlier[key] != current.get(key)
+    ]
 
 
 def _plan_lines(
@@ -606,6 +723,7 @@ def _plan_lines(
     detect: bool,
     probe_unknown: bool,
     udp: bool = False,
+    check_references: bool = False,
 ) -> list[str]:
     """What the command will do, in a few words. The exact commands are in --dry-run."""
     lines = [
@@ -634,6 +752,12 @@ def _plan_lines(
         lines.append("Unrecognised open ports: passive greeting read, then HTTP and HTTPS")
     if follow_words is not None:
         lines.append(f"gobuster ({follow_words.entries} entries) on origins that answer HTTP")
+    if "web" in kinds:
+        lines.append(
+            "Web: also request every same-origin reference (--check-references)"
+            if check_references
+            else "Web: also scripts and redirects of stored pages; --check-references adds links"
+        )
     return lines
 
 
@@ -690,15 +814,7 @@ def scan(
             help="nmap -sV on the open ports (default: yes, except tcp-basic and --ports-only).",
         ),
     ] = None,
-    max_rate: Annotated[
-        int | None,
-        typer.Option(
-            "--max-rate",
-            min=nmap_execution.RATE_RANGE[0],
-            max=nmap_execution.RATE_RANGE[1],
-            help="Ceiling of probes and requests per second for every tool (default 500).",
-        ),
-    ] = None,
+    max_rate: MaxRate = None,
     max_parallelism: Annotated[
         int | None,
         typer.Option(
@@ -708,16 +824,8 @@ def scan(
             help="Ceiling of Nmap probes waiting for an answer at once (default 32).",
         ),
     ] = None,
-    load: Annotated[
-        str,
-        typer.Option("--load", help="Load budget for all tools: normal or low (fragile hosts)."),
-    ] = "normal",
-    max_connections: Annotated[
-        int | None,
-        typer.Option(
-            "--max-connections", min=1, help="Most connections open at once, for every tool."
-        ),
-    ] = None,
+    load: Load = "normal",
+    max_connections: MaxConnections = None,
     udp: Annotated[
         bool,
         typer.Option(
@@ -751,6 +859,8 @@ def scan(
         int | None,
         typer.Option("--tls-port", min=1, max=65535, help="Authorized TLS handshake port."),
     ] = None,
+    check_references: CheckReferences = False,
+    max_references: MaxReferences = web_execution.DEFAULT_MAX_REFERENCES,
     wordlist: Wordlist = None,
     no_wordlist: Annotated[
         bool,
@@ -864,7 +974,7 @@ def scan(
     ]
     echo = say if detailed else _silent
     if origin:
-        planned += _web_preview(origin, words, options, get, echo)
+        planned += _web_preview(origin, words, options, get, echo, check_references, max_references)
     if tls_port is not None:
         line = (
             f"TLS handshake: {selected.target}:{tls_port}; certificate trust will not be verified."
@@ -903,6 +1013,7 @@ def scan(
                     detect=detect,
                     probe_unknown=probe_unknown,
                     udp=udp,
+                    check_references=check_references,
                 )
             ),
         )
@@ -954,6 +1065,25 @@ def scan(
     session.profile = selected.profile
     session.budget = budget
     session.pause = budget.pause
+    session.check_references = check_references
+    session.max_references = max_references
+    session.resume = resume
+    session.skip = skipped
+    session.settings = {
+        "skip": sorted(skipped),
+        "ports_only": ports_only,
+        "check_references": check_references,
+        "load": budget.load,
+        "wordlist": follow_words.sha256 if follow_words else None,
+        "service_detection": detect,
+    }
+    changed = _changed_settings(previous or {}, session.settings)
+    if changed:
+        warn(
+            f"--resume with other settings than the earlier run ({', '.join(changed)}). "
+            "Operations it already completed are not repeated with the new ones; run without "
+            "--resume to repeat them."
+        )
     explicit = bool(origin) or tls_port is not None
     done = frozenset(
         (item["kind"], item["port"])
@@ -1017,12 +1147,16 @@ def scan(
                 no_paths_reason=no_paths,
                 done=done,
             )
+            if check_references and previous and previous.get("references") != "all":
+                _check_earlier_origins(session, {port for kind, port in done if kind == "web"})
         if udp and result.silent:
             session.records.append(
                 Record(discovery.UDP_LABEL, "not run", "the target stopped answering")
             )
         elif udp:
             session.udp = discovery.udp(session, selected.target, limits, authorize)
+            if not ports_only and "snmp" not in skipped:
+                _snmp_after_udp(session, authorize)
         return not result.imports
 
     _execute(session, work, report_count=explicit, overview=True)
@@ -1036,13 +1170,29 @@ def web_command(
     ],
     workspace: SelectedWorkspace = None,
     get: Annotated[
-        bool, typer.Option("--get", help="Add GET /, GET /robots.txt and OPTIONS.")
+        bool,
+        typer.Option(
+            "--get", help="Add GET /, robots.txt, OPTIONS and the standard content files."
+        ),
     ] = False,
+    check_references: CheckReferences = False,
+    max_references: MaxReferences = web_execution.DEFAULT_MAX_REFERENCES,
     dry_run: DryRun = False,
     wordlist: Wordlist = None,
     gobuster_method: Method = "HEAD",
-    threads: Threads = web_execution.DEFAULT_THREADS,
-    delay: Delay = 0,
+    threads: Annotated[
+        int | None,
+        typer.Option("--threads", min=1, max=web_execution.MAX_THREADS, help="Gobuster workers."),
+    ] = None,
+    delay: Annotated[
+        int | None,
+        typer.Option(
+            "--delay",
+            min=0,
+            max=web_execution.MAX_DELAY_MS,
+            help="Gobuster wait per worker in ms (default: keeps within --max-rate).",
+        ),
+    ] = None,
     extensions: Extensions = None,
     exclude_status: ExcludeStatus = None,
     exclude_length: ExcludeLength = None,
@@ -1050,16 +1200,33 @@ def web_command(
     gobuster_timeout: GobusterTimeout = None,
     strict_wordlist: StrictWordlist = False,
     skip_unsafe_words: SkipUnsafe = False,
+    load: Load = "normal",
+    max_rate: MaxRate = None,
+    max_connections: MaxConnections = None,
 ) -> None:
     """Query one HTTP(S) URL of the authorized IP and optionally enumerate paths."""
     try:
         selected = nmap_execution.plan(target)
         origin = web_execution.endpoint(selected.target, url)
+        # The same budget as an integrated scan: a standalone command is not a faster one.
+        budget = budgets.resolve(
+            load,
+            rate=max_rate,
+            threads=threads,
+            delay_ms=delay,
+            connections=max_connections,
+        )
+        if wordlist is None:
+            # No list to run: keep the operator's own values so unusable options are refused.
+            workers = web_execution.DEFAULT_THREADS if threads is None else threads
+            wait = delay or 0
+        else:
+            workers, wait = budget.threads, budget.delay_ms
         words, options = _dir_inputs(
             wordlist=wordlist,
             method=gobuster_method,
-            threads=threads,
-            delay=delay,
+            threads=workers,
+            delay=wait,
             extensions=extensions,
             exclude_status=exclude_status,
             exclude_length=exclude_length,
@@ -1067,12 +1234,28 @@ def web_command(
             timeout=gobuster_timeout,
             strict=strict_wordlist,
         )
+
+        def work(session: Session) -> None:
+            session.check_references = check_references
+            session.max_references = max_references
+            session.budget = budget
+            session.pause = budget.pause
+            _explicit_web(session, origin, words, options, get)
+
         _single(
             selected.target,
             workspace,
             dry_run,
-            lambda: _web_preview(origin, words, options, get),
-            lambda session: _explicit_web(session, origin, words, options, get),
+            lambda: _web_preview(
+                origin,
+                words,
+                options,
+                get,
+                check_references=check_references,
+                max_references=max_references,
+                load=budget,
+            ),
+            work,
         )
     except ERRORS as exc:
         show_error(exc)
@@ -1157,18 +1340,22 @@ def udp_command(
     workspace: SelectedWorkspace = None,
     dry_run: DryRun = False,
     max_rate: Annotated[
-        int,
+        int | None,
         typer.Option(
             "--max-rate",
             min=1,
             max=nmap_execution.UDP_MAX_RATE,
-            help="Ceiling of UDP probes per second.",
+            help="Ceiling of UDP probes per second (default 100).",
         ),
-    ] = nmap_execution.UDP_MAX_RATE,
+    ] = None,
+    load: Load = "normal",
 ) -> None:
     """Scan a bounded set of common UDP ports: no version detection, no elevation."""
     try:
-        limits = nmap_execution.Limits(max_rate, nmap_execution.MAX_PARALLELISM).validate()
+        budget = budgets.resolve(load)
+        limits = nmap_execution.Limits(
+            max_rate or min(budget.rate, nmap_execution.UDP_MAX_RATE), budget.parallelism
+        ).validate()
         selected = nmap_execution.plan(target, nmap_execution.UDP, limits=limits)
 
         def work(session: Session) -> None:

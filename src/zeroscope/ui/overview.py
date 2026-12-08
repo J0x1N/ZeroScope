@@ -18,6 +18,7 @@ from rich.rule import Rule
 from rich.table import Table
 from rich.text import Text
 
+from zeroscope.overview import webmap
 from zeroscope.overview.model import Block, Highlight, Overview, PortRow, WebOrigin, WebRow
 from zeroscope.ui.terminal import safe
 
@@ -134,7 +135,10 @@ def section(look: Look, title: str, note: str = "") -> None:
     )
 
 
-def header(look: Look, status: str) -> None:
+VERDICT_STYLE = {"incomplete": "yellow", "limited": "cyan", "no known gaps": "green"}
+
+
+def header(look: Look, status: str, verdict: str | None = None) -> None:
     g = look.g
     grid = Table.grid(expand=True)
     grid.add_column(ratio=1)
@@ -144,6 +148,11 @@ def header(look: Look, status: str) -> None:
         title.append("  Discover. Enumerate. Understand.", style="dim")
     state = Text(f"v{version('zeroscope')} {g['sep']} ", style="dim")
     state.append(f"{g['dot']} {status}", style=STATUS_STYLE.get(status, "dim"))
+    if verdict and look.width >= 70:  # narrower: the Coverage row below says it
+        # How the execution ended and how much of the target is known are different things.
+        state.append(f" {g['sep']} ", style="dim")
+        word = "no known gaps" if verdict == "no known gaps" else f"coverage {verdict}"
+        state.append(word, style=VERDICT_STYLE[verdict])
     grid.add_row(title, state)
     look.out(grid)
 
@@ -205,6 +214,16 @@ def warnings_panel(look: Look, data: Overview) -> None:
     )
 
 
+def _coverage_text(look: Look, data: Overview) -> Text:
+    gaps = data.gaps
+    text = Text(gaps.verdict, style=VERDICT_STYLE[gaps.verdict])
+    if gaps.unfinished:
+        text.append(look.fit(": " + "; ".join(gaps.unfinished)))
+    if gaps.not_requested:
+        text.append(look.fit(f"\nNot requested: {'; '.join(gaps.not_requested)}"), style="dim")
+    return text
+
+
 def target_panel(look: Look, data: Overview) -> None:
     g = look.g
     run, stats = data.run, data.stats
@@ -218,6 +237,7 @@ def target_panel(look: Look, data: Overview) -> None:
         ("Profile", Text(look.fit((profile or "imports only") + covered))),
         ("Run", _run_text(look, data)),
         ("Scope", Text(look.fit(run.scope))),
+        ("Coverage", _coverage_text(look, data)),
     ]
     if data.names:
         rows.append(("Names", Text(look.fit(", ".join(data.names[:4])))))
@@ -340,6 +360,8 @@ def _service_text(row: PortRow) -> Text:
     name = safe(row.service or "-")
     if row.confirmed:
         return Text(name, style="bold green")
+    if row.tentative:
+        return Text(safe(row.tentative) + "? (tentative)", style="yellow italic")
     return Text(name + ("?" if row.service else ""), style="dim italic")
 
 
@@ -422,6 +444,28 @@ def inventory(look: Look, data: Overview, show_all: bool = False) -> None:
     for note in data.footnotes:
         look.out(Text(look.fit("* " + note), style="yellow"))
     _udp_line(look, data)
+    _unidentified(look, data, show_all)
+
+
+def _unidentified(look: Look, data: Overview, show_all: bool) -> None:
+    """Why each open port without a service has none. Ports with the same reason share a line."""
+    if not data.unidentified:
+        return
+    grouped: dict[tuple[str, str, str, str], list[str]] = {}
+    for item in data.unidentified:
+        key = (item.cause, item.explanation, item.tentative or "", item.basis)
+        grouped.setdefault(key, []).append(f"{item.port}/{item.protocol}")
+    look.out(Text(f"Not identified ({len(data.unidentified)} open):", style="bold"))
+    limit = len(grouped) if show_all else 6
+    for (cause, explanation, tentative, basis), ports in list(grouped.items())[:limit]:
+        shown = ", ".join(ports[:8]) + (f" +{len(ports) - 8}" if len(ports) > 8 else "")
+        line = Text(look.fit(f"  {shown}  "))
+        line.append(look.fit(f"{cause}: {explanation}"), style="dim")
+        if tentative:
+            line.append(look.fit(f"; tentative {tentative}, from {basis}"), style="yellow")
+        look.out(line)
+    if len(grouped) > limit:
+        look.out(Text(f"  {len(grouped) - limit} more: zeroscope inventory", style="dim"))
 
 
 def _udp_line(look: Look, data: Overview) -> None:
@@ -484,10 +528,13 @@ def render_windows(console: Console, data: Overview) -> None:
         look.out(Text("Nothing recorded points to a Windows or directory service.", style="dim"))
         return
     look.out(Text(look.fit(found.statement)))
+    for text in found.conflicts:
+        look.out(Text(look.fit(f"{look.g['warn']} {text}"), style="yellow"))
     sections = (
         ("Protocols", [(f"tcp/{port} {use}", text) for port, use, text in found.protocols]),
         ("Domain names (declared)", [(f.value, f.source) for f in found.domains]),
         ("Computer names (declared)", [(f.value, f.source) for f in found.computers]),
+        ("System and clock (declared)", [(f.value, f.source) for f in found.system]),
         ("LDAP rootDSE", found.directory),
         ("SMB negotiation", found.smb),
         ("RDP, WinRM and NetBIOS", found.other),
@@ -603,10 +650,102 @@ def _web_content(look: Look, item: WebOrigin, show_all: bool) -> None:
     look.out(Text(look.fit(note), style="dim"))
 
 
+STATE_STYLE = {
+    "verified": "green",
+    "inaccessible": "yellow",
+    "ambiguous": "yellow",
+    "pending": "cyan",
+    "skipped": "dim",
+    "absent": "dim",
+}
+
+
+def _state_line(look: Look, item: WebOrigin) -> None:
+    counts = item.map.counts()
+    if not counts:
+        return
+    line = Text("  resources: ", style="dim")
+    parts = [(state, counts[state]) for state in webmap.STATES if counts[state]]
+    for index, (state, count) in enumerate(parts):
+        if index:
+            line.append(f" {look.g['sep']} ", style="dim")
+        line.append(f"{count} {state}", style=STATE_STYLE[state])
+    if counts["pending"] or counts["skipped"] or counts["ambiguous"]:
+        line.append("  (zeroscope map)", style="dim")
+    look.out(line)
+
+
+def render_map(
+    console: Console,
+    data: Overview,
+    *,
+    origin: str | None = None,
+    state: str | None = None,
+    relations: bool = False,
+) -> None:
+    """Every resource of every web origin, with how it is known and why it was not requested."""
+    look = Look(console)
+    header(look, "recorded")
+    look.out(Rule(style="dim", characters="─" if look.g is UNICODE else "-"))
+    look.out(_pair("Target", Text(look.fit(data.target), style="bold")))
+    origins = [item for item in data.web if origin is None or item.origin == origin]
+    if not origins:
+        look.out(Text("No web answers are recorded for this selection.", style="dim"))
+        return
+    for item in origins:
+        found = item.map
+        section(look, look.fit(item.origin), f"{len(found.resources)} resources")
+        _state_line(look, item)
+        if found.baseline is not None:
+            look.out(
+                Text(
+                    f"  a path that does not exist answers HTTP {found.baseline.status}",
+                    style="dim",
+                )
+            )
+        listed = [r for r in found.resources if state is None or r.state == state]
+        listed.sort(key=lambda r: (webmap.STATES.index(r.state), r.path))
+        assets = [r for r in listed if r.state == "skipped" and r.reason == "static asset"]
+        if state is None:
+            listed = [r for r in listed if r not in assets]
+        grid = Table(box=box.SIMPLE, pad_edge=False, expand=False)
+        for column in ("State", "HTTP", "Path", "Known by", "Referenced from / reason"):
+            grid.add_column(column, overflow="fold")
+        for resource in listed:
+            detail = [", ".join(resource.sources[:3])]
+            if len(resource.sources) > 3:
+                detail[0] += f" +{len(resource.sources) - 3}"
+            detail.append(resource.reason)
+            if resource.state == "verified" and not resource.content_read:
+                detail.append("content not read")
+            grid.add_row(
+                Text(resource.state, style=STATE_STYLE[resource.state]),
+                Text(resource.status or "-"),
+                Text(look.fit(resource.path)),
+                Text(look.fit(", ".join(resource.kinds)), style="dim"),
+                Text(look.fit(" | ".join(x for x in detail if x)), style="dim"),
+            )
+        if listed:
+            look.out(grid)
+        if assets and state is None:
+            look.out(
+                Text(f"  {len(assets)} static assets are referenced and not requested", style="dim")
+            )
+        if found.external:
+            look.out(Text("  Other origins mentioned (never requested):", style="yellow"))
+            for url in found.external[:40]:
+                look.out(Text(look.fit("    " + url), style="dim"))
+        if relations:
+            look.out(Text("  Relations:", style="bold"))
+            for page, kind, target in found.relations:
+                line = f"    {page} {look.g['arrow']} [{kind}] {target}"
+                look.out(Text(look.fit(line), style="dim"))
+
+
 def web(look: Look, origins: list[WebOrigin], show_all: bool) -> None:
     if not origins:
         return
-    section(look, "Web enumeration", "answers recorded, not followed or verified")
+    section(look, "Web enumeration", "recorded answers; references are not proof of existence")
     for index, item in enumerate(origins):
         if index:
             look.out()
@@ -625,6 +764,7 @@ def web(look: Look, origins: list[WebOrigin], show_all: bool) -> None:
             facts.append("robots.txt " + " ".join(f"{d} {v}" for d, v in item.robots[:6]))
         for fact in facts:
             look.out(Text(look.fit("  " + fact), style="dim"))
+        _state_line(look, item)
         shown = item.rows if show_all else item.rows[:WEB_ROWS_SHOWN]
         if shown:
             _web_table(look, shown)
@@ -755,7 +895,7 @@ def render(
 ) -> None:
     """Print the whole overview: header, target, cards, highlights and the detail sections."""
     look = Look(console)
-    header(look, status)
+    header(look, status, data.gaps.verdict)
     look.out(Rule(style="dim", characters="─" if look.g is UNICODE else "-"))
     target_panel(look, data)
     warnings_panel(look, data)

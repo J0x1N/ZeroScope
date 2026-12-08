@@ -564,7 +564,8 @@ def test_integrated_scan_from_any_directory(tmp_path, monkeypatch):
     assert not list(elsewhere.iterdir())
     kinds = [row[1] for row in list_rows(root, "imports")]
     assert sorted(kinds) == sorted(
-        ["nmap", "curl", "curl", "curl", "curl", "gobuster", "greeting", "smb", "ldap", "dns"]
+        # HEAD, GET /, robots.txt, OPTIONS, sitemap.xml, security.txt and a missing path.
+        ["nmap", *["curl"] * 7, "gobuster", "greeting", "smb", "ldap", "dns"]
     )
     # Every request stays on the authorized address, without proxies or client LDAP settings.
     # 137 is the NetBIOS node status request that goes with an open SMB port.
@@ -582,7 +583,7 @@ def test_integrated_scan_from_any_directory(tmp_path, monkeypatch):
     command = next(e for e in events if e.get("arguments", [None])[0] == "scan")
     assert invocation and command["status"] == "completed" and command["return_code"] == 0
     assert "Follow-up queries selected" in command["stdout"]
-    assert len(command["evidence"]) == 10
+    assert len(command["evidence"]) == 13
     approvals = [e for e in events if e.get("operation") == "authorization"]
     assert [e["authorization"] for e in approvals] == ["explicit-command"] * 2
     assert all(e["plan"] for e in approvals)
@@ -596,7 +597,8 @@ def test_integrated_scan_from_any_directory(tmp_path, monkeypatch):
     view = read_view(root, TARGET)
     assert view.freshness == "Up to date"
     counts = summary(view)
-    assert counts["Identified services"] == 0 and counts["Port-based labels (open ports)"] == 5
+    # SSH, DNS, HTTP, LDAP and SMB2 answered in their protocol: identified, not just labelled.
+    assert counts["Identified services"] == 5 and counts["Port-based labels (open ports)"] == 0
     assert counts["Service query responses"] == 4
     shown = invoke(["target", "show", TARGET, "-w", str(root)])
     assert "SSH-2.0-Lab" in shown.output and "SMB 3.0.2" in shown.output

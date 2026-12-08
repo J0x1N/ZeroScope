@@ -6,24 +6,41 @@ as a vulnerability. Values the server declared are repeated as declared.
 """
 
 import hashlib
-import re
 import sqlite3
 from collections import Counter, defaultdict
 from contextlib import closing
 from dataclasses import replace
 from datetime import datetime
-from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from zeroscope.core.observations import ImportDataError
 from zeroscope.overview import banner as banners
-from zeroscope.overview import certificate, nmapinfo, webcontent, webinfo, windows
+from zeroscope.overview import (
+    certificate,
+    nmapinfo,
+    webcontent,
+    webinfo,
+    webmap,
+    windows,
+)
+from zeroscope.overview.correlate import (
+    DETECTION_CONTEXT,
+    Evidence,
+    authority,
+    collect,
+    diagnose,
+    greeting_bytes,
+    port_rows,
+    read_originals,
+    server_of,
+)
 from zeroscope.overview.model import (
     HIGHLIGHT_ORDER,
     Block,
     CoverageRow,
     EvidenceInfo,
+    Gaps,
     Highlight,
     Overview,
     PortRow,
@@ -38,54 +55,10 @@ from zeroscope.storage.views import ViewData, latest_ports, read_view
 
 SAME_RESPONSE_MIN = 5  # identical status and size at least this many times is "the same answer"
 TCP_PORTS = 65535
-DETECTION_CONTEXT = "zeroscope:service-detection"
-UNIDENTIFIED = ("", "unknown", "tcpwrapped")  # Nmap probed and still cannot say
+PROBED_FILES = ("/sitemap.xml", "/.well-known/security.txt")  # asked on every web origin
 # Scripts of Nmap's version category whose output only repeats what is shown elsewhere.
 REDUNDANT_SCRIPTS = ("http-server-header",)
-LABEL_FAMILY = {
-    "http": "web",
-    "https": "web",
-    "http-alt": "web",
-    "https-alt": "web",
-    "http-proxy": "web",
-    "ssl/http": "web",
-    "ssh": "ssh",
-    "ftp": "ftp",
-    "smtp": "smtp",
-    "smtps": "smtp",
-    "submission": "smtp",
-    "domain": "dns",
-    "ldap": "ldap",
-    "ldaps": "ldap",
-    "microsoft-ds": "smb",
-    "netbios-ssn": "smb",
-    "pop3": "pop3",
-    "pop3s": "pop3",
-    "imap": "imap",
-    "imaps": "imap",
-    "mysql": "mysql",
-    "vnc": "vnc",
-    "telnet": "telnet",
-}
-PROTOCOL_FAMILY = {
-    "SSH": "ssh",
-    "FTP": "ftp",
-    "SMTP": "smtp",
-    "POP3": "pop3",
-    "IMAP": "imap",
-    "MySQL protocol": "mysql",
-    "RFB (VNC)": "vnc",
-    "Telnet": "telnet",
-    "http": "web",
-    "https": "web",
-    "smb2": "smb",
-    "ldap": "ldap",
-    "dns": "dns",
-}
 STATUS_ORDER = {"2": 0, "3": 1, "4": 2, "5": 3}
-SERVER = re.compile(
-    r"^(?P<product>[A-Za-z][\w.\-]*)(?:/(?P<version>[\w.+~\-]+))?(?:\s+(?P<rest>.*))?$"
-)
 STATE_GROUP = {
     "closed": "closed",
     "filtered": "filtered",
@@ -108,220 +81,6 @@ def _query(root: Path, sql: str, params: tuple = ()) -> list[tuple]:
         raise ImportDataError(f"Cannot read workspace view: {exc}") from exc
 
 
-def _originals(root: Path, ids: set[int]) -> dict[int, bytes]:
-    if not ids or not (root / DATABASE).exists():
-        return {}
-    marks = ",".join("?" for _ in ids)
-    rows = _query(root, f"SELECT id, original FROM imports WHERE id IN ({marks})", tuple(ids))
-    return {row[0]: bytes(row[1]) for row in rows}
-
-
-@lru_cache(maxsize=65536)
-def _authority(url: str | None) -> tuple[str, int, str] | None:
-    """(origin, port, scheme) of a stored URL, or None when it has no usable authority."""
-    if not url:
-        return None
-    try:
-        parts = urlsplit(url)
-        port = parts.port or {"http": 80, "https": 443}.get(parts.scheme)
-    except ValueError:
-        return None
-    if not parts.scheme or not parts.netloc or port is None:
-        return None
-    return f"{parts.scheme}://{parts.netloc}", port, parts.scheme
-
-
-def _split_server(value: str) -> tuple[str | None, str | None, str | None]:
-    match = SERVER.match(value.strip())
-    if not match:
-        return None, None, value.strip() or None
-    return match["product"], match["version"], match["rest"]
-
-
-# --- ports ---------------------------------------------------------------------------------
-
-
-class _Evidence:
-    """Everything ZeroScope itself learned about one port."""
-
-    def __init__(self) -> None:
-        self.web: list[dict] = []
-        self.tls: list[dict] = []
-        self.probes: dict[str, list[tuple[str, str]]] = defaultdict(list)
-        self.probe_imports: dict[str, set[int]] = defaultdict(set)
-        self.imports: set[int] = set()
-
-
-def _collect(view: ViewData) -> dict[int, _Evidence]:
-    found: dict[int, _Evidence] = defaultdict(_Evidence)
-    for row in view.data["resources"]:
-        authority = _authority(row["url"])
-        if authority:
-            found[authority[1]].web.append(row)
-            found[authority[1]].imports.add(row["import_id"])
-    for row in view.data["tls"]:
-        found[row["port"]].tls.append(row)
-        found[row["port"]].imports.add(row["import_id"])
-    for row in view.data["responses"]:
-        item = found[row["port"]]
-        item.probes[row["probe"]].append((row["name"], row["value"]))
-        item.probe_imports[row["probe"]].add(row["import_id"])
-        item.imports.add(row["import_id"])
-    return found
-
-
-def _greeting_bytes(
-    evidence: _Evidence, originals: dict[int, bytes]
-) -> tuple[bytes, banners.Banner | None]:
-    for number in sorted(evidence.probe_imports.get("greeting", ()), reverse=True):
-        if number in originals:
-            data = originals[number]
-            return data, banners.interpret(data)
-    lines = [value for name, value in evidence.probes.get("greeting", []) if name == "greeting"]
-    data = "\n".join(lines).encode("latin-1", errors="replace")
-    return data, banners.interpret(data)
-
-
-def _labelled(label: str | None) -> str | None:
-    return LABEL_FAMILY.get((label or "").lower())
-
-
-def _port_rows(
-    view: ViewData,
-    evidence: dict[int, _Evidence],
-    originals: dict[int, bytes],
-    runs: dict[int, nmapinfo.Coverage | None],
-    highlights: list[Highlight],
-    before_run: set[int],
-) -> list[PortRow]:
-    rows = []
-    nmap_ids = sorted(runs)
-    for record in latest_ports(view.data["ports"]):
-        number, state = record["number"], record["state"]
-        # Answers over TCP say nothing about the UDP port of the same number, and the reverse.
-        if record["protocol"] == "tcp":
-            item = evidence.get(number, _Evidence())
-        else:
-            item = _Evidence()
-            every = evidence.get(number, _Evidence())
-            if record["protocol"] == "udp" and "netbios-status" in every.probes:
-                item.probes["netbios-status"] = every.probes["netbios-status"]
-                item.probe_imports["netbios-status"] = every.probe_imports["netbios-status"]
-                item.imports = set(every.probe_imports["netbios-status"])
-        label = None if not record["service"] else record["service"]
-        is_label = bool(record.get("port_based_label")) or record.get("service_method") == "table"
-        probed = (
-            record.get("service_method") == "probed" and (label or "").lower() not in UNIDENTIFIED
-        )
-        service, confirmed, product, version = label, False, record["product"], record["version"]
-        sources: list[str] = []
-        families: set[str] = set()
-        if probed:
-            confirmed = True
-            sources.append("Nmap probe")
-            families.add(_labelled(label) or "")
-        if item.web:
-            secure = any(_authority(r["url"])[2] == "https" for r in item.web)
-            service, confirmed = ("https" if secure else "http"), True
-            sources.append("HTTP")
-            families.add("web")
-        if item.tls:
-            if not item.web:
-                service = "tls"
-            confirmed = True
-            sources.append("TLS")
-        if "smb2-negotiate" in item.probes:
-            service, confirmed = "smb2", True
-            sources.append("SMB2")
-            families.add("smb")
-        if "ldap-rootdse" in item.probes:
-            service, confirmed = "ldap", True
-            sources.append("LDAP")
-            families.add("ldap")
-        if any(name.startswith("dns-") for name in item.probes):
-            service, confirmed = "dns", True
-            sources.append("DNS")
-            families.add("dns")
-        for probe, name, source in (
-            ("rdp-negotiate", "rdp", "RDP negotiation"),
-            ("rpc-dump", "rpcbind", "RPC list"),
-            ("netbios-status", "netbios-ns", "NetBIOS status"),
-        ):
-            if probe in item.probes:
-                service, confirmed = name, True
-                sources.append(source)
-        if "greeting" in item.probes:
-            _, banner = _greeting_bytes(item, originals)
-            if banner and banner.protocol:
-                service, confirmed = banner.protocol, True
-                sources.append("banner")
-                families.add(PROTOCOL_FAMILY.get(banner.protocol, ""))
-                if banner.product:
-                    product, version = banner.product, banner.version
-        if item.web and not product:
-            server = _server_of(item.web, view)
-            if server and server[0]:
-                product, version = server[0], server[1]
-        families.discard("")
-        label_family = _labelled(label) if is_label else None
-        note = None
-        if confirmed and label_family and families and label_family not in families:
-            note = f"port label says {label}"
-            highlights.append(
-                Highlight(
-                    "contradiction",
-                    f"tcp/{number}: port label '{label}' but the server answered as "
-                    f"{', '.join(sorted(f for f in families)) or service}",
-                    "The port table and the server's answer differ; trust the answer.",
-                    f"tcp/{number} · {' + '.join(sources)} · {_ids(item.imports)}",
-                    number,
-                    f"{number:05d}",
-                )
-            )
-        stale = None
-        if state == "open":
-            for later in nmap_ids:
-                coverage = runs[later]
-                if (
-                    later > record["import_id"]
-                    and coverage
-                    and coverage.protocol == record["protocol"]
-                    and coverage.covers(number)
-                    and not any(
-                        r["number"] == number and r["import_id"] == later
-                        for r in view.data["ports"]
-                    )
-                ):
-                    stale = later
-        rows.append(
-            PortRow(
-                number=number,
-                protocol=record["protocol"],
-                state=state,
-                service=service,
-                confirmed=confirmed,
-                product=product or None,
-                version=version or None,
-                source=" + ".join(sources) if sources else ("port label" if service else "-"),
-                imports=tuple(sorted({record["import_id"], *item.imports})),
-                stale_by=stale,
-                note=note,
-                earlier=state == "open" and stale is None and record["import_id"] in before_run,
-            )
-        )
-    return rows
-
-
-def _server_of(resources: list[dict], view: ViewData):
-    ids = {row["id"]: row for row in resources}
-    latest = None
-    for header in view.data["headers"]:
-        if header["resource_id"] in ids and header["name"].lower() == "server":
-            if latest is None or header["import_id"] >= latest["import_id"]:
-                latest = header
-    return _split_server(latest["value"]) if latest else None
-
-
 # --- web -----------------------------------------------------------------------------------
 
 
@@ -335,8 +94,42 @@ def _status_key(status: str) -> tuple:
     return (STATUS_ORDER.get(status[:1], 9), status)
 
 
+def _unanswered(events: list[dict], target: str) -> set[str]:
+    """URLs that were requested and never produced a usable response."""
+    return {
+        event["url"]
+        for event in events
+        if event.get("tool") == "curl"
+        and event.get("target") == target
+        and event.get("operation") in ("headers", "root", "resource")
+        and event.get("url")
+        and event.get("status") in ("failed", "timeout")
+    }
+
+
+def _baseline(view: ViewData, origin: str, bodies: dict) -> webmap.Baseline | None:
+    rows = [row for row in view.data["baselines"] if (authority(row["url"]) or ("",))[0] == origin]
+    if not rows:
+        return None
+    row = max(rows, key=lambda r: (r["import_id"], r["id"]))
+    return webmap.Baseline(
+        urlsplit(row["url"]).path,
+        row["status"],
+        bodies.get(row["id"], (b"", False))[0],
+        row["redirect"],
+    )
+
+
+def _local_path(url: str) -> str:
+    parts = urlsplit(url)
+    return (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+
+
 def _web(
-    view: ViewData, bodies: dict[int, tuple[bytes, bool]], kinds: dict[int, str]
+    view: ViewData,
+    bodies: dict[int, tuple[bytes, bool]],
+    kinds: dict[int, str],
+    unanswered: set[str] = frozenset(),
 ) -> list[WebOrigin]:
     headers: dict[int, list[tuple[str, str]]] = defaultdict(list)
     for row in view.data["headers"]:
@@ -344,11 +137,11 @@ def _web(
     grouped: dict[str, dict[tuple[str, str], list[dict]]] = defaultdict(lambda: defaultdict(list))
     origins: dict[str, int] = {}
     for row in view.data["resources"]:
-        authority = _authority(row["url"])
-        if not authority:
+        found_at = authority(row["url"])
+        if not found_at:
             continue
-        origins[authority[0]] = authority[1]
-        grouped[authority[0]][(row["url"], _method(row, kinds.get(row["import_id"], "")))].append(
+        origins[found_at[0]] = found_at[1]
+        grouped[found_at[0]][(row["url"], _method(row, kinds.get(row["import_id"], "")))].append(
             row
         )
     result = []
@@ -396,6 +189,28 @@ def _web(
         item.unique_paths = len({row.path for row in merged})
         _describe_origin(item, view, {i: body for i, (body, _) in bodies.items()}, merged)
         item.content = _content(item, view, bodies, headers, merged)
+        # The latest GET body of each path, to compare with the answer for a missing path.
+        read: dict[str, bytes] = {}
+        for row in sorted(view.data["resources"], key=lambda r: (r["import_id"], r["id"])):
+            if (authority(row["url"]) or ("",))[0] == origin and row["id"] in bodies:
+                if row.get("request_method") != "OPTIONS":
+                    read[_local_path(row["url"])] = bodies[row["id"]][0]
+        item.map = webmap.build(
+            merged,
+            item.content.relations,
+            read,
+            baseline=_baseline(view, origin, bodies),
+            unanswered={_local_path(u) for u in unanswered if (authority(u) or ("",))[0] == origin},
+            same_response=item.same_response,
+        )
+        # A standard file that is not there is not a resource of this site.
+        nothing = {
+            r.path
+            for r in item.map.resources
+            if r.path in PROBED_FILES and r.state in ("absent", "ambiguous") and not r.referenced
+        }
+        item.rows = [row for row in item.rows if row.path not in nothing]
+        item.unique_paths -= len(nothing)
         result.append(item)
     return result
 
@@ -416,19 +231,27 @@ def _content(
             headers=tuple(headers.get(r["id"], ())),
         )
         for r in view.data["resources"]
-        if (_authority(r["url"]) or ("",))[0] == item.origin
+        if (authority(r["url"]) or ("",))[0] == item.origin
     ]
     observed = {urlsplit(row.url).path or "/": row.status for row in rows}
-    return webcontent.analyze(item.origin, view.target or "", responses, observed)
+    redirects = [(row.url, row.redirect) for row in rows if row.redirect]
+    content = webcontent.analyze(item.origin, view.target or "", responses, observed, redirects)
+    # Parameter names that an imported capture shows being sent.
+    for row in view.data["resources"]:
+        if (authority(row["url"]) or ("",))[0] == item.origin:
+            for name in row.get("request_parameters", ()):
+                if name not in content.parameters:
+                    content.parameters.append(name)
+    return content
 
 
 def _describe_origin(
     item: WebOrigin, view: ViewData, bodies: dict[int, bytes], rows: list[WebRow]
 ) -> None:
     responses = [
-        r for r in view.data["resources"] if (_authority(r["url"]) or ("",))[0] == item.origin
+        r for r in view.data["resources"] if (authority(r["url"]) or ("",))[0] == item.origin
     ]
-    server = _server_of(responses, view)
+    server = server_of(responses, view.data)
     if server:
         item.server = " ".join(
             part for part in (server[0], server[1] and f"/{server[1]}", server[2]) if part
@@ -567,7 +390,7 @@ def _web_highlights(origins: list[WebOrigin], out: list[Highlight]) -> None:
                 Highlight(
                     "robots",
                     f"robots.txt on tcp/{port} lists {len(item.robots)} entries: {names}{more}",
-                    "Declared by the site; ZeroScope did not request them.",
+                    "Declared by the site; see zeroscope map for which were requested.",
                     f"{where} · GET /robots.txt",
                     port,
                     f"{port:05d}",
@@ -656,7 +479,8 @@ def _content_highlights(item: WebOrigin, out: list[Highlight]) -> None:
                 f"{port:05d}",
             )
         )
-    unseen = [r.value for r in [*content.api, *content.links] if r.observed is None]
+    unseen = [r.path for r in item.map.resources if r.state in ("pending", "skipped")]
+    unseen = [path for path in unseen if not webmap.STATIC.search(path)]
     if unseen:
         more = f" (+{len(unseen) - 4})" if len(unseen) > 4 else ""
         out.append(
@@ -664,7 +488,7 @@ def _content_highlights(item: WebOrigin, out: list[Highlight]) -> None:
                 "reference",
                 f"tcp/{port} references {len(unseen)} paths with no recorded answer: "
                 f"{', '.join(unseen[:4])}{more}",
-                "Their existence is unverified; ZeroScope did not request them.",
+                "Unverified; see zeroscope map, or scan --check-references.",
                 where,
                 port,
                 f"{port:05d}",
@@ -680,7 +504,7 @@ def _redirect(row: WebRow, port: int, origin: str, where: str) -> Highlight:
         f"{row.path} on tcp/{port} redirects to {row.redirect}",
         "Points to another host; not followed by ZeroScope."
         if foreign
-        else "Not followed by ZeroScope.",
+        else "Same origin; the resource map says whether it was requested.",
         f"{where} · {row.method} · {_ids(row.imports)}",
         port,
         f"{port:05d}{row.path}",
@@ -692,7 +516,7 @@ def _redirect(row: WebRow, port: int, origin: str, where: str) -> Highlight:
 
 def _blocks(
     view: ViewData,
-    evidence: dict[int, _Evidence],
+    evidence: dict[int, Evidence],
     originals: dict[int, bytes],
     highlights: list[Highlight],
 ) -> list[Block]:
@@ -713,7 +537,7 @@ def _blocks(
                 _certificate_highlight(cert, number, f"tcp/{number} · {source}", highlights)
             blocks.append(Block("TLS", number, lines, source))
         if "greeting" in item.probes:
-            data, banner = _greeting_bytes(item, originals)
+            data, banner = greeting_bytes(item, originals)
             first = next((v for n, v in item.probes["greeting"] if n == "greeting"), "")
             lines = [("banner", first)]
             source = f"greeting {_ids(item.probe_imports['greeting'])}"
@@ -819,6 +643,8 @@ def _blocks(
             ("rdp-negotiate", "RDP", "tcp"),
             ("rpc-dump", "RPC programs", "tcp"),
             ("netbios-status", "NetBIOS", "udp"),
+            ("nfs-exports", "NFS exports", "tcp"),
+            ("snmp-engine", "SNMPv3 engine", "udp"),
         ):
             if probe in item.probes:
                 blocks.append(
@@ -902,6 +728,11 @@ def _runs(events: list[dict], target: str) -> tuple[RunInfo, list[CoverageRow], 
             item for item in (last or {}).get("operations") or () if isinstance(item, dict)
         ),
     )
+    if last and last.get("references"):
+        info = replace(info, references=str(last["references"]))
+    if last:
+        events_seen = tuple(str(item) for item in last.get("load_events") or ())
+        info = replace(info, load_events=events_seen)
     skipped = tuple(last.get("not_applicable", ())) if last else ()
     return info, sorted(coverage.values(), key=lambda row: row.earlier), skipped
 
@@ -1039,6 +870,10 @@ def _warnings(
         found.append(
             "Nmap stopped retransmitting to some ports; ports reported filtered may be open."
         )
+    for event in run.load_events[:5]:
+        found.append(f"Load: {event}.")
+    if len(run.load_events) > 5:
+        found.append(f"Load: {len(run.load_events) - 5} more such events are in the audit log.")
     latest = [row for row in coverage if not row.earlier]
     broken = [row.step for row in latest if row.status in ("failed", "partial", "interrupted")]
     if broken:
@@ -1064,6 +899,84 @@ def _warnings(
         verb = "operation was" if len(waiting) == 1 else "operations were"
         found.append(f"{len(waiting)} applicable {verb} not run: {shown}.")
     return found
+
+
+def _count(number: int, one: str, many: str) -> str:
+    return f"{number} {one if number == 1 else many}"
+
+
+def _gaps(
+    run: RunInfo,
+    stats: PortStats,
+    coverage: list[CoverageRow],
+    ports: list[PortRow],
+    web: list[WebOrigin],
+    udp_examined: int | None,
+) -> Gaps:
+    """Separate what the run left unknown from what nobody asked it to examine."""
+    unfinished: list[str] = []
+    outside: list[str] = []
+    discovery = run.discovery or {}
+    if stats.import_id is None:
+        unfinished.append("no port scan recorded")
+    elif discovery.get("examined", 0) < discovery.get("requested", 0):
+        missing = discovery["requested"] - discovery.get("examined", 0)
+        unfinished.append(_count(missing, "requested TCP port", "requested TCP ports") + " left")
+    elif stats.scanned is None:
+        unfinished.append("which TCP ports were examined is not recorded")
+    elif stats.scanned < TCP_PORTS:
+        outside.append(f"TCP: {stats.scanned} of {TCP_PORTS} ports")
+    if discovery.get("unreliable_ports") or discovery.get("gave_up"):
+        unfinished.append("some closed or filtered TCP results are unreliable")
+    if udp_examined is None:
+        outside.append("UDP not scanned")
+    elif udp_examined < TCP_PORTS:
+        outside.append(
+            f"UDP: only {_count(udp_examined, 'port', 'ports')}"
+            if udp_examined
+            else "UDP: only selected ports"
+        )
+    if run.outcome == "interrupted":
+        unfinished.append("the run was interrupted")
+    # "no response" is the answer to a tentative probe (is this unknown port a web server?),
+    # not a step that failed: a port that stays unidentified is counted below.
+    broken = [
+        row
+        for row in coverage
+        if not row.earlier and row.status in ("failed", "partial", "interrupted")
+    ]
+    if broken:
+        unfinished.append(_count(len(broken), "step did not finish", "steps did not finish"))
+    waiting = [o for o in run.operations if o.get("status") in ("pending", "not run")]
+    if waiting:
+        unfinished.append(_count(len(waiting), "operation not run", "operations not run"))
+    unknown = [row for row in ports if row.state == "open" and not row.confirmed]
+    if unknown:
+        unfinished.append(
+            _count(len(unknown), "open port", "open ports") + " without an identified service"
+        )
+    states = Counter()
+    for item in web:
+        states.update(item.map.counts())
+    if states["pending"]:
+        text = _count(states["pending"], "referenced web resource", "referenced web resources")
+        if run.references == "all":
+            unfinished.append(f"{text} not requested")
+        else:
+            outside.append(f"{text} not requested (--check-references)")
+    if states["skipped"]:
+        outside.append(
+            _count(states["skipped"], "web reference", "web references")
+            + " left alone on purpose (forms, actions)"
+        )
+    unlisted = [
+        item for item in web if not item.total_paths and item.port not in (5985, 5986, 47001)
+    ]
+    if unlisted:
+        outside.append(
+            "no path enumeration on " + _count(len(unlisted), "web origin", "web origins")
+        )
+    return Gaps(tuple(unfinished), tuple(outside))
 
 
 def _operation_name(item: dict) -> str:
@@ -1258,10 +1171,10 @@ def build(root: Path, target: str | None = None) -> Overview:
     nmap_ids = [i for i, kind in kinds.items() if kind == "nmap"]
     wanted = {r["import_id"] for r in view.data["tls"]}
     wanted |= {r["import_id"] for r in view.data["responses"] if r["probe"] == "greeting"}
-    originals = _originals(root, wanted | set(nmap_ids))
+    originals = read_originals(root, wanted | set(nmap_ids))
     runs = {i: nmapinfo.parse(originals.get(i, b"")) for i in nmap_ids}
     bodies: dict[int, tuple[bytes, bool]] = {}
-    stored = [r["id"] for r in view.data["resources"]]
+    stored = [r["id"] for r in [*view.data["resources"], *view.data["baselines"]]]
     if stored:
         limit = webcontent.MAX_ANALYZED
         wanted_ids = set(stored)
@@ -1275,10 +1188,11 @@ def build(root: Path, target: str | None = None) -> Overview:
                 bodies[number] = (bytes(body or b""), length > limit)
     events = read_events(root)
     highlights: list[Highlight] = []
-    evidence = _collect(view)
+    evidence = collect(view.data)
     run, coverage, not_applicable = _runs(events, chosen)
-    ports = _port_rows(view, evidence, originals, runs, highlights, _imported_before(view, run))
-    web = _web(view, bodies, kinds)
+    ports = port_rows(view.data, evidence, originals, runs, highlights, _imported_before(view, run))
+    ports, unidentified = diagnose(view.data, view.imports, ports, evidence, originals, nmap_ids)
+    web = _web(view, bodies, kinds, _unanswered(events, chosen))
     _web_highlights(web, highlights)
     blocks = _blocks(view, evidence, originals, highlights) + _scripts(view, kinds)
     stats = _statistics(view, runs, run)
@@ -1298,6 +1212,12 @@ def build(root: Path, target: str | None = None) -> Overview:
                 "only 16 ports were checked; the default, tcp-full, checks all",
             )
         )
+    udp_examined = None
+    if udp_seen:
+        udp_examined = sum(
+            item.scanned for item in runs.values() if item and item.protocol == "udp"
+        )
+    gaps = _gaps(run, stats, coverage, ports, web, udp_examined)
     _incomplete(ports, coverage, highlights)
     shown_products = {row.number for row in ports if row.state == "open" and row.product}
     highlights = [
@@ -1307,6 +1227,10 @@ def build(root: Path, target: str | None = None) -> Overview:
         for item in highlights
     ]
     footnotes = []
+    executed = {event.get("import_id") for event in events if event.get("import_id")}
+    by_hand = [item["id"] for item in view.imports if item["id"] not in executed]
+    if by_hand:
+        footnotes.append("Imported by hand, not obtained by ZeroScope: " + _ids(by_hand))
     earlier = [f"{row.number}/{row.protocol}" for row in ports if row.earlier]
     if earlier:
         footnotes.append(
@@ -1358,6 +1282,15 @@ def build(root: Path, target: str | None = None) -> Overview:
         evidence=_evidence(root, view, events),
         latest_import=latest,
         footnotes=footnotes,
-        windows=windows.build(ports, view.data["responses"], _certificates(view, originals), web),
+        windows=windows.build(
+            ports,
+            view.data["responses"],
+            _certificates(view, originals),
+            web,
+            view.data["scripts"],
+            {item["id"]: item["imported_at"] for item in view.imports},
+        ),
         changes=_changes(view, events, chosen),
+        unidentified=unidentified,
+        gaps=gaps,
     )

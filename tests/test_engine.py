@@ -41,7 +41,7 @@ def root(tmp_path):
 def test_only_reviewed_probes_reach_the_data_directory():
     text, kept, removed = nmapdata.reduce(
         FICTIONAL_PROBES.replace("match ssh", "fallback GetRequest,DistCCD\nmatch ssh")
-        + "Probe TCP GetRequest q|GET|\n"
+        + "Probe TCP GetRequest q|GET / HTTP/1.0\\r\\n\\r\\n|\n"
     )
     assert "Exclude T:9100-9107" in text and "Probe TCP NULL" in text
     assert "DistCCD" not in text and "SNMPv1public" not in text and "compile" not in text
