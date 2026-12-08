@@ -1,5 +1,6 @@
 """Every view and report must say the same thing about a port (overview.correlate)."""
 
+import pytest
 from test_integrated import TARGET, invoke
 
 from zeroscope.core.observations import (
@@ -12,6 +13,7 @@ from zeroscope.execution import selection
 from zeroscope.findings.engine import analyze, read_findings
 from zeroscope.overview.build import _gaps, build
 from zeroscope.overview.model import CoverageRow, PortStats, RunInfo
+from zeroscope.reporting.audit import record_event
 from zeroscope.storage.database import original_evidence, save_import
 from zeroscope.storage.views import read_view, summary
 
@@ -129,6 +131,33 @@ def test_a_tentative_probe_without_answer_is_not_an_unfinished_step():
     failed = [*silent, CoverageRow("web tcp/80", "failed")]
     gaps = _gaps(run, stats, failed, [], [], None)
     assert gaps.unfinished == ("1 step did not finish",)
+
+
+@pytest.mark.parametrize(
+    ("outcome", "reason"),
+    [
+        ("failed", "the run failed"),
+        ("partial", "the run was partial"),
+        ("interrupted", "the run was interrupted"),
+    ],
+)
+def test_incomplete_execution_cannot_produce_a_no_known_gaps_verdict(outcome, reason):
+    run = RunInfo(None, None, None, outcome, "test")
+    stats = PortStats(import_id=1, scanned=65535)
+    gaps = _gaps(run, stats, [], [], [], 65535)
+    assert gaps.verdict == "incomplete"
+    assert gaps.unfinished == (reason,)
+
+
+def test_failed_run_without_step_records_is_shown_in_views_and_report(tmp_path):
+    root = workspace(tmp_path)
+    record_event(
+        root,
+        {"operation": "run-summary", "target": TARGET, "profile": "tcp-full", "outcome": "failed"},
+    )
+    assert "the run failed" in build(root, TARGET).gaps.unfinished
+    for command in (("summary",), ("target", "show", TARGET), ("report", "--language", "en")):
+        assert "the run failed" in flat(*command, "-w", str(root))
 
 
 # As Nmap 7.991 reported real Dovecot, NFS-Ganesha and rpcbind (no NSE scripts).

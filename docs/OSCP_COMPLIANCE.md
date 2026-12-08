@@ -354,7 +354,9 @@ This review **changed network behaviour**:
 | `web` uses the load budget | less than before | same ceilings as `scan` |
 
 The resource map, the correlation of services, the capture imports and the coverage verdict send
-nothing. Capture imports accept only the origin given by the user.
+nothing. Capture imports accept only the origin given by the user. An execution recorded as
+failed, partial or interrupted is reported as incomplete even if detailed step records are absent.
+The verdict describes recorded evidence and does not prove that unobserved services do not exist.
 
 **To decide before an exam:** the export list and the SNMP discovery are descriptive,
 unauthenticated queries that OffSec has not specifically confirmed.

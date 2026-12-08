@@ -946,8 +946,13 @@ def _gaps(
             if udp_examined
             else "UDP: only selected ports"
         )
-    if run.outcome == "interrupted":
-        unfinished.append("the run was interrupted")
+    outcome_gap = {
+        "failed": "the run failed",
+        "partial": "the run was partial",
+        "interrupted": "the run was interrupted",
+    }.get(run.outcome)
+    if outcome_gap:
+        unfinished.append(outcome_gap)
     # "no response" is the answer to a tentative probe (is this unknown port a web server?),
     # not a step that failed: a port that stays unidentified is counted below.
     broken = [
