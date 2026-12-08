@@ -13,12 +13,15 @@ import time
 from collections import Counter
 from pathlib import Path
 
+import overview_data as lab
 import pytest
 from conftest import REAL_POPEN
 from test_ad_dns import DOMAIN, RECORDS
 from test_integrated import invoke
 
+from zeroscope.core.observations import Observations, ServiceObservation
 from zeroscope.core.workspace import init_workspace
+from zeroscope.execution import protocols
 from zeroscope.overview.build import build
 from zeroscope.reporting.audit import digest, read_events
 from zeroscope.storage.database import original_evidence
@@ -26,6 +29,86 @@ from zeroscope.storage.views import read_view
 
 LAB_SCRIPT = Path(__file__).parent.parent / "scripts" / "lab" / "real-services.sh"
 TARGET = "127.0.0.1"
+
+
+def _queries(log):
+    return re.findall(r"\b(?:query|auth)\[([^]]+)\]\s+(\S+)\s+from\s+(\S+)", log)
+
+
+def _assert_scope(log):
+    expected = [
+        ("PTR", "1.0.0.127.in-addr.arpa", TARGET),
+        ("SOA", DOMAIN, TARGET),
+        ("NS", DOMAIN, TARGET),
+    ]
+    expected += [("SRV", owner.rstrip("."), TARGET) for owner in RECORDS]
+    assert Counter(_queries(log)) == Counter(expected), log
+
+
+@pytest.mark.parametrize("kind", ["query", "auth"])
+def test_dnsmasq_log_formats_keep_strict_query_scope(kind):
+    names = [("PTR", "1.0.0.127.in-addr.arpa"), ("SOA", DOMAIN), ("NS", DOMAIN)]
+    names += [("SRV", owner.rstrip(".")) for owner in RECORDS]
+    lines = [f"dnsmasq[42]: {kind}[{qtype}] {name} from {TARGET}" for qtype, name in names]
+    _assert_scope("\n".join(lines))
+    for changed in (
+        lines[:-1],
+        [*lines, lines[0]],
+        [*lines, f"dnsmasq[42]: {kind}[A] dc1.lab.test from {TARGET}"],
+        [lines[0].replace(TARGET, "127.0.0.2"), *lines[1:]],
+    ):
+        with pytest.raises(AssertionError):
+            _assert_scope("\n".join(changed))
+
+
+def test_dnsmasq_log_accepts_mixed_query_and_auth_records():
+    names = [("PTR", "1.0.0.127.in-addr.arpa"), ("SOA", DOMAIN), ("NS", DOMAIN)]
+    names += [("SRV", owner.rstrip(".")) for owner in RECORDS]
+    lines = [
+        f"dnsmasq[42]: {'query' if index % 2 else 'auth'}[{qtype}] {name} from {TARGET}"
+        for index, (qtype, name) in enumerate(names)
+    ]
+    _assert_scope("\n".join(lines))
+
+
+def test_refused_ptr_is_not_shown_as_a_resolved_hostname(tmp_path):
+    root = init_workspace(tmp_path / "work")
+    refused = (
+        b";; ->>HEADER<<- opcode: QUERY, status: REFUSED, id: 1\n"
+        b";; QUESTION SECTION:\n;1.0.0.127.in-addr.arpa. IN PTR\n\n"
+    )
+    attributes = protocols.parse_dig(refused)
+    assert attributes == [("status", "REFUSED")]
+    lab.store(
+        root,
+        "dns",
+        refused,
+        "lab:reverse",
+        Observations(services=[ServiceObservation(TARGET, 53, "dns-reverse", attributes)]),
+    )
+    srv = (
+        b";; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 2\n"
+        b";; ANSWER SECTION:\n"
+        b"_ldap._tcp.dc._msdcs.lab.test. 60 IN SRV 0 100 389 dc1.lab.test.\n\n"
+    )
+    lab.store(
+        root,
+        "dns",
+        srv,
+        "lab:srv",
+        Observations(
+            services=[ServiceObservation(TARGET, 53, "dns-srv-ldap-dc", protocols.parse_dig(srv))]
+        ),
+    )
+    found = build(root, TARGET).windows
+    assert found and not found.computers and found.controller_status == "unknown"
+    for command in (("windows",), ("summary",)):
+        shown = invoke([*command, "-w", str(root)])
+        assert shown.exit_code == 0, (command, shown.output, shown.exception)
+        assert "computer names (declared)" not in shown.output.lower()
+        assert "hosts (declared)" not in shown.output.lower()
+    summary = invoke(["summary", "-w", str(root)])
+    assert "status REFUSED" in " ".join(summary.output.split())
 
 
 def _srv_options():
@@ -131,7 +214,8 @@ def test_real_dns_ad_srv_preserves_scope_evidence_and_views(tmp_path, monkeypatc
     assert result.exit_code == 0, (result.output, result.exception)
     assert Counter(launched) == Counter([("-v",), *allowed])
 
-    services = build(root, TARGET).windows.ad_services
+    inventory = build(root, TARGET).windows
+    services = inventory.ad_services
     assert len(services) == 3
     for owner, (host, srv_port, priority, weight) in RECORDS.items():
         service = next(item for item in services if item.owner == owner.rstrip("."))
@@ -165,14 +249,13 @@ def test_real_dns_ad_srv_preserves_scope_evidence_and_views(tmp_path, monkeypatc
         assert digest(data) == output["sha256"] == event["import_sha256"]
         assert original_evidence(root, event["import_id"]) == data
 
+    reverse = next(event for event in events if event["operation"] == "reverse")
+    reverse_attributes = protocols.parse_dig(original_evidence(root, reverse["import_id"]))
+    if ("status", "REFUSED") in reverse_attributes:
+        assert not any(name == "answer" for name, _ in reverse_attributes)
+        assert not any("DNS reverse" in fact.source for fact in inventory.computers)
+
     # The DNS log catches lookups for returned names; the subprocess allowlist also fixes
     # every destination to the literal loopback IP and forbids any extra external tool.
     lines = log.read_text(errors="replace")
-    queries = re.findall(r"query\[([^]]+)\]\s+(\S+)\s+from\s+(\S+)", lines)
-    expected = [
-        ("PTR", "1.0.0.127.in-addr.arpa", TARGET),
-        ("SOA", DOMAIN, TARGET),
-        ("NS", DOMAIN, TARGET),
-    ]
-    expected += [("SRV", owner.rstrip("."), TARGET) for owner in RECORDS]
-    assert Counter(queries) == Counter(expected), lines
+    _assert_scope(lines)
