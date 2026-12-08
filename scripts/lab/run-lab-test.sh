@@ -184,7 +184,7 @@ step "Cookie values are not shown" \
 step "Referenced pages are checked only on request" \
     zeroscope web "$TARGET" --url "http://$TARGET:8081" --check-references -w "$PROTOCOLS"
 step "The resource map states what was verified and what was left alone" \
-    expect 0 "skipped" zeroscope map --target "$TARGET" -w "$PROTOCOLS"
+    expect 0 "never requested" zeroscope map --target "$TARGET" -w "$PROTOCOLS"
 step "Windows view claims nothing from ports" \
     expect 0 "do not establish" zeroscope windows -w "$PROTOCOLS"
 step "A second run reports what changed" \
