@@ -510,12 +510,23 @@ def windows_summary(look: Look, data: Overview) -> None:
     rows = [
         ("domains (declared)", ", ".join(fact.value for fact in found.domains[:4])),
         ("hosts (declared)", ", ".join(fact.value for fact in found.computers[:4])),
-        ("SMB", "; ".join(f"{name}: {value}" for name, value in found.smb[:3])),
+        ("NetBIOS group (declared)", ", ".join(fact.value for fact in found.netbios_domains[:4])),
+        (
+            "realms",
+            "; ".join(f"{fact.value} (declared; {fact.source})" for fact in found.realms[:4])
+            or "unknown: no LDAP realm recorded",
+        ),
+        (
+            "SMB (declared)",
+            "; ".join(f"{fact.value} ({fact.source})" for fact in found.smb_facts[:3]),
+        ),
         ("pending", f"{len(found.pending)} items to verify" if found.pending else ""),
     ]
     for label, value in rows:
         if value:
             look.out(_pair(label, Text(look.fit(value)), 16))
+    for note in found.evidence_limits:
+        look.out(Text(look.fit(note), style="dim"))
     for item in found.ad_services[:4]:
         look.out(Text(look.fit("DNS SRV (tentative): " + windows.describe_ad_service(item))))
     if len(found.ad_services) > 4:
@@ -538,6 +549,8 @@ def render_windows(console: Console, data: Overview) -> None:
     look.out(Text(f"Controller: {found.controller_status} | Windows: {found.windows_status}"))
     for text in found.conflicts:
         look.out(Text(look.fit(f"{look.g['warn']} {text}"), style="yellow"))
+    for note in found.evidence_limits:
+        look.out(Text(look.fit(note), style="dim"))
     sections = (
         (
             "Protocols",
@@ -546,7 +559,11 @@ def render_windows(console: Console, data: Overview) -> None:
         ),
         ("Domain names (declared)", [(f.value, f.source) for f in found.domains]),
         ("Forest names (declared)", [(f.value, f.source) for f in found.forests]),
-        ("Kerberos realms (declared)", [(f.value, f.source) for f in found.realms]),
+        (
+            "Kerberos realm evidence",
+            [(f.value, f"declared; {f.source}") for f in found.realms]
+            or [("unknown", "no LDAP realm recorded")],
+        ),
         (
             "NetBIOS domain or workgroup (declared)",
             [(f.value, f.source) for f in found.netbios_domains],
@@ -558,11 +575,12 @@ def render_windows(console: Console, data: Overview) -> None:
             [(f.value, f.source) for f in found.windows_indicators],
         ),
         ("LDAP rootDSE", found.directory),
+        ("Naming contexts (declared)", [(f.value, f.source) for f in found.naming_contexts]),
         (
             "AD DNS services (tentative; hosts not contacted)",
             [(item.kind, windows.describe_ad_service(item)) for item in found.ad_services],
         ),
-        ("SMB negotiation", found.smb),
+        ("SMB negotiation (declared)", [(f.value, f.source) for f in found.smb_facts]),
         ("RDP, WinRM and NetBIOS", found.other),
         ("DNS records", [(f.source, f.value) for f in found.dns]),
         (

@@ -105,9 +105,11 @@ class Inventory:
     forests: list[Fact] = field(default_factory=list)
     netbios_domains: list[Fact] = field(default_factory=list)
     realms: list[Fact] = field(default_factory=list)
+    naming_contexts: list[Fact] = field(default_factory=list)
     computers: list[Fact] = field(default_factory=list)
     directory: list[tuple[str, str]] = field(default_factory=list)
     smb: list[tuple[str, str]] = field(default_factory=list)
+    smb_facts: list[Fact] = field(default_factory=list)
     other: list[tuple[str, str]] = field(default_factory=list)  # RDP, WinRM, NetBIOS details
     certificates: list[Fact] = field(default_factory=list)
     dns: list[Fact] = field(default_factory=list)
@@ -117,6 +119,7 @@ class Inventory:
     system: list[Fact] = field(default_factory=list)  # version or clock the host declares
     windows_indicators: list[Fact] = field(default_factory=list)
     conflicts: list[str] = field(default_factory=list)  # sources that disagree
+    evidence_limits: list[str] = field(default_factory=list)
     controller_status: str = "unknown"
     windows_status: str = "unknown"
 
@@ -129,15 +132,22 @@ def _domain_of(context: str) -> str | None:
         return None
     if labels[0].casefold() in ("domaindnszones", "forestdnszones"):
         return None
-    return ".".join(labels).lower()
+    # Do not reinterpret escaped or otherwise complex DNs as DNS names.
+    if any(
+        not re.fullmatch(r"(?i)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in labels
+    ):
+        return None
+    domain = ".".join(labels).lower()
+    return domain if len(domain) <= 253 else None
 
 
-def _add(facts: list[Fact], value: str, source: str) -> None:
+def _add(facts: list[Fact], value: str, source: str, *, case_sensitive: bool = False) -> None:
     """Add a name, or add this source to the name already listed."""
     if not value:
         return
     for index, item in enumerate(facts):
-        if item.value.casefold() == value.casefold():
+        same = item.value == value if case_sensitive else item.value.casefold() == value.casefold()
+        if same:
             if source not in item.source.split("; "):
                 facts[index] = replace(item, source=f"{item.source}; {source}")
             return
@@ -269,8 +279,8 @@ def _clock(found: Inventory, responses: list[dict], imported_at: dict[int, str])
             continue
         text = f"server clock {skew:+d} s from this machine"
         if abs(skew) > KERBEROS_TOLERANCE:
-            text += "; beyond the 300 s Kerberos accepts by default"
-        _add(found.system, text, f"SMB2 time tcp/{row['port']}")
+            text += "; exceeds a common 300 s default; actual policy and transit delay are unknown"
+        _add(found.system, text, f"SMB2 time tcp/{row['port']}" + _reference(row))
 
 
 def _disagreements(found: Inventory) -> None:
@@ -282,11 +292,41 @@ def _disagreements(found: Inventory) -> None:
             for item in facts
             if "." in item.value and (title != "domain" or "(namingContexts)" not in item.source)
         ]
-        if len({item.value.casefold() for item in full}) > 1:
+        if len({item.value.rstrip(".").casefold() for item in full}) > 1:
             found.conflicts.append(
                 f"sources give different {title} names: "
                 + ", ".join(f"{item.value} ({item.source})" for item in full[:4])
             )
+
+
+def _realm_disagreements(found: Inventory, rows: list[dict]) -> None:
+    """Compare only values returned in the same rootDSE import; realms may legitimately differ."""
+    grouped: dict[tuple[int, int], dict[str, list[str]]] = {}
+    for row in rows:
+        if row.get("import_id") is None or row["name"] not in (
+            "defaultNamingContext",
+            "ldapServiceName",
+        ):
+            continue
+        grouped.setdefault((row["port"], row["import_id"]), {}).setdefault(row["name"], []).append(
+            row["value"]
+        )
+    for (port, import_id), attributes in grouped.items():
+        domains = {_domain_of(value) for value in attributes.get("defaultNamingContext", [])}
+        domains.discard(None)
+        realms = {
+            value.rsplit("@", 1)[1].strip().rstrip(".")
+            for value in attributes.get("ldapServiceName", [])
+            if "@" in value
+        }
+        for domain in sorted(domains):
+            for realm in sorted(realms):
+                normalized = _domain_of(",".join(f"DC={label}" for label in realm.split(".")))
+                if normalized and normalized.casefold() != domain.casefold():
+                    found.conflicts.append(
+                        f"LDAP rootDSE tcp/{port} #{import_id}: default domain {domain} and "
+                        f"declared realm {realm} differ; this may be intentional"
+                    )
 
 
 def build(
@@ -343,6 +383,18 @@ def build(
     ):
         return None
     found = Inventory()
+    for row in ports:
+        name = (row.service or "").casefold()
+        if (
+            row.state == "open"
+            and "Nmap probe" in row.source.split(" + ")
+            and (name.startswith("kerberos") or name == "krb5")
+        ):
+            refs = ", ".join(f"#{number}" for number in row.imports) or "import not identified"
+            found.evidence_limits.append(
+                f"{row.protocol}/{row.number}: Nmap reports {row.service} ({refs}); "
+                "the particular probe and response fields are not independently decoded."
+            )
     for number in sorted(PORTS):
         row = open_ports.get(number)
         if row is None:
@@ -395,6 +447,7 @@ def build(
         if name in DIRECTORY_ATTRIBUTES and (name, value) not in found.directory:
             found.directory.append((name, value))
         if name in ("defaultNamingContext", "rootDomainNamingContext", "namingContexts"):
+            _add(found.naming_contexts, value, f"{source} ({name})")
             domain = _domain_of(value)
             if domain and (name != "namingContexts" or not has_default):
                 destination = found.forests if name == "rootDomainNamingContext" else found.domains
@@ -408,7 +461,7 @@ def build(
         elif name == "ldapServiceName" and "@" in value:
             realm = value.rsplit("@", 1)[1].strip()
             if realm:
-                _add(found.realms, realm, source + " (ldapServiceName)")
+                _add(found.realms, realm, source + " (ldapServiceName)", case_sensitive=True)
     for row in answered.get("netbios-status", []):
         if row["name"] == "netbios_name":
             match = re.match(r"(.*?) <([0-9a-f]{2})> (.*)", row["value"])
@@ -427,6 +480,9 @@ def build(
         entry = (row["name"].replace("_", " "), row["value"])
         if entry not in found.smb:
             found.smb.append(entry)
+        _add(
+            found.smb_facts, f"{entry[0]}: {entry[1]}", f"SMB2 tcp/{row['port']}" + _reference(row)
+        )
     for row in answered.get("rdp-negotiate", []):
         entry = (f"RDP tcp/{row['port']}", f"{row['name'].replace('_', ' ')}: {row['value']}")
         if entry not in found.other:
@@ -456,9 +512,9 @@ def build(
                     )
                     source = f"DNS {probe[4:]} {location}" + _reference(row) + f" ({row['name']})"
                     _add(found.dns, row["value"], source)
-                    if row["name"] == "answer":
+                    if row["name"] == "answer" and usable_dns(row):
                         _dns_name(found, row["value"], source, target)
-                        service = parse_ad_srv(row["value"], source) if usable_dns(row) else None
+                        service = parse_ad_srv(row["value"], source)
                         if service and service not in found.ad_services:
                             found.ad_services.append(service)
     for port, common_name, names in certificates:
@@ -470,6 +526,7 @@ def build(
     _imported_scripts(found, list(scripts))
     _clock(found, answered.get("smb2-negotiate", []), imported_at or {})
     _disagreements(found)
+    _realm_disagreements(found, answered.get("ldap-rootdse", []))
 
     controller = [name for name in CONTROLLER_ATTRIBUTES if name in attributes]
     if controller:

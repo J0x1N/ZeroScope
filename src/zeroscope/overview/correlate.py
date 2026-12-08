@@ -138,6 +138,16 @@ def labelled(label: str | None) -> str | None:
     return LABEL_FAMILY.get((label or "").lower())
 
 
+def _same_protocol(first: str | None, second: str | None) -> bool:
+    if not first or not second:
+        return False
+    if first.casefold() == second.casefold():
+        return True
+    left = labelled(first) or PROTOCOL_FAMILY.get(first)
+    right = labelled(second) or PROTOCOL_FAMILY.get(second)
+    return bool(left and right and left == right)
+
+
 PORTMAPPER = 111
 
 
@@ -182,7 +192,12 @@ def port_rows(
         probed = (
             record.get("service_method") == "probed" and (label or "").lower() not in UNIDENTIFIED
         )
-        service, confirmed, product, version = label, False, record["product"], record["version"]
+        service, confirmed = label, False
+        # A port-table guess cannot support product or version fields supplied alongside it.
+        # Keep the imported values in the original evidence; direct responses may replace them.
+        product = None if is_label else record["product"]
+        version = None if is_label else record["version"]
+        product_origin = "reported" if product or version else ""
         sources: list[str] = []
         families: set[str] = set()
         if probed:
@@ -190,7 +205,12 @@ def port_rows(
             sources.append("Nmap probe")
             families.add(labelled(label) or "")
         probed_family = labelled(label) if probed else None
-        if item.web and probed_family not in (None, "web"):
+        if (
+            item.web
+            and probed
+            and probed_family != "web"
+            and (label or "").lower() not in ("ssl", "tls")
+        ):
             highlights.append(
                 Highlight(
                     "contradiction",
@@ -244,12 +264,34 @@ def port_rows(
         if "greeting" in item.probes:
             _, banner = greeting_bytes(item, originals)
             if banner and banner.protocol:
+                if (
+                    probed
+                    and (label or "").lower() not in ("ssl", "tls")
+                    and not _same_protocol(label, banner.protocol)
+                ):
+                    highlights.append(
+                        Highlight(
+                            "contradiction",
+                            f"tcp/{number}: Nmap's probe says {label} but the greeting says "
+                            f"{banner.protocol}",
+                            "Two kinds of evidence disagree; check it by hand.",
+                            f"tcp/{number} · Nmap probe + banner · {_ids(item.imports)}",
+                            number,
+                            f"{number:05d}b",
+                        )
+                    )
                 service, confirmed = banner.protocol, True
                 sources.append("banner")
                 families.add(PROTOCOL_FAMILY.get(banner.protocol, ""))
                 if banner.product:
                     product, version = banner.product, banner.version
-        if item.web and not product:
+                    product_origin = "banner"
+        # Product/version evidence from one protocol cannot be attached to a different one.
+        if product_origin == "reported" and (
+            (label and service and not _same_protocol(label, service)) or (not probed and sources)
+        ):
+            product, version = None, None
+        if item.web and service in ("http", "https") and not product:
             server = server_of(item.web, data)
             if server and server[0]:
                 product, version = server[0], server[1]
@@ -263,7 +305,7 @@ def port_rows(
                     "contradiction",
                     f"tcp/{number}: port label '{label}' but the server answered as "
                     f"{', '.join(sorted(f for f in families)) or service}",
-                    "The port table and the server's answer differ; trust the answer.",
+                    "The port label and recorded response differ; review the sources.",
                     f"tcp/{number} · {' + '.join(sources)} · {_ids(item.imports)}",
                     number,
                     f"{number:05d}",

@@ -52,6 +52,36 @@ automatic requests even with `--check-references`. Older, independently recogniz
 retain the existing request rules. No JavaScript is executed, no payload is generated, and no new
 credential or exploitation feature is added. Output is descriptive and may be stale or spoofed.
 
+The SMB, NetBIOS, LDAP and Kerberos inventory refinements also analyze recorded evidence locally.
+They add no network exchanges, credentials, authentication, directory enumeration or exploitation.
+SMB signing and dialect values are server declarations from a particular negotiation; naming
+contexts, domain names and realms are not independently verified. Differences between a domain
+and a realm may be legitimate. Ports and names alone do not prove a controller role. Existing
+collection operations, output retention and all proposed future requests remain subject to
+individual review against the current exam rules; no approval of ZeroScope is implied.
+The recorded dialect is the server's choice among the dialects offered in that exchange, not a
+complete list of server capabilities. The existing SMB2 request offers SMB 2.0.2, 2.1, 3.0 and
+3.0.2; it does not establish support or non-support for SMB 3.1.1. The signing flags do not prove
+how a later authenticated session is configured. A Kerberos port label or DNS SRV reference is
+not proof that the service was contacted, that a realm is valid, or that a host is a controller.
+
+Kerberos-related presentation uses existing LDAP declarations and imported service or DNS
+observations only; this change adds no network traffic and does not decode raw Kerberos messages.
+LDAP-declared realm strings are retained with their original case and source, not verified as
+realms accepted by a KDC. The SMB clock comparison is an estimate affected by timing and local
+clock accuracy; the applicable Kerberos time policy is unknown. A missing LDAP realm is reported
+as unknown, not as evidence that no realm exists. No new KDC discovery or host verification is
+performed by this offline presentation change.
+
+An imported Nmap XML file is retained as original evidence. Its `method="probed"` and service
+name represent Nmap's reported identification; they do not necessarily include the particular
+probe or the underlying response bytes. Some XML includes a `servicefp` with escaped response
+data, especially for unmatched fingerprints, but its presence is not guaranteed. ZeroScope does
+not decode that data as Kerberos messages: response types, error codes, realms and KDC identity
+must not be inferred from its service label or an undecoded fingerprint. The `windows`, `summary`,
+`target show` and report views explicitly flag this limit for Nmap-reported Kerberos services.
+No additional network operation or authentication is introduced by this presentation.
+
 ## Network operations
 
 Network operations are limited to one explicitly authorized literal IP. Running a command with
@@ -112,6 +142,31 @@ port, except UDP discovery, which needs the privileges Nmap needs for `-sU`.
 | SNMP | engine ID and vendor number | one SNMPv3 engine discovery, after `scan --udp` finds 161 open | the agent may count an unknown engine | no community, user or object read; the standalone `udp` command only reports the port | real (Net-SNMP) |
 | Databases | product/version when a probe matches | Nmap probes (for example Redis `INFO`, memcached `stats`, MongoDB status, MS SQL pre-login, Oracle TNS version) | logged connection; these read server status without credentials | no login, no queries | real (MariaDB, PostgreSQL, Redis, memcached); others not tested |
 | TLS | protocol, cipher, certificate | one handshake | logged | trust is not verified | real (OpenLDAP, Postfix, Dovecot) and fictional |
+
+Database identification remains descriptive and based on recorded greetings or Nmap's reported
+service results. The existing Nmap service-detection profile can send reviewed protocol-specific
+probes, including status requests; these may be logged and can expose server metadata or consume
+resources. Their use requires review of the configured profile and the rules applicable to the
+specific assessment. No new database network operation is added by the greeting-validation fix.
+A MySQL-compatible greeting does not by itself prove a particular product; an incomplete or
+malformed packet is not identified from its version-like text. Product and version strings
+explicitly present in a greeting remain server declarations, not independently verified facts. Other
+database products continue to rely on existing imported or probed evidence; no new protocol
+decoders or independent version verification are added here.
+
+| Stored evidence | Current local interpretation and limit |
+| --- | --- |
+| MySQL-compatible or MariaDB greeting | A complete recognized greeting can name the protocol; product and version are server declarations, and an unbranded greeting does not establish a MySQL product. |
+| PostgreSQL, Microsoft SQL Server, Redis, MongoDB, Memcached and Oracle Database | No independent decoder for their protocol responses is provided by the local greeting parser. An imported Nmap service/product/version remains a tool report with its recorded method; a port-table name alone is not an identification. |
+| Nmap original XML and optional fingerprint | The original is retained, but a fingerprint or service name does not necessarily contain a complete response or independently establish a product or version. |
+
+The correlation views avoid attaching a reported product or version to an independently observed
+different protocol. A conflict is presented for review; the original import remains available.
+This quality-control change adds no network traffic and does not expand database identification.
+If a MySQL-compatible greeting contains both MySQL and MariaDB product markers, the greeting is
+retained as declared text without assigning either product or a product-specific version from
+that greeting. Other independent tool reports remain separately sourced. This guard adds no
+protocol decoder, query or external process.
 
 The LDAP rootDSE read uses an anonymous bind. It returns server description attributes and no
 directory entries; it is listed in the plan and can be omitted with `--skip ldap`. Review

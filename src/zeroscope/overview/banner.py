@@ -64,14 +64,27 @@ def _mysql(data: bytes) -> Banner | None:
     """MySQL/MariaDB initial handshake: 3-byte length, sequence 0, protocol 10, version, NUL."""
     if len(data) < 8 or data[3] != 0 or data[4] != 10:
         return None
-    end = data.find(b"\x00", 5)
-    text = data[5:end].decode("ascii", errors="replace") if end > 5 else ""
-    if not re.fullmatch(r"[\w.+~\-]{3,64}", text):
+    length = int.from_bytes(data[:3], "little")
+    if length < 2 or length > len(data) - 4:
         return None
-    if "MariaDB" in text:
-        number = re.sub(r"^5\.5\.5-", "", text)  # compatibility prefix sent by MariaDB servers
-        return Banner("MySQL protocol", "MariaDB", number.split("-MariaDB")[0], text)
-    return Banner("MySQL protocol", "MySQL", text.split("-", 1)[0], text)
+    end = data.find(b"\x00", 5, length + 4)
+    # Fixed fields up to the capability flags must be present in the declared packet.
+    if end <= 5 or end + 16 > length + 4 or data[end + 13] != 0:
+        return None
+    text = data[5:end].decode("ascii", errors="replace") if end > 5 else ""
+    if not re.fullmatch(r"[A-Za-z0-9_.+~\-]{3,64}", text):
+        return None
+    maria = bool(re.search(r"(?i)(?:^|-)mariadb(?:$|[-_.])", text))
+    explicit_mysql = bool(re.search(r"(?i)(?:^|-)mysql(?:$|[-_.])", text))
+    version_text = re.sub(r"^5\.5\.5-", "", text) if maria else text
+    version = re.match(r"^\d{1,4}\.\d{1,4}(?:\.\d{1,4})?(?=$|[-_])", version_text)
+    if not version:
+        return None
+    # Conflicting product markers do not support either product or a product-specific version.
+    if maria and explicit_mysql:
+        return Banner("MySQL protocol", detail=text)
+    product = "MariaDB" if maria else "MySQL" if explicit_mysql else None
+    return Banner("MySQL protocol", product, version[0], text)
 
 
 def interpret(data: bytes) -> Banner | None:

@@ -274,8 +274,24 @@ def show_target(console: Console, view: ViewData, *, verbose: bool = False) -> N
         found = overview.windows
         rows = [("Controller", found.controller_status), ("Windows", found.windows_status)]
         rows.append(("Assessment", found.statement))
+        rows += [("Evidence limit", note) for note in found.evidence_limits]
         rows += [("Domain (declared)", f"{item.value} ({item.source})") for item in found.domains]
         rows += [("Host (declared)", f"{item.value} ({item.source})") for item in found.computers]
+        rows += [("Realm (declared)", f"{item.value} ({item.source})") for item in found.realms]
+        if not found.realms:
+            rows.append(("Realm", "unknown: no LDAP realm recorded"))
+        rows += [
+            ("Naming context (declared)", f"{item.value} ({item.source})")
+            for item in found.naming_contexts
+        ]
+        rows += [
+            ("SMB negotiation (declared)", f"{item.value} ({item.source})")
+            for item in found.smb_facts
+        ]
+        rows += [
+            ("NetBIOS domain or workgroup (declared)", f"{item.value} ({item.source})")
+            for item in found.netbios_domains
+        ]
         rows += [
             ("DNS SRV (tentative)", windows.describe_ad_service(item)) for item in found.ad_services
         ]

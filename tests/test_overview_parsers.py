@@ -137,10 +137,42 @@ def test_known_greetings(greeting, protocol, product, version):
 def test_mysql_handshake_is_read_from_the_binary_header():
     payload = b"\x0a" + b"8.0.36-0ubuntu0.22.04.1\x00" + bytes(30)
     found = banner.interpret(len(payload).to_bytes(3, "little") + b"\x00" + payload)
-    assert (found.protocol, found.product, found.version) == ("MySQL protocol", "MySQL", "8.0.36")
+    assert (found.protocol, found.product, found.version) == ("MySQL protocol", None, "8.0.36")
     payload = b"\x0a" + b"5.5.5-10.11.6-MariaDB-0+deb12u1\x00" + bytes(30)
     found = banner.interpret(len(payload).to_bytes(3, "little") + b"\x00" + payload)
     assert (found.product, found.version) == ("MariaDB", "10.11.6")
+
+
+def test_mysql_compatible_greeting_does_not_invent_a_product():
+    payload = b"\x0a8.0.36-compatible\x00" + bytes(30)
+    packet = len(payload).to_bytes(3, "little") + b"\x00" + payload
+    found = banner.interpret(packet)
+    assert (found.protocol, found.product, found.version) == ("MySQL protocol", None, "8.0.36")
+
+
+def test_mysql_compatible_greeting_with_conflicting_product_markers_is_not_attributed():
+    payload = b"\x0a8.0.36-MariaDB-MySQL\x00" + bytes(30)
+    packet = len(payload).to_bytes(3, "little") + b"\x00" + payload
+    found = banner.interpret(packet)
+    assert (found.protocol, found.product, found.version) == ("MySQL protocol", None, None)
+    assert found.detail == "8.0.36-MariaDB-MySQL"
+
+
+@pytest.mark.parametrize("kind", ["truncated", "invalid_length", "missing_fields", "not_version"])
+def test_mysql_rejects_malformed_or_incomplete_packets(kind):
+    payload = b"\x0a8.0.36\x00" + bytes(30)
+    packet = len(payload).to_bytes(3, "little") + b"\x00" + payload
+    if kind == "truncated":
+        packet = packet[:-1]
+    elif kind == "invalid_length":
+        packet = b"\x03\x00\x00" + packet[3:]
+    elif kind == "missing_fields":
+        payload = b"\x0a8.0.36\x00" + bytes(2)
+        packet = len(payload).to_bytes(3, "little") + b"\x00" + payload
+    else:
+        payload = b"\x0aMariaDB\x00" + bytes(30)
+        packet = len(payload).to_bytes(3, "little") + b"\x00" + payload
+    assert banner.interpret(packet) is None
 
 
 def test_telnet_negotiation_is_recognized_without_a_product():

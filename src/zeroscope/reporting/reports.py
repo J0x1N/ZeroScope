@@ -13,6 +13,7 @@ from zeroscope.core.provenance import service_provenance
 from zeroscope.overview.build import build
 from zeroscope.overview.correlate import identification, port_facts
 from zeroscope.overview.webtech import describe as describe_technology
+from zeroscope.overview.windows import describe_ad_service
 from zeroscope.storage.database import original_evidence
 from zeroscope.storage.views import read_view
 
@@ -213,8 +214,39 @@ def report(root: Path, target: str | None = None, language: str = "es") -> str:
             ]
         )
     web_intelligence = []
+    windows_inventory = []
     for address in [view.target] if view.target else sorted(view.known_targets):
         overview = overviews.get(address) or build(root, address)
+        found = overview.windows
+        if found:
+            windows_inventory.append(
+                [address, "controller", found.controller_status, found.statement]
+            )
+            windows_inventory.extend(
+                [address, "evidence limit", note, "Nmap report"] for note in found.evidence_limits
+            )
+            if not found.realms:
+                windows_inventory.append([address, "realm", "unknown", "no LDAP realm recorded"])
+            for label, recorded in (
+                ("domain", found.domains),
+                ("forest", found.forests),
+                ("realm", found.realms),
+                ("computer", found.computers),
+                ("NetBIOS domain or workgroup", found.netbios_domains),
+                ("naming context", found.naming_contexts),
+                ("SMB negotiation", found.smb_facts),
+            ):
+                windows_inventory.extend(
+                    [address, label + " (declared)", fact.value, fact.source] for fact in recorded
+                )
+            windows_inventory.extend(
+                [address, "difference", conflict, "recorded evidence"]
+                for conflict in found.conflicts
+            )
+            windows_inventory.extend(
+                [address, "DNS SRV (tentative)", item.hostname, describe_ad_service(item)]
+                for item in found.ad_services
+            )
         for origin in overview.web:
             content = origin.content
             if origin.title:
@@ -334,6 +366,14 @@ def report(root: Path, target: str | None = None, language: str = "es") -> str:
             _table(["Import", "Type", "UTC", "SHA-256", "Integrity"], imports),
         ),
     ]
+    if windows_inventory:
+        sections.insert(
+            1,
+            (
+                "Inventario Windows y directorio" if es else "Windows and directory inventory",
+                _table(["Target", "Field", "Value", "Evidence"], windows_inventory),
+            ),
+        )
     if view.data["tls"]:
         sections.insert(
             1,
