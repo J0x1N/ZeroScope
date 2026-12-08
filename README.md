@@ -470,9 +470,22 @@ reports what can be known without sending anything.
 
 `zeroscope windows` arranges what the workspace already holds about a Windows-like host: protocols
 that answered, declared domain and computer names, LDAP rootDSE, SMB negotiation, RDP, WinRM and
-NetBIOS answers, DNS records, certificates and what remains to verify. It sends nothing. It says
-that a server declares domain-controller attributes **only** when its rootDSE publishes them;
-open ports never establish that.
+NetBIOS answers, DNS records, certificates and what remains to verify. `summary` and `target show`
+include a short inventory; the unfiltered `map` includes it alongside the web map. These views
+send nothing. Protocol answers may be confirmed by recorded exchanges or identified by imported
+tool results; server-supplied names, system versions and AD rootDSE attributes are declared, not
+independently verified. A DNS AD service SRV record whose target matches a recorded hostname is a
+tentative controller indication, not proof; a missing indication leaves the role unknown. Open
+ports, SMB and NetBIOS controller-group names alone do not establish Windows or a controller.
+An identified Windows product is a tentative system indication; an imported script's stated OS
+is shown as declared.
+
+Domain, forest, NetBIOS workgroup/domain and Kerberos realm names are kept separate. DNS address
+and reverse records are associated with the target only when their address or reverse owner matches
+it. DNS records, imported scripts and certificates can be incorrect or stale; certificate trust and
+names are not verified. Queries currently collect only DNS PTR, SOA and NS records, so SRV evidence
+is available only when already present in imported DNS output. No Kerberos realm discovery or
+automatic verification of declared names is performed.
 
 **Deliberately disabled:** NSE script scans (`-sC`, `--script`); SNMP reads (require community
 strings or users, which amounts to trying credentials); SMB share and user listing and anonymous sessions

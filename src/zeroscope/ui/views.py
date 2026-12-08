@@ -260,13 +260,23 @@ def show_target(console: Console, view: ViewData, *, verbose: bool = False) -> N
     for name in sorted({row["name"] for row in names}):
         general.append(("Hostname", f"{name} ({_imports(r for r in names if r['name'] == name)})"))
     if view.target is not None and view.target in view.known_targets:
-        gaps = build(view.root, view.target).gaps
+        overview = build(view.root, view.target)
+        gaps = overview.gaps
         general.append(("Reconnaissance coverage", gaps.verdict))
         if gaps.unfinished:
             general.append(("Still unknown", "; ".join(gaps.unfinished)))
         if gaps.not_requested:
             general.append(("Not requested", "; ".join(gaps.not_requested)))
     table(console, "General", ("Field", "Observed"), general)
+
+    if view.target is not None and view.target in view.known_targets and overview.windows:
+        found = overview.windows
+        rows = [("Controller", found.controller_status), ("Windows", found.windows_status)]
+        rows.append(("Assessment", found.statement))
+        rows += [("Domain (declared)", f"{item.value} ({item.source})") for item in found.domains]
+        rows += [("Host (declared)", f"{item.value} ({item.source})") for item in found.computers]
+        rows += [("Conflict", value) for value in found.conflicts]
+        table(console, "Windows / directory evidence", ("Field", "Observed"), rows)
 
     facts = port_facts(view.root, view.data, view.imports)
     table(

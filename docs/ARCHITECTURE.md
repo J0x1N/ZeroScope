@@ -245,7 +245,7 @@ only reads, `summary` and `inventory` also work on workspaces filled by manual i
 | `overview.webinfo` | Title, `generator`, `X-Powered-By`, `robots.txt` entries, `Allow` from a bounded body; repeats declared values, requests nothing |
 | `overview.nmapinfo` | `extraports` and `scaninfo` from the stored Nmap XML, to say how much of the port space a run covered (defusedxml, bounded ranges) |
 | `overview.webcontent` | Local reading of stored bodies and headers (stdlib HTML parser, no execution): references, forms, parameters, API paths, cookies without values, host names, technology indications with their evidence; referenced versus observed |
-| `overview.windows` | Windows and directory inventory from recorded answers; a directory-controller statement only from rootDSE attributes |
+| `overview.windows` | Windows and directory inventory from recorded answers; rootDSE controller attributes are declared, and matching DNS AD SRV records are tentative indications |
 | `overview.certificate` | Bounded DER reader (size, depth, element count): subject, issuer, validity, key, names, SHA-256. Descriptive only |
 | `ui.overview` | Rich renderer; chooses a layout from the terminal width and a Unicode or ASCII symbol set |
 | `ui.live` | One-line step output for `scan` (`step`, `counter`, `facts`, `tools`, `note`) |

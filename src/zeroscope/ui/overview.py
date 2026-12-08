@@ -506,15 +506,18 @@ def windows_summary(look: Look, data: Overview) -> None:
         return
     section(look, "Windows / directory services", "from recorded evidence only")
     look.out(Text(look.fit(found.statement)))
+    look.out(Text(f"Controller: {found.controller_status} | Windows: {found.windows_status}"))
     rows = [
-        ("domain names", ", ".join(fact.value for fact in found.domains[:4])),
-        ("computer names", ", ".join(fact.value for fact in found.computers[:4])),
+        ("domains (declared)", ", ".join(fact.value for fact in found.domains[:4])),
+        ("hosts (declared)", ", ".join(fact.value for fact in found.computers[:4])),
         ("SMB", "; ".join(f"{name}: {value}" for name, value in found.smb[:3])),
         ("pending", f"{len(found.pending)} items to verify" if found.pending else ""),
     ]
     for label, value in rows:
         if value:
             look.out(_pair(label, Text(look.fit(value)), 16))
+    for conflict in found.conflicts:
+        look.out(Text(look.fit(f"{look.g['warn']} {conflict}"), style="yellow"))
     look.out(Text(f"Full view: zeroscope windows --target {data.target}", style="dim"))
 
 
@@ -528,18 +531,36 @@ def render_windows(console: Console, data: Overview) -> None:
         look.out(Text("Nothing recorded points to a Windows or directory service.", style="dim"))
         return
     look.out(Text(look.fit(found.statement)))
+    look.out(Text(f"Controller: {found.controller_status} | Windows: {found.windows_status}"))
     for text in found.conflicts:
         look.out(Text(look.fit(f"{look.g['warn']} {text}"), style="yellow"))
     sections = (
-        ("Protocols", [(f"tcp/{port} {use}", text) for port, use, text in found.protocols]),
+        (
+            "Protocols",
+            [(f"tcp/{port} {use}", text) for port, use, text in found.protocols]
+            + [(f"udp/{port} {use}", text) for port, use, text in found.datagrams],
+        ),
         ("Domain names (declared)", [(f.value, f.source) for f in found.domains]),
+        ("Forest names (declared)", [(f.value, f.source) for f in found.forests]),
+        ("Kerberos realms (declared)", [(f.value, f.source) for f in found.realms]),
+        (
+            "NetBIOS domain or workgroup (declared)",
+            [(f.value, f.source) for f in found.netbios_domains],
+        ),
         ("Computer names (declared)", [(f.value, f.source) for f in found.computers]),
         ("System and clock (declared)", [(f.value, f.source) for f in found.system]),
+        (
+            "Windows indications (tentative)",
+            [(f.value, f.source) for f in found.windows_indicators],
+        ),
         ("LDAP rootDSE", found.directory),
         ("SMB negotiation", found.smb),
         ("RDP, WinRM and NetBIOS", found.other),
         ("DNS records", [(f.source, f.value) for f in found.dns]),
-        ("Certificates", [(f.source, f.value) for f in found.certificates]),
+        (
+            "Certificates (trust and names unverified)",
+            [(f.source, f.value) for f in found.certificates],
+        ),
     )
     for title, rows in sections:
         if not rows:
@@ -688,6 +709,8 @@ def render_map(
     header(look, "recorded")
     look.out(Rule(style="dim", characters="─" if look.g is UNICODE else "-"))
     look.out(_pair("Target", Text(look.fit(data.target), style="bold")))
+    if origin is None and state is None and data.windows is not None:
+        windows_summary(look, data)
     origins = [item for item in data.web if origin is None or item.origin == origin]
     if not origins:
         look.out(Text("No web answers are recorded for this selection.", style="dim"))

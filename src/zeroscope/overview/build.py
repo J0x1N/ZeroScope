@@ -1289,6 +1289,7 @@ def build(root: Path, target: str | None = None) -> Overview:
             web,
             view.data["scripts"],
             {item["id"]: item["imported_at"] for item in view.imports},
+            target=chosen,
         ),
         changes=_changes(view, events, chosen),
         unidentified=unidentified,

@@ -8,6 +8,7 @@ different sources are put side by side: agreement is listed with every source, d
 import re
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from ipaddress import ip_address
 
 # Ports worth listing next to each other on a Windows host, with their conventional use. The
 # name describes the convention, not what ZeroScope found there.
@@ -44,6 +45,9 @@ DIRECTORY_ATTRIBUTES = (
     "domainControllerFunctionality",
     "isGlobalCatalogReady",
     "supportedSASLMechanisms",
+    "supportedLDAPVersion",
+    "vendorName",
+    "vendorVersion",
 )
 # Fields that Windows-related Nmap scripts print, from XML the operator obtained and imported.
 SCRIPT_NAMES = (
@@ -84,7 +88,11 @@ class Fact:
 @dataclass
 class Inventory:
     protocols: list[tuple[int, str, str]] = field(default_factory=list)  # port, use, evidence
+    datagrams: list[tuple[int, str, str]] = field(default_factory=list)
     domains: list[Fact] = field(default_factory=list)
+    forests: list[Fact] = field(default_factory=list)
+    netbios_domains: list[Fact] = field(default_factory=list)
+    realms: list[Fact] = field(default_factory=list)
     computers: list[Fact] = field(default_factory=list)
     directory: list[tuple[str, str]] = field(default_factory=list)
     smb: list[tuple[str, str]] = field(default_factory=list)
@@ -94,7 +102,10 @@ class Inventory:
     statement: str = ""
     pending: list[str] = field(default_factory=list)
     system: list[Fact] = field(default_factory=list)  # version or clock the host declares
+    windows_indicators: list[Fact] = field(default_factory=list)
     conflicts: list[str] = field(default_factory=list)  # sources that disagree
+    controller_status: str = "unknown"
+    windows_status: str = "unknown"
 
 
 def _domain_of(context: str) -> str | None:
@@ -120,6 +131,58 @@ def _add(facts: list[Fact], value: str, source: str) -> None:
     facts.append(Fact(value, source))
 
 
+def _reference(row: dict) -> str:
+    return f" #{row['import_id']}" if row.get("import_id") is not None else ""
+
+
+def _dns_record(value: str) -> tuple[str, str, list[str]] | None:
+    parts = value.split()
+    if len(parts) < 5 or parts[2].upper() != "IN":
+        return None
+    return parts[0].rstrip("."), parts[3].upper(), parts[4:]
+
+
+def _dns_name(found: Inventory, value: str, source: str, target: str | None) -> None:
+    record = _dns_record(value)
+    if not record or not target:
+        return
+    try:
+        address = ip_address(target)
+    except ValueError:
+        return
+    owner, kind, values = record
+    if (
+        kind == "PTR"
+        and owner.casefold() == address.reverse_pointer.casefold()
+        and len(values) == 1
+    ):
+        _add(found.computers, values[0].rstrip("."), source + " (PTR; unverified)")
+    elif kind in ("A", "AAAA") and len(values) == 1:
+        try:
+            matches = ip_address(values[0]) == address
+        except ValueError:
+            matches = False
+        if matches:
+            _add(found.computers, owner, source + " (address record; unverified)")
+
+
+def _controller_srv(found: Inventory) -> bool:
+    names = {fact.value.rstrip(".").casefold() for fact in found.computers if "." in fact.value}
+    for fact in found.dns:
+        record = _dns_record(fact.value)
+        if not record or "(answer)" not in fact.source:
+            continue
+        owner, kind, values = record
+        if (
+            kind == "SRV"
+            and len(values) == 4
+            and re.match(r"(?i)^_(?:ldap|kerberos)\._(?:tcp|udp)\.dc\._msdcs\.", owner)
+            and values[3].rstrip(".").casefold() in names
+        ):
+            return True
+    return False
+
+
 def _imported_scripts(found: Inventory, scripts: list[dict]) -> None:
     for row in scripts:
         if row["name"] not in SCRIPT_NAMES:
@@ -136,7 +199,12 @@ def _imported_scripts(found: Inventory, scripts: list[dict]) -> None:
             elif kind == "system":
                 _add(found.system, value, source)
             else:
-                _add(found.domains, value, source if kind == "domain" else f"{source} ({kind})")
+                destination = {
+                    "domain": found.domains,
+                    "forest": found.forests,
+                    "netbios domain": found.netbios_domains,
+                }[kind]
+                _add(destination, value, source)
 
 
 def _clock(found: Inventory, responses: list[dict], imported_at: dict[int, str]) -> None:
@@ -159,7 +227,12 @@ def _clock(found: Inventory, responses: list[dict], imported_at: dict[int, str])
 def _disagreements(found: Inventory) -> None:
     """Compare the first label of every full name: different hosts or domains are worth a look."""
     for title, facts in (("computer", found.computers), ("domain", found.domains)):
-        full = [item for item in facts if "." in item.value]
+        # A server may publish several legitimate naming contexts, including other domains.
+        full = [
+            item
+            for item in facts
+            if "." in item.value and (title != "domain" or "(namingContexts)" not in item.source)
+        ]
         if len({item.value.casefold() for item in full}) > 1:
             found.conflicts.append(
                 f"sources give different {title} names: "
@@ -174,18 +247,36 @@ def build(
     web: list,
     scripts: list[dict] = (),
     imported_at: dict[int, str] | None = None,
+    target: str | None = None,
 ) -> Inventory | None:
     """Return None when nothing recorded points to a Windows or directory service.
 
     ``ports`` are the overview's port rows, ``certificates`` are (port, common name, names).
     """
     open_ports = {row.number: row for row in ports if row.state == "open" and row.protocol == "tcp"}
+    udp_ports = {row.number: row for row in ports if row.state == "open" and row.protocol == "udp"}
     answered: dict[str, list[dict]] = {}
     for row in responses:
         answered.setdefault(row["probe"], []).append(row)
     windows_script = any(row["name"] in SCRIPT_NAMES for row in scripts)
     if not (
-        TRIGGERS & set(open_ports) or any(name in answered for name in PROBES) or windows_script
+        TRIGGERS & set(open_ports)
+        or {88, 137, 389, 464} & set(udp_ports)
+        or any(name in answered for name in PROBES)
+        or windows_script
+        or any(
+            row.state == "open"
+            and row.product
+            and (row.confirmed or row.reported)
+            and re.search(r"(?i)\bwindows\b", row.product)
+            for row in ports
+        )
+        or any(
+            re.search(r"(?i)_(?:ldap|kerberos)\._(?:tcp|udp)\.dc\._msdcs\.", row["value"])
+            for probe, rows in answered.items()
+            if probe.startswith("dns-")
+            for row in rows
+        )
     ):
         return None
     found = Inventory()
@@ -194,7 +285,7 @@ def build(
         if row is None:
             continue
         if row.confirmed:
-            evidence = f"answered as {row.service} ({row.source})"
+            evidence = f"confirmed as {row.service} ({row.source})"
             if row.product:
                 evidence += f": {row.product} {row.version or ''}".rstrip()
         else:
@@ -204,32 +295,66 @@ def build(
             )
         found.protocols.append((number, PORTS[number], evidence))
 
+    for row in ports:
+        if (
+            row.state == "open"
+            and row.product
+            and (row.confirmed or row.reported)
+            and re.search(r"(?i)\bwindows\b", row.product)
+        ):
+            refs = ", ".join(f"#{number}" for number in row.imports)
+            _add(found.windows_indicators, row.product, f"{row.source} {refs}".strip())
+
+    for number, use in (
+        (53, "DNS"),
+        (88, "Kerberos"),
+        (137, "NetBIOS"),
+        (389, "LDAP"),
+        (464, "Kerberos password change"),
+    ):
+        row = udp_ports.get(number)
+        if row:
+            evidence = (
+                f"confirmed as {row.service} ({row.source})"
+                if row.confirmed
+                else "open; protocol not identified"
+            )
+            found.datagrams.append((number, use, evidence))
+
     attributes: set[str] = set()
+    has_default = any(
+        row["name"] == "defaultNamingContext" for row in answered.get("ldap-rootdse", [])
+    )
     for row in answered.get("ldap-rootdse", []):
         name, value = row["name"], row["value"]
-        source = f"LDAP rootDSE tcp/{row['port']}"
+        source = f"LDAP rootDSE tcp/{row['port']}" + _reference(row)
         attributes.add(name)
         if name in DIRECTORY_ATTRIBUTES and (name, value) not in found.directory:
             found.directory.append((name, value))
         if name in ("defaultNamingContext", "rootDomainNamingContext", "namingContexts"):
             domain = _domain_of(value)
-            if domain:
-                _add(found.domains, domain, source)
+            if domain and (name != "namingContexts" or not has_default):
+                destination = found.forests if name == "rootDomainNamingContext" else found.domains
+                _add(destination, domain, f"{source} ({name})")
         elif name == "dnsHostName":
             _add(found.computers, value, source)
         elif name == "serverName":
             match = re.match(r"(?i)cn=([^,]+),cn=servers,", value)
             if match:
                 _add(found.computers, match[1], source)
+        elif name == "ldapServiceName" and "@" in value:
+            realm = value.rsplit("@", 1)[1].strip()
+            if realm:
+                _add(found.realms, realm, source + " (ldapServiceName)")
     for row in answered.get("netbios-status", []):
         if row["name"] == "netbios_name":
             match = re.match(r"(.*?) <([0-9a-f]{2})> (.*)", row["value"])
             if not match:
                 continue
             text, suffix, role = match[1], match[2], match[3]
-            source = f"NetBIOS udp/{row['port']} <{suffix}>"
+            source = f"NetBIOS udp/{row['port']} <{suffix}>" + _reference(row)
             if suffix == "00" and "group" in role:
-                _add(found.domains, text, source + " (workgroup or domain)")
+                _add(found.netbios_domains, text, source + " (workgroup or domain)")
             elif suffix == "00":
                 _add(found.computers, text, source)
         entry = (f"NetBIOS udp/{row['port']}", row["value"])
@@ -261,7 +386,15 @@ def build(
         if probe.startswith("dns-"):
             for row in rows:
                 if row["name"] in ("answer", "authority", "additional"):
-                    _add(found.dns, row["value"], f"{probe[4:]} query tcp/{row['port']}")
+                    location = (
+                        f"port {row['port']} (transport unknown)"
+                        if probe == "dns-imported"
+                        else f"tcp/{row['port']}"
+                    )
+                    source = f"DNS {probe[4:]} {location}" + _reference(row) + f" ({row['name']})"
+                    _add(found.dns, row["value"], source)
+                    if row["name"] == "answer":
+                        _dns_name(found, row["value"], source, target)
     for port, common_name, names in certificates:
         if port not in PORTS:
             continue
@@ -274,9 +407,18 @@ def build(
 
     controller = [name for name in CONTROLLER_ATTRIBUTES if name in attributes]
     if controller:
+        found.controller_status = "declared"
+        sources = list(
+            dict.fromkeys(
+                f"tcp/{row['port']}" + _reference(row)
+                for row in answered.get("ldap-rootdse", [])
+                if row["name"] in controller
+            )
+        )
         found.statement = (
             "The LDAP rootDSE declares Active Directory domain controller attributes "
-            f"({', '.join(controller)}). Declared by the server, not verified."
+            f"({', '.join(controller)}; {', '.join(sources)}). "
+            "Declared by the server, not verified."
         )
     elif attributes:
         found.statement = (
@@ -289,9 +431,25 @@ def build(
             "member or a domain controller."
         )
 
+    # A DNS SRV record can name this host as a directory service, but matching a
+    # self-declared hostname does not verify its identity or prove its role.
+    if not controller and _controller_srv(found):
+        found.controller_status = "tentative"
+        found.statement += (
+            " DNS advertises a matching hostname as an AD service; "
+            "possible domain controller (tentative)."
+        )
+    if any("windows" in fact.value.casefold() for fact in found.system):
+        found.windows_status = "declared"
+    elif found.windows_indicators or found.controller_status in ("declared", "tentative"):
+        found.windows_status = "tentative"
+
     for number, use, probe in (
         (445, "SMB", "smb2-negotiate"),
         (389, "LDAP", "ldap-rootdse"),
+        (636, "LDAPS", "ldap-rootdse"),
+        (3268, "LDAP global catalog", "ldap-rootdse"),
+        (3269, "LDAPS global catalog", "ldap-rootdse"),
         (3389, "RDP", "rdp-negotiate"),
     ):
         if number in open_ports and not any(r["port"] == number for r in answered.get(probe, [])):
