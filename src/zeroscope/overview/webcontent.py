@@ -12,7 +12,7 @@ from html import unescape
 from html.parser import HTMLParser
 from urllib.parse import parse_qsl, urljoin, urlsplit
 
-from zeroscope.overview import webinfo
+from zeroscope.overview import webinfo, webtech
 
 # Bytes of each response that are analysed. The stored evidence always stays complete.
 MAX_ANALYZED = 256 * 1024
@@ -28,6 +28,20 @@ API_PATH = re.compile(
 # A quoted string in script text that has the shape of a path, without query or spaces.
 PATH_STRING = re.compile(r"/[A-Za-z0-9_.~%-]{2,}(?:/[A-Za-z0-9_.~%{}-]*)*")
 SOURCE_MAP = re.compile(r"[#@]\s*sourceMappingURL=([^\s*'\"]{1,300})")
+JS_CALL = re.compile(
+    r"(?i)\b(fetch|axios\.(?:get|post|put|patch|delete|head)|"
+    r"(?:import|require))\s*\(\s*(['\"])([^'\"\r\n]{1,300})\2(?=\s*[,\)])"
+)
+JS_IMPORT = re.compile(
+    r"(?m)\b(?:import|export)\s+(?:[^;\n]{0,160}?\s+from\s+)?(['\"])([^'\"\r\n]{1,300})\1"
+)
+JS_OPEN = re.compile(
+    r"(?i)\.open\(\s*(['\"])(GET|HEAD|POST|PUT|PATCH|DELETE)\1\s*,\s*"
+    r"(['\"])([^'\"\r\n]{1,300})\3(?=\s*[,\)])"
+)
+JS_PARAMETER = re.compile(
+    r"(?i)\b(?:searchParams|params)\.(?:append|set)\(\s*['\"]([A-Za-z0-9_.-]{1,80})['\"]"
+)
 SITEMAP_LOCATION = re.compile(r"(?is)<loc>\s*([^<\s]{1,500})\s*</loc>")
 SECURITY_LINK = re.compile(r"(?im)^[A-Za-z-]+:\s*(https?://\S{1,300}|/\S{1,300})\s*$")
 LINK_HEADER = re.compile(r"<([^<>\s]{1,500})>")
@@ -73,6 +87,7 @@ class Response:
     body: bytes
     truncated: bool = False
     headers: tuple[tuple[str, str], ...] = ()
+    import_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -94,6 +109,13 @@ class Form:
         return any(kind == "password" for _, kind in self.fields)
 
 
+@dataclass(frozen=True)
+class Parameter:
+    name: str
+    state: str  # declared in a response or observed in a recorded request
+    source: str
+
+
 @dataclass
 class Content:
     pages: int = 0  # responses whose body was analysed
@@ -101,6 +123,9 @@ class Content:
     metadata: list[tuple[str, str]] = field(default_factory=list)
     comments: list[tuple[str, str]] = field(default_factory=list)  # page, text
     indications: list[tuple[str, str]] = field(default_factory=list)  # technology, evidence
+    technologies: list[webtech.Technology] = field(default_factory=list)
+    js_calls: list[tuple[str, str, str]] = field(default_factory=list)  # page, method, literal
+    dependencies: list[tuple[str, str]] = field(default_factory=list)  # page, module specifier
     cookies: list[tuple[str, str]] = field(default_factory=list)  # name, attributes
     links: list[Reference] = field(default_factory=list)
     scripts: list[Reference] = field(default_factory=list)
@@ -108,6 +133,7 @@ class Content:
     external: list[Reference] = field(default_factory=list)  # other origins; never contacted
     forms: list[Form] = field(default_factory=list)
     parameters: list[str] = field(default_factory=list)
+    parameter_facts: list[Parameter] = field(default_factory=list)
     hostnames: list[tuple[str, str]] = field(default_factory=list)  # name, where it appears
     # (page, how it is referenced, path on this origin or full URL elsewhere)
     relations: list[tuple[str, str, str]] = field(default_factory=list)
@@ -117,6 +143,9 @@ class Content:
             self.metadata
             or self.comments
             or self.indications
+            or self.technologies
+            or self.js_calls
+            or self.dependencies
             or self.cookies
             or self.links
             or self.scripts
@@ -145,7 +174,7 @@ class _Page(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         values = {name: value or "" for name, value in attrs}
-        if "ng-version" in values:
+        if re.fullmatch(webtech.VERSION, values.get("ng-version", "")):
             self.markers.append(("Angular " + values["ng-version"][:20], "ng-version attribute"))
         if "data-reactroot" in values:
             self.markers.append(("React", "data-reactroot attribute"))
@@ -234,6 +263,17 @@ class _Collector:
     def indicate(self, technology: str, evidence: str) -> None:
         self.add("indications", technology, (technology, evidence))
 
+    def parameter(self, name: str, page: str) -> None:
+        self.add("parameters", name, name)
+        path, separator, reference = page.rpartition(" #")
+        if not separator or not reference.isdecimal():
+            path, reference = page, ""
+        source = path.split("?", 1)[0] or "/"
+        if reference:
+            source += f" #{reference}"
+        fact = Parameter(name, "declared", source)
+        self.add("parameter_facts", fact, fact)
+
     def path_hints(self, path: str) -> None:
         for marker, technology in PATH_HINTS:
             if marker in path:
@@ -262,7 +302,7 @@ class _Collector:
             self.indicate(f"{match[1].lower()} {match[2]}", f"file name {parts.path[-60:]}")
         for name, _ in parse_qsl(parts.query, keep_blank_values=True):
             if key == self.origin and 0 < len(name) <= 80:
-                self.add("parameters", name, name)
+                self.parameter(name, page)
         if key != self.origin:
             self.host(url, f"URL on {page}")
             shown = url.split("#", 1)[0]
@@ -270,7 +310,7 @@ class _Collector:
             self.add("relations", (page, kind, shown), (page, kind, shown))
             return
         value = _local(parts)
-        item = Reference(value, page, self.observed.get(parts.path or "/"))
+        item = Reference(value, page, self.observed.get(value))
         self.add("relations", (page, kind, value), (page, kind, value))
         if API_PATH.search(value):
             self.add("api", value, item)
@@ -289,6 +329,63 @@ class _Collector:
         for match in SOURCE_MAP.finditer(text):
             if not match[1].startswith("data:"):
                 self.reference("resources", match[1], base, page, "sourcemap")
+
+    def javascript(self, text: str, base: str, page: str, import_id: int | None) -> None:
+        """Record static literals only; dynamic expressions are not evaluated."""
+        source = page.split("?", 1)[0] or "/"
+        if import_id is not None:
+            source += f" #{import_id}"
+        for match in JS_CALL.finditer(text):
+            call, value = match[1].lower(), match[3]
+            if "${" in value or "\\" in value:
+                continue
+            if call in ("import", "require"):
+                self.dependency(value, base, page, source)
+                continue
+            method = call.split(".", 1)[1].upper() if "." in call else "unknown"
+            self.js_call(method, value, base, page, source)
+        for match in JS_OPEN.finditer(text):
+            self.js_call(match[2].upper(), match[4], base, page, source)
+        for match in JS_IMPORT.finditer(text):
+            self.dependency(match[2], base, page, source)
+        for match in JS_PARAMETER.finditer(text):
+            self.parameter(match[1], source)
+
+    def js_call(self, method: str, value: str, base: str, page: str, source: str) -> None:
+        if "${" in value or "\\" in value or value.lower().startswith(SKIPPED_SCHEMES):
+            return
+        try:
+            parts = urlsplit(value)
+        except ValueError:
+            return
+        if parts.scheme and parts.scheme.lower() not in ("http", "https"):
+            return
+        for name, _ in parse_qsl(parts.query, keep_blank_values=True):
+            if 0 < len(name) <= 80:
+                self.parameter(name, source)
+        # Do not publish literal credentials, query values or fragments in derived output.
+        shown = parts.path or "/"
+        if parts.scheme or parts.netloc:
+            shown = f"{parts.scheme or 'https'}://{parts.hostname or ''}{shown}"
+        self.add("js_calls", (source, method, shown), (source, method, shown))
+        if not value.startswith(("/", "http://", "https://", "//")):
+            self.reference("strings", parts.path, base, page, "js-literal")
+
+    def dependency(self, value: str, base: str, page: str, source: str) -> None:
+        if "${" in value or "\\" in value or value.lower().startswith(SKIPPED_SCHEMES):
+            return
+        try:
+            parts = urlsplit(value)
+        except ValueError:
+            return
+        if parts.scheme and parts.scheme.lower() not in ("http", "https"):
+            return
+        shown = parts.path or "/"
+        if parts.scheme or parts.netloc:
+            shown = f"{parts.scheme or 'https'}://{parts.hostname or ''}{shown}"
+        self.add("dependencies", (source, shown), (source, shown))
+        if value.startswith(("./", "../", "/", "http://", "https://", "//")):
+            self.reference("strings", shown, base, page, "js-literal")
 
     def headers(self, response: Response, page: str) -> None:
         for name, value in response.headers:
@@ -363,6 +460,8 @@ class _Collector:
             if not (
                 ("json" in kind or path.endswith(".json")) and self.api_description(response, page)
             ):
+                if script:
+                    self.javascript(text, response.url, page, response.import_id)
                 self.strings(text, response.url, page)
             return
         parsed = _Page()
@@ -423,7 +522,7 @@ class _Collector:
                 for parameter in operation.get("parameters", []) or []:
                     label = parameter.get("name") if isinstance(parameter, dict) else None
                     if isinstance(label, str) and 0 < len(label) <= 80:
-                        self.add("parameters", label, label)
+                        self.parameter(label, page)
         return True
 
     def form(self, method: str, action: str, fields: tuple, base: str, page: str) -> None:
@@ -441,7 +540,7 @@ class _Collector:
         item = Form(page, method, shown, fields)
         self.add("forms", (method, shown, fields), item)
         for name, _ in fields:
-            self.add("parameters", name, name)
+            self.parameter(name, page)
 
 
 def analyze(
@@ -458,6 +557,8 @@ def analyze(
     collector = _Collector(origin, target, observed)
     for response in responses:
         page = _local(urlsplit(response.url))
+        for fact in webtech.analyze(response):
+            collector.add("technologies", fact, fact)
         collector.headers(response, page)
         collector.body(response, page)
     # Redirects reported by a tool that did not keep the response headers.

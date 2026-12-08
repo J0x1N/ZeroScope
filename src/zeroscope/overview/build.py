@@ -12,7 +12,7 @@ from contextlib import closing
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 from zeroscope.core.observations import ImportDataError
 from zeroscope.overview import banner as banners
@@ -229,19 +229,29 @@ def _content(
             r["content_type"] or "",
             *bodies.get(r["id"], (b"", False)),
             headers=tuple(headers.get(r["id"], ())),
+            import_id=r["import_id"],
         )
         for r in view.data["resources"]
         if (authority(r["url"]) or ("",))[0] == item.origin
     ]
-    observed = {urlsplit(row.url).path or "/": row.status for row in rows}
+    observed = {_local_path(row.url): row.status for row in rows}
     redirects = [(row.url, row.redirect) for row in rows if row.redirect]
     content = webcontent.analyze(item.origin, view.target or "", responses, observed, redirects)
     # Parameter names that an imported capture shows being sent.
     for row in view.data["resources"]:
         if (authority(row["url"]) or ("",))[0] == item.origin:
-            for name in row.get("request_parameters", ()):
+            query = urlsplit(row["url"]).query
+            names = [name for name, _ in parse_qsl(query[:8192], keep_blank_values=True)][:200]
+            names.extend(row.get("request_parameters", ()))
+            for name in names:
+                if not name or len(name) > 80:
+                    continue
                 if name not in content.parameters:
                     content.parameters.append(name)
+                path = urlsplit(row["url"]).path or "/"
+                fact = webcontent.Parameter(name, "observed", f"{path} #{row['import_id']}")
+                if fact not in content.parameter_facts:
+                    content.parameter_facts.append(fact)
     return content
 
 

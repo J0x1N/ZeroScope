@@ -541,6 +541,14 @@ suggests it. A path found in a page is **referenced, unverified** until a respon
 recorded. No JavaScript runs, no form is submitted, no parameter is changed and no link is
 followed. Up to 256 KiB of each body are analysed; the stored evidence stays complete.
 
+Technology evidence is labelled `confirmed` for a recognizable banner in a stored successful
+JavaScript response, `probable` for a specific page marker or server declaration, and `unverified`
+for a referenced filename or path. A banner confirms only what the stored response contains;
+it does not independently verify the server, installation, or version. Static JavaScript analysis
+records literal calls, module references and parameter names without executing code. Dynamic
+expressions are not evaluated. Newly recognized relative JavaScript references are never scheduled
+for automatic requests. `map`, `summary`, `target show`, and reports include the derived inventory.
+
 How to read it:
 
 - `summary`, `target show`, `services`, `dashboard`, `findings` and the report use one correlation

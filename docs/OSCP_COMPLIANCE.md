@@ -20,9 +20,37 @@ ZIP is a working audit artifact and is not itself the specified exam submission 
 
 The [security audit](SECURITY_AUDIT.md) (phase 8) lists, for every operation, the tool, the exact
 arguments, the restriction considered and whether it was really tested, simulated or is still
-pending. It is an engineering review, not an OffSec determination. The official exam guide could
-not be retrieved verbatim by the automated check that the audit used (HTTP 403); read the current
-guide yourself and do not rely on this document for what it says.
+pending. It is an engineering review, not an OffSec determination. The earlier audit's automated
+check received HTTP 403. The [official exam guide](https://help.offsec.com/hc/en-us/articles/360040165632-OSCP-Exam-Guide)
+was retrieved for the web-intelligence review on 8 December 2026; check it again before use.
+
+The guide prohibits using AI chatbots and LLMs during the exam, as well as spoofing, automatic
+exploitation and mass vulnerability scanners. The official FAQ also prohibits chatbots during the
+exam reporting phase. The guide permits Nmap and its scripting engine (NSE), subject to the other
+exam restrictions: a tool's general permission does not permit every script, option or action.
+ZeroScope deliberately disables NSE as described below; this is a project safeguard, not an
+assertion that OffSec bans NSE.
+
+The guide prohibits downloading applications, files or source code from the exam environment to
+the local machine unless necessary to compromise the exam machine, and requires their deletion
+after completing the exam objectives. **ZeroScope retains HTTP response bodies and may retrieve
+and store JavaScript files** as evidence; private audit archives can also contain those originals.
+The candidate must individually review their acquisition, local storage, export and deletion
+against the current rules. Offline analysis does not make earlier acquisition or retention
+permissible. OffSec has not specifically approved this functionality or ZeroScope.
+
+The reported 3 December response concerns custom tools and automated enumeration within the exam
+restrictions, not permission to exploit automatically or approval of this project. Independently
+review every operation and any external tool it invokes against the current exam instructions.
+ZeroScope's own restrictions exclude automatic exploitation, automated credential attacks and
+other prohibited functionality. Where an operation's admissibility is uncertain, it remains subject
+to review; do not infer approval from the existence of a feature or a default setting.
+
+The web-intelligence update adds only local parsing of previously recorded responses. It adds no
+network operation; newly recognized relative JavaScript references are labelled and excluded from
+automatic requests even with `--check-references`. Older, independently recognized references
+retain the existing request rules. No JavaScript is executed, no payload is generated, and no new
+credential or exploitation feature is added. Output is descriptive and may be stale or spoofed.
 
 ## Network operations
 
@@ -312,12 +340,12 @@ execute its scripts. Do not infer vulnerabilities from versions or labels.
 ### Official sources
 
 The [OffSec exam guide](https://help.offsec.com/hc/en-us/articles/360040165632-OSCP-Exam-Guide)
-and [exam FAQ](https://help.offsec.com/hc/en-us/articles/4412170923924-OSCP-Exam-FAQ) **could not
-be retrieved** by the automated review (HTTP 403, last tried on 8 December 2026), so nothing here is confirmed against their
-current text, and unofficial copies are not treated as confirmation. General permission for a tool
-is not approval of every option or use of it. **Read the current official pages yourself** before
-relying on any default. No approval of ZeroScope and no clarification about AI-assisted
-development is inferred.
+and [exam FAQ](https://help.offsec.com/hc/en-us/articles/4412170923924-OSCP-Exam-FAQ) were
+retrieved and reviewed on 8 December 2026. A prior automated attempt received HTTP 403; that
+historical failure does not describe the later successful retrieval. The custom-tool response
+dated 3 December is reported by the user and is not an official public source or a specific
+approval of ZeroScope. No clarification about AI-assisted development is inferred.
 
-Before any exam use, consult the current official exam rules and obtain the necessary
-confirmation from OffSec. Future features require separate authorization and review.
+**Read the current official pages and exam instructions yourself** before relying on any
+operation or default; they may change. Review future features separately and seek clarification
+from OffSec where needed.

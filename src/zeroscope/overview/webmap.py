@@ -161,6 +161,8 @@ def action_word(path: str) -> str | None:
 def skip_reason(path: str, kinds: Iterable[str] = ()) -> str | None:
     """Why a referenced path is never requested automatically, or None when it may be."""
     named = set(kinds)
+    if named and named <= {"js-literal"}:
+        return "JavaScript reference: not automatically requested"
     if named and named <= WRITE_ONLY:
         if "form" in named:
             return "form action: forms are never submitted"

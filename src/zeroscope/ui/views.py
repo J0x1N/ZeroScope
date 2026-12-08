@@ -12,7 +12,7 @@ from rich.text import Text
 from zeroscope.core.observations import ImportDataError
 from zeroscope.core.provenance import service_provenance
 from zeroscope.findings.rules import STANDARD_HEADERS
-from zeroscope.overview import windows
+from zeroscope.overview import webtech, windows
 from zeroscope.overview.build import build
 from zeroscope.overview.correlate import identification, port_facts
 from zeroscope.overview.model import PortRow
@@ -281,6 +281,52 @@ def show_target(console: Console, view: ViewData, *, verbose: bool = False) -> N
         ]
         rows += [("Conflict", value) for value in found.conflicts]
         table(console, "Windows / directory evidence", ("Field", "Observed"), rows)
+
+    if view.target is not None and view.target in view.known_targets and overview.web:
+        web_rows = []
+        for origin in overview.web:
+            content = origin.content
+            if origin.title:
+                web_rows.append((origin.origin, "Title (declared)", origin.title))
+            if origin.server:
+                web_rows.append((origin.origin, "Server (declared)", origin.server))
+            web_rows.extend(
+                (origin.origin, "Technology", webtech.describe(f)) for f in content.technologies
+            )
+            web_rows.extend(
+                (
+                    origin.origin,
+                    "Form (declared)",
+                    f"{f.page}: {f.method} {f.action}; " + ", ".join(name for name, _ in f.fields),
+                )
+                for f in content.forms
+            )
+            web_rows.extend(
+                (origin.origin, "Cookie", f"{name}: {flags}") for name, flags in content.cookies
+            )
+            web_rows.extend(
+                (origin.origin, f"Parameter ({f.state})", f"{f.name}: {f.source}")
+                for f in content.parameter_facts
+            )
+            web_rows.extend(
+                (origin.origin, "JS call (declared)", f"{page}: {method} {value}")
+                for page, method, value in content.js_calls
+            )
+            web_rows.extend(
+                (origin.origin, "JS dependency", f"{page}: {value}")
+                for page, value in content.dependencies
+            )
+            web_rows.extend(
+                (origin.origin, "Metadata (declared)", f"{name}: {value}")
+                for name, value in content.metadata
+            )
+            web_rows.extend(
+                (origin.origin, "Resource " + r.state, r.path) for r in origin.map.resources
+            )
+        if web_rows:
+            table(
+                console, "Web intelligence (stored evidence)", ("Origin", "Type", "Value"), web_rows
+            )
 
     facts = port_facts(view.root, view.data, view.imports)
     table(

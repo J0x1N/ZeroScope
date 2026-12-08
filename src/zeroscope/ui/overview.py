@@ -18,7 +18,7 @@ from rich.rule import Rule
 from rich.table import Table
 from rich.text import Text
 
-from zeroscope.overview import webmap, windows
+from zeroscope.overview import webmap, webtech, windows
 from zeroscope.overview.model import Block, Highlight, Overview, PortRow, WebOrigin, WebRow
 from zeroscope.ui.terminal import safe
 
@@ -632,13 +632,16 @@ def _form_text(form) -> str:
 def _web_content(look: Look, item: WebOrigin, show_all: bool) -> None:
     """What the stored responses mention. Referenced is not the same as observed."""
     content = item.content
-    if not content:
+    if not content and not item.title and not item.server:
         return
     references = [*content.api, *content.links, *content.scripts]
     unseen = [r.value for r in references if r.observed is None]
     seen = [f"{r.value} ({r.observed})" for r in references if r.observed is not None]
     groups = (
-        ("indications", [f"{name} ({why})" for name, why in content.indications]),
+        ("title (declared)", [item.title] if item.title else []),
+        ("server (declared)", [item.server] if item.server else []),
+        ("technologies", [webtech.describe(fact) for fact in content.technologies]),
+        ("indications (unverified)", [f"{name} ({why})" for name, why in content.indications]),
         (
             "metadata",
             [
@@ -649,7 +652,12 @@ def _web_content(look: Look, item: WebOrigin, show_all: bool) -> None:
         ),
         ("cookies", [f"{name} [{flags}]" for name, flags in content.cookies]),
         ("forms", [_form_text(form) for form in content.forms]),
-        ("parameters", content.parameters),
+        ("parameters", [f"{f.name} [{f.state}; {f.source}]" for f in content.parameter_facts]),
+        (
+            "JS calls (declared)",
+            [f"{page}: {method} {value}" for page, method, value in content.js_calls],
+        ),
+        ("JS dependencies", [f"{page}: {value}" for page, value in content.dependencies]),
         ("API references", [r.value for r in content.api]),
         ("referenced, unverified", unseen),
         ("referenced and observed", seen),
@@ -727,6 +735,7 @@ def render_map(
         found = item.map
         section(look, look.fit(item.origin), f"{len(found.resources)} resources")
         _state_line(look, item)
+        _web_content(look, item, False)
         if found.baseline is not None:
             look.out(
                 Text(

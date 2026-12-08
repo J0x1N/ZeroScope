@@ -12,6 +12,7 @@ from zeroscope.core.observations import ImportDataError
 from zeroscope.core.provenance import service_provenance
 from zeroscope.overview.build import build
 from zeroscope.overview.correlate import identification, port_facts
+from zeroscope.overview.webtech import describe as describe_technology
 from zeroscope.storage.database import original_evidence
 from zeroscope.storage.views import read_view
 
@@ -101,6 +102,22 @@ def safe_url(value: object) -> str:
         return "[URL omitida]"
 
 
+def _reference_path(value: str) -> str:
+    """Keep a referenced path without credentials, query values or fragments."""
+    try:
+        parts = urlsplit(value)
+        return safe_url(value) if parts.netloc else parts.path or "/"
+    except ValueError:
+        return "[URL omitted]"
+
+
+def _reference_source(value: str) -> str:
+    path, separator, reference = value.rpartition(" #")
+    if separator and reference.isdecimal():
+        return f"{_reference_path(path)} #{reference}"
+    return _reference_path(value)
+
+
 def _table(headers: list[str], rows: list[list[object]]) -> str:
     lines = ["| " + " | ".join(headers) + " |", "| " + " | ".join("---" for _ in headers) + " |"]
     lines.extend("| " + " | ".join(md(value) for value in row) + " |" for row in rows)
@@ -182,8 +199,10 @@ def report(root: Path, target: str | None = None, language: str = "es") -> str:
             integrity = "ERROR"
         imports.append([item["id"], item["kind"], item["imported_at"], item["sha256"], integrity])
     coverage = []
+    overviews = {}
     for address in [view.target] if view.target else sorted({key[0] for key in facts}):
         overview = build(root, address)
+        overviews[address] = overview
         coverage.append(
             [
                 address,
@@ -193,6 +212,66 @@ def report(root: Path, target: str | None = None, language: str = "es") -> str:
                 "; ".join(overview.gaps.not_requested) or "-",
             ]
         )
+    web_intelligence = []
+    for address in [view.target] if view.target else sorted(view.known_targets):
+        overview = overviews.get(address) or build(root, address)
+        for origin in overview.web:
+            content = origin.content
+            if origin.title:
+                web_intelligence.append([safe_url(origin.origin), "title (declared)", origin.title])
+            if origin.server:
+                web_intelligence.append(
+                    [safe_url(origin.origin), "server (declared)", origin.server]
+                )
+            web_intelligence.extend(
+                [safe_url(origin.origin), "technology", describe_technology(f)]
+                for f in content.technologies
+            )
+            web_intelligence.extend(
+                [
+                    safe_url(origin.origin),
+                    "form (declared)",
+                    f"{_reference_path(f.page)}: {f.method} {_reference_path(f.action)}; "
+                    + ", ".join(n for n, _ in f.fields),
+                ]
+                for f in content.forms
+            )
+            web_intelligence.extend(
+                [
+                    safe_url(origin.origin),
+                    f"parameter ({f.state})",
+                    f"{f.name}: {_reference_source(f.source)}",
+                ]
+                for f in content.parameter_facts
+            )
+            web_intelligence.extend(
+                [safe_url(origin.origin), "cookie", f"{name}: {flags}"]
+                for name, flags in content.cookies
+            )
+            web_intelligence.extend(
+                [
+                    safe_url(origin.origin),
+                    "JS call (declared)",
+                    f"{_reference_source(page)}: {method} {_reference_path(value)}",
+                ]
+                for page, method, value in content.js_calls
+            )
+            web_intelligence.extend(
+                [
+                    safe_url(origin.origin),
+                    "JS dependency",
+                    f"{_reference_source(page)}: {_reference_path(value)}",
+                ]
+                for page, value in content.dependencies
+            )
+            web_intelligence.extend(
+                [safe_url(origin.origin), "metadata (declared)", f"{name}: {value}"]
+                for name, value in content.metadata
+            )
+            web_intelligence.extend(
+                [safe_url(origin.origin), f"resource ({r.state})", _reference_path(r.path)]
+                for r in origin.map.resources
+            )
     sections = [
         (
             "Ejecución y cobertura" if es else "Execution and coverage",
@@ -233,6 +312,12 @@ def report(root: Path, target: str | None = None, language: str = "es") -> str:
         (
             "Recursos web" if es else "Web resources",
             _table(["URL", "Status", "Size", "Redirect", "Import"], resources),
+        ),
+        (
+            "Inteligencia web (evidencia almacenada)"
+            if es
+            else "Web intelligence (stored evidence)",
+            _table(["Origin", "Type", "Evidence"], web_intelligence),
         ),
         (
             "Cabeceras HTTP seleccionadas" if es else "Selected HTTP headers",
