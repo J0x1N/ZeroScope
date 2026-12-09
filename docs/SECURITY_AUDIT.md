@@ -423,8 +423,9 @@ are length-bounded; page analysis uses the standard HTML parser on at most 256 K
 nothing and keeps no cookie value; host names found in pages or certificates are displayed and
 never resolved, contacted or added to the scope.
 
-Residual risks: the control over `-sV` depends on Nmap honouring `--datadir`; probes with reviewed
-names could change in a later Nmap; Nmap's rate ceiling is an average and was exceeded once for
+Residual risks: the control over `-sV` depends on Nmap honouring `--datadir` (a later
+[integrity review](OSCP_COMPLIANCE.md#nmap-integrity-and-reproducibility-review) completes that
+directory and pins the Nmap builds); probes with reviewed names could change in a later Nmap; Nmap's rate ceiling is an average and was exceeded once for
 about a second during a full run; `ldapsearch` and the TLS handshake accept any certificate.
 
 Verification record of this review (local environments only; no public system was contacted):

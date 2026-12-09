@@ -23,6 +23,9 @@ arguments, the restriction considered and whether it was really tested, simulate
 pending. It is an engineering review, not an OffSec determination. The earlier audit's automated
 check received HTTP 403. The [official exam guide](https://help.offsec.com/hc/en-us/articles/360040165632-OSCP-Exam-Guide)
 was retrieved for the web-intelligence review on 8 December 2026; check it again before use.
+A later automated retrieval the same day, for the
+[Nmap integrity review](#nmap-integrity-and-reproducibility-review), returned HTTP 403: that review
+did not re-read the guide and relies on the restrictions summarised here.
 
 The guide prohibits using AI chatbots and LLMs during the exam, as well as spoofing, automatic
 exploitation and mass vulnerability scanners. The official FAQ also prohibits chatbots during the
@@ -386,9 +389,10 @@ on whatever port a service is recognised, and `skypev2-version` and `rpc-grind` 
 open port. No documented option disables them.
 
 **What ZeroScope does instead.** Nmap reads its data files from `--datadir` first. For `-sV` and
-`-sU`, ZeroScope builds a directory in the workspace holding an empty `scripts/script.db` and a
-reduced copy of the installed `nmap-service-probes`: its header (including `Exclude`) and only the
-probes in a fixed list (40 TCP, 13 UDP). Before each run it asks `nmap --datadir D --script-help
+`-sU`, ZeroScope builds a directory in the workspace holding an empty `scripts/script.db`, a
+reduced copy of the installed `nmap-service-probes` (its header, including `Exclude`, and only the
+probes in a fixed list: 40 TCP, 13 UDP) and unchanged copies of the other data files those runs can
+read ([integrity review](#nmap-integrity-and-reproducibility-review)). Before each run it asks `nmap --datadir D --script-help
 version`, which sends nothing. **That check passes by failing:** with nothing in the category Nmap
 exits 1 with "'version' did not match a category, filename, or directory", and the audit event
 records that this is the expected answer. A listed script, or a failure for any other reason, stops
@@ -396,20 +400,79 @@ identification. After the run, the result is accepted only if Nmap's own report 
 scripts; otherwise it is discarded and the step fails. If the XML nevertheless contains script
 output, ZeroScope warns.
 
-The audit records the directory, the SHA-256 of the installed probe file, of the reduced copy and of
-the script database, how many probes were kept and which were removed or changed. A probe is used only when both its
-name and the SHA-256 of its payload match the reviewed ones (Nmap 7.94 and 7.991), so an upgrade
-cannot change what is sent: a changed probe is left out until reviewed.
+The audit records how many probes were kept and which were removed or changed. A probe is used only
+when both its name and the SHA-256 of its payload match the reviewed ones (Nmap 7.94 and 7.991).
 
-Limits of this control: it relies on Nmap's documented data-file lookup. The post-run report shows
-which scripts were loaded, not which data file the probes were read from. Match rules and soft
-matches are copied from the installation and are not reviewed. Identification is narrower than a
-plain `-sV`: some services stay unidentified. Probes still send data and can disturb fragile
-services; `--no-service-detection` sends none.
+Identification is narrower than a plain `-sV`: some services stay unidentified. Probes still send
+data and can disturb fragile services; `--no-service-detection` sends none.
 
 For externally collected Nmap XML, `table` and `probed` are values reported by the source, not a
 guarantee. The stored confidence is Nmap's scale, not a probability. Importing such XML does not
 execute its scripts. Do not infer vulnerabilities from versions or labels.
+
+### Nmap integrity and reproducibility review
+
+This review adds no network traffic, probe, payload, profile, script or reconnaissance operation.
+It restricts when the two controlled operations may run.
+
+**Why it was needed.** Nmap takes any file missing from `--datadir` from the system without an
+error. Tracing Nmap 7.94 showed that the earlier two-file directory left `nmap-services`,
+`nmap-protocols`, `nse_main.lua` and NSE libraries (code that runs even with no script loaded) to
+the installation.
+
+**Reviewed builds.** Version detection and UDP scanning run only with one of:
+
+| Build | Provenance checked on 8 December 2026 |
+| --- | --- |
+| Nmap 7.94, Windows installer from nmap.org | valid Authenticode signature (Insecure.Com LLC) on the programs; data files and libraries, except `nmap.xsl`, identical to the official source archive |
+| Nmap 7.991+dfsg-1kali1, Kali amd64 | `nmap` and `nmap-common` packages whose SHA-256 matched the kali-rolling package index |
+
+[`nmapreleases.py`](../src/zeroscope/execution/nmapreleases.py) holds the full SHA-256 of the
+executable (on Kali the launcher script and the binary it starts; on Windows `nmap.exe` and its
+DLLs), of the data files (`nmap-service-probes` with all its match rules, `nmap-services`,
+`nmap-protocols`, `nmap-rpc`, `nmap-mac-prefixes`, `nmap-os-db`, `nmap.xsl`, `nse_main.lua`) and of
+every `nselib/*.lua`. **Any other version, build or platform is refused**, a distribution update
+included. `zeroscope doctor` says whether the installation matches.
+
+**Checks, in order.**
+
+1. Without running anything: the executable and data files equal one reviewed build. A modified or
+   missing file, an unexpected `nmap-*`, `nselib/*.lua` or Windows DLL, or an unknown executable
+   refuses the operation.
+2. `nmap --version`, a local query, names the version of that build.
+3. The private directory, named after its content, holds exactly the expected files with the
+   expected SHA-256 and no link. It is never repaired: a difference refuses the run until the user
+   deletes it.
+4. The script check above, then step 3 again before the process starts.
+5. After `-sV`, Nmap's own `Read data files from:` line must name that directory and no other.
+
+A refusal is recorded as a failed `nmap` event with `executed: false`, the reason (expected and
+found SHA-256) and the program hashes, and is shown to the user. Discovery results are kept and
+follow-ups then rely on port numbers.
+
+**Effective configuration in the audit.** Every Nmap event has the command, arguments and program
+hashes. Controlled operations add the build, version, private directory, SHA-256 of each of its
+files (one digest for the libraries; the per-file list is in the audited source snapshot) and which
+probes were removed. `NMAPDIR`, `LUA_*`, `OPENSSL_CONF`, `OPENSSL_MODULES` and `OPENSSL_ENGINES` are
+not passed to Nmap, and removed ones are listed.
+
+**Limits.**
+
+- A hash fixes which bytes are used. It does not mean that every match rule or library was audited,
+  nor that a build is free of defects.
+- TCP discovery (`tcp-full`, `tcp-common`, `tcp-basic`) is unchanged: it uses the installed data
+  files, which are **not** verified. It sends no probe from them; the port names it reports (and the
+  port set of `tcp-common`) come from the installed `nmap-services`.
+- Shared libraries of the operating system, Npcap, the kernel and, on Kali, the `sh` and `id` the
+  launcher finds through `PATH` are not verified.
+- A user who can write to the installation or the workspace can change a file between the last check
+  and Nmap reading it, or edit ZeroScope and its hash lists. This detects change; it does not
+  protect against a compromised machine.
+- Nmap's post-run line covers its tables and probe file, not `nse_main.lua` or the libraries, and
+  `-sU` runs without that report. There the guarantee is the complete directory checked beforehand.
+- The Kali build was checked from its package files on Windows; it has not been run under this
+  control yet.
+- Nothing here is approved or certified by OffSec.
 
 ### Official sources
 

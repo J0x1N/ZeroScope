@@ -1,3 +1,4 @@
+import hashlib
 import os
 import socket
 import subprocess
@@ -28,6 +29,17 @@ FICTIONAL_PROBES = (
 )
 
 
+# Stands in for an installed Nmap; the versions are the ones the process doubles report.
+FICTIONAL_VERSIONS = ("7.95", "7.99", "7.991")
+FICTIONAL_DATA = {
+    "nmap-service-probes": FICTIONAL_PROBES,
+    "nmap-services": "ssh\t22/tcp\t0.5\n",
+    "nmap-protocols": "tcp\t6\n",
+    "nse_main.lua": "-- fictional NSE bootstrap\n",
+    "nselib/stdnse.lua": "-- fictional library\n",
+}
+
+
 @pytest.fixture
 def real_processes(monkeypatch):
     monkeypatch.setattr(subprocess, "Popen", REAL_POPEN)
@@ -50,9 +62,25 @@ def isolate_from_this_machine(monkeypatch, tmp_path_factory):
     """No test depends on files installed here, writes outside tmp or waits for a pause."""
     from zeroscope.execution import health, lock, nmapdata
 
-    probes = tmp_path_factory.mktemp("nmap") / "nmap-service-probes"
-    probes.write_text(FICTIONAL_PROBES, encoding="latin-1")
-    monkeypatch.setattr(nmapdata, "locate", lambda binary=None: probes)
+    install = tmp_path_factory.mktemp("nmap")
+    (install / "nselib").mkdir()
+    for name, content in {"nmap": "fictional program\n", **FICTIONAL_DATA}.items():
+        (install / name).write_bytes(content.encode("latin-1"))
+    sha = {
+        name: hashlib.sha256((install / name).read_bytes()).hexdigest()
+        for name in ("nmap", *FICTIONAL_DATA)
+    }
+    releases = tuple(
+        nmapdata.Release(
+            f"fictional Nmap {version}",
+            version,
+            {"nmap": sha["nmap"]},
+            {name: sha[name] for name in FICTIONAL_DATA},
+        )
+        for version in FICTIONAL_VERSIONS
+    )
+    monkeypatch.setattr(nmapdata, "RELEASES", releases)
+    monkeypatch.setattr(nmapdata, "layout", lambda binary: (install, {"nmap": install / "nmap"}))
     locks = tmp_path_factory.mktemp("locks")
     monkeypatch.setenv("ZEROSCOPE_WORDLIST", "none")
     monkeypatch.setattr(lock, "lock_directory", lambda: locks)
@@ -69,7 +97,9 @@ def detection_output(monkeypatch):
     def collect(path, interactive):
         if path.exists():
             return original(path, interactive)
-        return interactive, b"NSE: Loaded 0 scripts for scanning.\n"
+        (data,) = (path.parents[1] / ".zeroscope" / "nmap-data").iterdir()
+        log = f"NSE: Loaded 0 scripts for scanning.\nRead data files from: {data}\n"
+        return interactive, log.encode()
 
     monkeypatch.setattr(nmap, "_detection_output", collect)
     return original

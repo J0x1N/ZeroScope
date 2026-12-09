@@ -329,7 +329,8 @@ as lines, never with live-updating widgets.
 
 | Module | Role |
 | --- | --- |
-| `execution.nmapdata` | Builds the Nmap data directory: empty script database, probe file reduced to reviewed names |
+| `execution.nmapdata` | Verifies the installed Nmap against the reviewed builds and builds the complete private data directory: empty script database, probe file reduced to reviewed names |
+| `execution.nmapreleases` | SHA-256 of the programs and data files of each reviewed Nmap build |
 | `execution.sensitive` | One list of ports and answering services that get no probe and no query |
 | `execution.metadata` | Fixed pre-authentication exchanges (mail upgrade, RDP, RPC, NetBIOS) and their bounded parsers |
 | `execution.selection` | Chooses queries by what answered, else by port number; the extension point for a new protocol family |

@@ -67,6 +67,8 @@ DATADIR = "<ZeroScope data directory>"  # shown in plans before the workspace ex
 # standard output: with ``-oX -`` Nmap prints nothing else.
 XML_FILE = "<XML evidence file>"
 SCRIPTS_LOADED = re.compile(rb"^NSE: Loaded (\d+) scripts for scanning\.", re.MULTILINE)
+# Beyond runtime.HIJACK_VARIABLES: where Nmap's Lua and OpenSSL would load other code from.
+NMAP_VARIABLES = ("NMAPDIR", "LUA_", "OPENSSL_CONF", "OPENSSL_MODULES", "OPENSSL_ENGINES")
 
 
 @dataclass(frozen=True)
@@ -179,6 +181,60 @@ def executable() -> str | None:
     return shutil.which("nmap")
 
 
+def environment() -> dict[str, str]:
+    return {
+        key: value
+        for key, value in runtime.clean_environment().items()
+        if not key.upper().startswith(NMAP_VARIABLES)
+    }
+
+
+def _guarded(
+    root: Path,
+    operation: str,
+    binary: str,
+    target: str | None,
+    check: Callable,
+):
+    """Run one integrity check; a failure is recorded and nothing is executed for the operation."""
+    try:
+        return check()
+    except ExecutionError as exc:
+        reason = f"Nmap was not started for {operation}: {exc}"
+        try:
+            record_event(
+                root,
+                {
+                    "event_id": uuid.uuid4().hex,
+                    "status": "failed",
+                    "executed": False,
+                    "command": binary,
+                    "tool": "nmap",
+                    "operation": operation,
+                    "target": target,
+                    "workspace": str(root),
+                    "started_at": datetime.now(UTC).isoformat(),
+                    "error": reason,
+                    "nmap_programs": nmapdata.program_hashes(binary),
+                    **runtime.identify(binary),
+                },
+                source_snapshot(),
+            )
+        except Exception as audit_error:
+            raise ExecutionError(
+                f"{reason} The refusal could not be recorded: {audit_error}"
+            ) from exc
+        raise nmapdata.IntegrityError(reason) from exc
+
+
+def _check_installation(root: Path, operation: str, binary: str, target: str) -> str:
+    """Files first, without executing anything; then the version Nmap reports for itself."""
+    installation = _guarded(root, operation, binary, target, lambda: nmapdata.verify(binary))
+    line = detected_version(run_operation(root, "version"))
+    _guarded(root, operation, binary, target, lambda: installation.check_version(line))
+    return line
+
+
 def run_operation(
     root: Path,
     operation: str,
@@ -201,7 +257,13 @@ def run_operation(
         arguments = ("--version",)
         timeout = 10
     elif operation == SCRIPT_CHECK and target is None:
-        data = nmapdata.prepare(root, binary)
+        data = _guarded(
+            root,
+            operation,
+            binary,
+            None,
+            lambda: nmapdata.prepare(root, binary, tool_version),
+        )
         arguments = ("--datadir", str(data.path), "--script-help", "version")
         timeout = 30
     elif (
@@ -212,8 +274,16 @@ def run_operation(
         # Validate the request before anything is prepared or started.
         plan(target, operation, ports=ports, limits=limits)
         if operation in CONTROLLED:
+            tool_version = _check_installation(root, operation, binary, target)
             _check_no_scripts(root, tool_version)
-            data = nmapdata.prepare(root, binary)
+            # Verified again: this is the last look before the process is created.
+            data = _guarded(
+                root,
+                operation,
+                binary,
+                target,
+                lambda: nmapdata.prepare(root, binary, tool_version),
+            )
         arguments = plan(
             target,
             operation,
@@ -230,6 +300,8 @@ def run_operation(
     xml_path = root / "evidence" / f"nmap-{event_id}-result.xml"
     arguments = tuple(str(xml_path) if item == XML_FILE else item for item in arguments)
     command = [binary, *arguments]
+    env = environment()
+    removed = sorted(key for key in os.environ if key.upper().startswith(NMAP_VARIABLES))
     start = datetime.now(UTC).isoformat()
     try:
         record_event(
@@ -248,6 +320,8 @@ def run_operation(
                 "timeout_seconds": timeout,
                 "authorization": None if local else "explicit-command",
                 **({"nmap_data": data.summary()} if data else {}),
+                **({"environment_removed": removed} if removed else {}),
+                "nmap_programs": nmapdata.program_hashes(binary),
                 **runtime.identify(binary),
             },
             source_snapshot(),
@@ -269,7 +343,7 @@ def run_operation(
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                env=runtime.clean_environment(),
+                env=env,
             )
         )
         if progress is not None:
@@ -324,6 +398,12 @@ def run_operation(
                     "Nmap did not confirm that it loaded no NSE script, so this identification "
                     "was not accepted. Check the Nmap installation before using -sV again."
                 )
+            elif not nmapdata.read_only_from(log, data.path):
+                status = "failed"
+                failure = (
+                    "Nmap did not confirm that it read its data files only from ZeroScope's data "
+                    f"directory {data.path}, so this identification was not accepted."
+                )
     interpretation = None
     if operation == SCRIPT_CHECK and failure is None:
         interpretation, failure = _read_script_check(code, stdout, stderr)
@@ -332,11 +412,11 @@ def run_operation(
     outputs.insert(0, ("stdout", stdout))
     files = []
     try:
-        for label, data in outputs:
+        for label, content in outputs:
             path = root / "evidence" / f"nmap-{event_id}-{label}.bin"
             with path.open("xb") as stream:
-                stream.write(data)
-            files.append({"type": label, "path": str(path), "sha256": digest(data)})
+                stream.write(content)
+            files.append({"type": label, "path": str(path), "sha256": digest(content)})
         record_event(
             root,
             {

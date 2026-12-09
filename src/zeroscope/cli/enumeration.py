@@ -29,7 +29,7 @@ from zeroscope.cli.session import (
 )
 from zeroscope.core.workspace import MARKER, default_workspace, init_workspace
 from zeroscope.execution import budget as budgets
-from zeroscope.execution import health, probes, protocols, selection
+from zeroscope.execution import health, nmapdata, probes, protocols, selection
 from zeroscope.execution import nmap as nmap_execution
 from zeroscope.execution import tls as tls_execution
 from zeroscope.execution import web as web_execution
@@ -1505,6 +1505,10 @@ def doctor(workspace: SelectedWorkspace = None) -> None:
         error_console.print("Nmap is not available on PATH.")
         raise typer.Exit(code=1)
     console.print(Text.assemble(("Nmap executable: ", "bold"), safe(binary)))
+    try:
+        say(f"Nmap files: reviewed ({nmapdata.verify(binary).release.name})")
+    except ERRORS as exc:
+        warn(f"Nmap files: {exc} Version detection and UDP scanning will not run.")
     root = None
     try:
         if workspace is not None or (Path.cwd() / MARKER).is_file():

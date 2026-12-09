@@ -86,7 +86,7 @@ def test_a_tentative_name_is_never_counted_as_identified(tmp_path):
     assert "http? (tentative)" in shown and "Not identified (1 open)" in shown
 
 
-def detect(root, monkeypatch, log, xml=None):
+def detect(root, monkeypatch, log, xml=None, report=None):
     """Run service detection with a double that writes the XML file and prints ``log``."""
     xml = xml or scan_xml(SAME)
 
@@ -97,7 +97,8 @@ def detect(root, monkeypatch, log, xml=None):
         if "-sV" in arguments:
             assert "-v" in arguments
             Path(arguments[arguments.index("-oX") + 1]).write_bytes(xml)
-            return log, b""
+            used = arguments[arguments.index("--datadir") + 1]
+            return log + (report or "Read data files from: {}\r\n").format(used).encode(), b""
         return None
 
     fake_tools(monkeypatch, xml, behaviour=behaviour)
@@ -117,11 +118,14 @@ def test_detection_is_accepted_only_when_nmap_says_it_loaded_no_script(tmp_path,
     result = detect(root, monkeypatch, log)
     assert result.stdout == scan_xml(SAME)
     files = {item["type"]: Path(item["path"]) for item in result.files}
-    assert files["log"].read_bytes() == log and files["stdout"].read_bytes() == result.stdout
+    assert (
+        files["log"].read_bytes().startswith(log) and files["stdout"].read_bytes() == result.stdout
+    )
     assert not list((root / "evidence").glob("*-result.xml"))
     (event,) = [e for e in read_events(root) if e.get("operation") == "service-detection"]
     data = event["nmap_data"]
-    written = root / ".zeroscope" / "nmap-data"
+    written = Path(data["datadir"])
+    assert written.parent == root / ".zeroscope" / "nmap-data"
     assert (
         data["probes_sha256"]
         == hashlib.sha256((written / "nmap-service-probes").read_bytes()).hexdigest()

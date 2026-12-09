@@ -259,8 +259,9 @@ turn it off with `--no-service-detection`.
 **No NSE script runs and only reviewed probes are sent.** By default `-sV` also starts the NSE
 scripts of Nmap's `version` category, some of them on any open port, and Nmap has no switch for
 that. ZeroScope therefore runs Nmap with its own data directory (`--datadir`), built in the
-workspace from your installation's files: an empty script database and a copy of
-`nmap-service-probes` that keeps only 40 TCP probes from a fixed list. Before each run it asks
+workspace from your installation's files: an empty script database, a copy of
+`nmap-service-probes` that keeps only 40 TCP probes from a fixed list, and the other data files the
+run reads. Before each run it asks
 Nmap, without sending anything, which version scripts that directory offers; if any, identification
 does not start. The probes left out include those that ask a server to do something (DistCCD asks
 it to compile, LPD lists print jobs, ADB and TeamTalk log in). The trade-off: a service that only
@@ -268,6 +269,13 @@ a removed probe or a script would recognise stays unidentified, and the overview
 [OSCP+ review](docs/OSCP_COMPLIANCE.md#nmap-version-detection-review). At most 200 ports are
 queried. Names marked `probed` are what Nmap concluded from the answers, not proof; the product it
 guesses can be wrong (in the lab, dnsmasq was reported as NSD).
+
+**Only reviewed Nmap builds.** Version detection and UDP scanning run only when the executable and
+data files match, by SHA-256, Nmap 7.94 (Windows installer from nmap.org) or 7.991+dfsg-1kali1
+(Kali amd64). Otherwise ZeroScope does not start them and says which file differs; TCP discovery
+still runs. `zeroscope doctor` shows the result, and `python scripts/nmap_manifest.py` prints the
+hashes of your installation for review. A Nmap update needs a reviewed entry before it is used. See
+the [integrity review](docs/OSCP_COMPLIANCE.md#nmap-integrity-and-reproducibility-review).
 
 New imports retain Nmap XML's `service` method (`table` or `probed`) and confidence when present.
 Views and reports describe `probed` as a claim reported by the XML, not an independent

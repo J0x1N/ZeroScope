@@ -5,8 +5,13 @@ and some probes of ``nmap-service-probes`` do more than identify: they ask a ser
 print or open a session, or present a default community string. ``--datadir`` is the documented
 way to replace data files, so ZeroScope builds a private directory with
 
-* ``scripts/script.db`` listing no script, and
-* a copy of the installed ``nmap-service-probes`` reduced to the reviewed probes below.
+* ``scripts/script.db`` listing no script,
+* a copy of the installed ``nmap-service-probes`` reduced to the reviewed probes below, and
+* a copy of every other data file those runs can read (service tables, ``nse_main.lua`` and the
+  NSE libraries), because Nmap silently takes a file that is missing there from the system.
+
+Nothing is used unless the executable and every one of those files has the SHA-256 recorded for a
+reviewed build (``execution.nmapreleases``), and the private directory holds exactly those files.
 
 Nothing is written or modified by ZeroScope inside a probe: this only removes. Probes that a later
 Nmap adds, or whose payload it changes (PAYLOADS), are left out until they are reviewed.
@@ -16,14 +21,34 @@ copy decides what a UDP scan sends.
 
 import hashlib
 import os
+import re
 import shutil
-from dataclasses import dataclass
+import uuid
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 
+from zeroscope.execution.nmapreleases import RELEASES, Release
 from zeroscope.execution.runtime import ExecutionError
 
 PROBES_FILE = "nmap-service-probes"
-MAX_PROBES_BYTES = 20 * 1024 * 1024
+SCRIPT_DB_FILE = "scripts/script.db"
+# Data files at the top of Nmap's data directory; any other ``nmap-*`` file there is unexpected.
+DATA_FILES = (
+    "nmap-mac-prefixes",
+    "nmap-os-db",
+    "nmap-protocols",
+    "nmap-rpc",
+    PROBES_FILE,
+    "nmap-services",
+    "nmap.xsl",
+    "nse_main.lua",
+)
+LIBRARY_DIR = "nselib"  # only its ``*.lua`` modules: its data files are read by scripts alone
+MAX_FILE_BYTES = 20 * 1024 * 1024
+SHOWN_PROBLEMS = 5
+# What Nmap prints with -v about the tables and probes it loaded (output.cc, printdatafilepaths).
+DATA_REPORT = re.compile(rb"^Read (data files from: |from )([^\r\n]*)", re.MULTILINE)
 # Connection greeting, protocol negotiation, or a version/status/capability request.
 TCP_PROBES = frozenset(
     """NULL GenericLines GetRequest HTTPOptions RTSPRequest RPCCheck DNSVersionBindReqTCP
@@ -108,6 +133,35 @@ PAYLOADS = {
 SCRIPT_DB = "-- ZeroScope: no NSE script is available to this Nmap run.\n"
 
 
+class IntegrityError(ExecutionError):
+    """Nmap, or a file it would read, is not exactly what was reviewed."""
+
+
+@dataclass(frozen=True)
+class Installation:
+    """An installed Nmap whose executable and data files match at least one reviewed release."""
+
+    releases: tuple[Release, ...]
+    data_root: Path
+
+    @property
+    def release(self) -> Release:
+        return self.releases[0]
+
+    def check_version(self, line: str) -> Release:
+        """The reviewed release that Nmap's own version line names."""
+        found = re.match(r"Nmap version (\S+)", line)
+        reported = found.group(1) if found else None
+        for release in self.releases:
+            if release.version == reported:
+                return release
+        expected = " or ".join(sorted({release.version for release in self.releases}))
+        raise IntegrityError(
+            f"Nmap reports {line.strip()!r}, but its files are the reviewed ones of version "
+            f"{expected}."
+        )
+
+
 @dataclass(frozen=True)
 class DataDirectory:
     path: Path
@@ -117,6 +171,10 @@ class DataDirectory:
     removed: tuple[str, ...]
     probes_sha256: str = ""
     script_db_sha256: str = ""
+    release: str = ""
+    version: str = ""
+    programs: Mapping[str, str] = field(default_factory=dict)
+    files: Mapping[str, str] = field(default_factory=dict)
 
     @property
     def changed(self) -> tuple[str, ...]:
@@ -124,8 +182,15 @@ class DataDirectory:
         return tuple(name for name in self.removed if name in PAYLOADS)
 
     def summary(self) -> dict:
+        library = {n: h for n, h in self.files.items() if n.startswith(f"{LIBRARY_DIR}/")}
         return {
             "datadir": str(self.path),
+            "reviewed_release": self.release,
+            "reviewed_version": self.version,
+            "programs": dict(self.programs),
+            "files": {n: h for n, h in self.files.items() if n not in library},
+            "library_files": len(library),
+            "library_sha256": tree_digest(library),
             "probes_source": self.source,
             "probes_source_sha256": self.source_sha256,
             "probes_kept": len(self.kept),
@@ -137,23 +202,105 @@ class DataDirectory:
         }
 
 
-def locate(binary: str | None = None) -> Path:
-    """The installed probes file that belongs to the Nmap on PATH."""
-    binary = binary or shutil.which("nmap")
-    candidates = []
-    if os.environ.get("NMAPDIR"):
-        candidates.append(Path(os.environ["NMAPDIR"]))
-    if binary:
-        folder = Path(binary).resolve().parent
-        candidates += [folder, folder.parent / "share" / "nmap"]
-    candidates += [Path("/usr/share/nmap"), Path("/usr/local/share/nmap")]
-    for folder in candidates:
-        path = folder / PROBES_FILE
-        if path.is_file():
-            return path
-    raise ExecutionError(
-        f"{PROBES_FILE} was not found next to Nmap; version detection and UDP scanning need it."
-    )
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def tree_digest(files: Mapping[str, str]) -> str:
+    """One SHA-256 for a set of files, over their sorted ``sha256sum`` lines."""
+    return _sha256("".join(f"{files[name]}  {name}\n" for name in sorted(files)).encode())
+
+
+def _read(path: Path) -> bytes:
+    try:
+        with path.open("rb") as stream:
+            data = stream.read(MAX_FILE_BYTES + 1)
+    except OSError as exc:
+        raise IntegrityError(f"Cannot read {path}: {exc}") from exc
+    if len(data) > MAX_FILE_BYTES:
+        raise IntegrityError(f"{path} is larger than {MAX_FILE_BYTES} bytes.")
+    return data
+
+
+def _differences(expected: Mapping[str, str], found: Mapping[str, str]) -> list[str]:
+    problems = [f"missing file {name}" for name in sorted(set(expected) - set(found))]
+    problems += [
+        f"modified file {name} (reviewed SHA-256 {expected[name]}, found {found[name]})"
+        for name in sorted(set(expected) & set(found))
+        if expected[name] != found[name]
+    ]
+    return problems + [f"unexpected file {name}" for name in sorted(set(found) - set(expected))]
+
+
+def _listed(problems: list[str]) -> str:
+    more = len(problems) - SHOWN_PROBLEMS
+    return "; ".join(problems[:SHOWN_PROBLEMS]) + (f"; and {more} more" if more > 0 else "")
+
+
+def layout(binary: str) -> tuple[Path, dict[str, Path]]:
+    """(data directory, program files) of one installation; the program that is run comes first.
+
+    Only the directory that belongs to this executable is considered: neither ``NMAPDIR`` nor the
+    usual system paths can point ZeroScope at other files.
+    """
+    real = Path(os.path.realpath(binary))
+    folder = real.parent
+    programs = {real.name: real}
+    if (folder / PROBES_FILE).is_file():  # Windows installer: everything in one directory
+        programs.update({path.name: path for path in sorted(folder.glob("*.dll"))})
+        return folder, programs
+    compiled = folder.parent / "lib" / "nmap" / "nmap"
+    if compiled.is_file():  # Debian and Kali: ``bin/nmap`` is a launcher script for this one
+        programs["../lib/nmap/nmap"] = compiled
+    return folder.parent / "share" / "nmap", programs
+
+
+def program_hashes(binary: str) -> dict[str, str]:
+    """SHA-256 of every program file of an installation; unreadable ones are left out."""
+    found = {}
+    for name, path in layout(binary)[1].items():
+        try:
+            found[name] = _sha256(_read(path))
+        except IntegrityError:
+            continue
+    return found
+
+
+def inventory(binary: str) -> tuple[Path, dict[str, str], dict[str, str]]:
+    """(data directory, program hashes, data file hashes) as installed now."""
+    data_root, paths = layout(binary)
+    programs = {name: _sha256(_read(path)) for name, path in paths.items()}
+    names = {name for name in DATA_FILES if (data_root / name).is_file()}
+    names |= {path.name for path in data_root.glob("nmap-*") if path.is_file()}
+    names |= {f"{LIBRARY_DIR}/{path.name}" for path in (data_root / LIBRARY_DIR).glob("*.lua")}
+    return data_root, programs, {n: _sha256(_read(data_root / n)) for n in sorted(names)}
+
+
+def verify(binary: str | None) -> Installation:
+    """Compare the installed Nmap with the reviewed releases. Nothing is executed."""
+    if not binary:
+        raise IntegrityError("Nmap is not available on PATH.")
+    data_root, programs, data = inventory(binary)
+    main = next(iter(programs))
+    candidates = [r for r in RELEASES if r.programs.get(main) == programs[main]]
+    reviewed = ", ".join(release.name for release in RELEASES)
+    if not candidates:
+        raise IntegrityError(
+            f"{binary} is not a reviewed Nmap build (SHA-256 {programs[main]}). "
+            f"Reviewed: {reviewed}."
+        )
+    results = [
+        (release, _differences(release.programs, programs) + _differences(release.data, data))
+        for release in candidates
+    ]
+    matching = tuple(release for release, problems in results if not problems)
+    if not matching:
+        release, problems = min(results, key=lambda item: len(item[1]))
+        raise IntegrityError(
+            f"The installation at {data_root} does not match the reviewed {release.name}: "
+            f"{_listed(problems)}."
+        )
+    return Installation(matching, data_root)
 
 
 def reduce(text: str) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
@@ -194,28 +341,106 @@ def reduce(text: str) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
     return "\n".join(output) + "\n", tuple(kept), tuple(removed)
 
 
-def prepare(root: Path, binary: str | None = None) -> DataDirectory:
-    """Write the private data directory for one workspace, replacing any earlier content."""
-    source = locate(binary)
+def _check_location(root: Path, directory: Path) -> None:
+    """No link may lead the data directory, or the way to it, somewhere else."""
+    for path in (root / ".zeroscope", directory.parent, directory):
+        if os.path.lexists(path) and (not path.is_dir() or path.resolve() != path):
+            raise IntegrityError(f"Unexpected Nmap data directory: {path} is not a plain folder.")
+
+
+def check_directory(directory: Path, expected: Mapping[str, str]) -> None:
+    """The private directory holds exactly the expected files, unchanged."""
+    found = {}
+    for folder, folders, files in os.walk(directory):
+        for name in (*folders, *files):
+            path = Path(folder) / name
+            if path.resolve() != path:
+                raise IntegrityError(f"Unexpected Nmap data directory: {path} is a link.")
+        for name in files:
+            path = Path(folder) / name
+            found[path.relative_to(directory).as_posix()] = _sha256(_read(path))
+    problems = _differences(expected, found)
+    if problems:
+        raise IntegrityError(
+            f"ZeroScope's Nmap data directory {directory} is not what was prepared: "
+            f"{_listed(problems)}. Review it, then delete it to have it rebuilt."
+        )
+
+
+def _create(directory: Path, contents: Mapping[str, bytes]) -> None:
+    """Write the whole directory aside and rename it, so it never exists half written."""
+    stage = directory.parent / f".new-{uuid.uuid4().hex[:8]}"
     try:
-        with source.open("rb") as stream:
-            raw = stream.read(MAX_PROBES_BYTES + 1)
-        if len(raw) > MAX_PROBES_BYTES:
-            raise ExecutionError(f"{source} is larger than {MAX_PROBES_BYTES} bytes.")
-        text, kept, removed = reduce(raw.decode("latin-1").replace("\r\n", "\n"))
-        directory = Path(root).resolve() / ".zeroscope" / "nmap-data"
-        (directory / "scripts").mkdir(parents=True, exist_ok=True)
-        database, probes = SCRIPT_DB.encode(), text.encode("latin-1")
-        (directory / "scripts" / "script.db").write_bytes(database)
-        (directory / PROBES_FILE).write_bytes(probes)
+        for name, data in contents.items():
+            path = stage / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        os.rename(stage, directory)
+    finally:
+        if stage.exists():
+            shutil.rmtree(stage, ignore_errors=True)
+
+
+def prepare(
+    root: Path, binary: str | None = None, version_line: str | None = None
+) -> DataDirectory:
+    """Verify the installation and return the private data directory, creating it if absent.
+
+    The directory is named after its content, so a reviewed update gets a new one. An existing
+    directory is never repaired: any difference refuses the run.
+    """
+    binary = binary or shutil.which("nmap")
+    installation = verify(binary)
+    release = installation.check_version(version_line) if version_line else installation.release
+    contents = {}
+    for name, expected in release.data.items():
+        contents[name] = _read(installation.data_root / name)
+        if _sha256(contents[name]) != expected:
+            raise IntegrityError(f"{installation.data_root / name} changed while it was read.")
+    source = contents[PROBES_FILE]
+    text, kept, removed = reduce(source.decode("latin-1").replace("\r\n", "\n"))
+    contents[PROBES_FILE] = text.encode("latin-1")
+    contents[SCRIPT_DB_FILE] = SCRIPT_DB.encode()
+    files = {name: _sha256(contents[name]) for name in sorted(contents)}
+    base = Path(root).resolve()
+    directory = base / ".zeroscope" / "nmap-data" / tree_digest(files)[:16]
+    try:
+        _check_location(base, directory)
+        if not os.path.lexists(directory):
+            directory.parent.mkdir(parents=True, exist_ok=True)
+            _create(directory, contents)
+        check_directory(directory, files)
     except OSError as exc:
-        raise ExecutionError(f"Cannot prepare the Nmap data directory: {exc}") from exc
+        raise IntegrityError(f"Cannot prepare the Nmap data directory: {exc}") from exc
     return DataDirectory(
         directory,
-        str(source),
-        hashlib.sha256(raw).hexdigest(),
+        str(installation.data_root / PROBES_FILE),
+        _sha256(source),
         kept,
         removed,
-        hashlib.sha256(probes).hexdigest(),
-        hashlib.sha256(database).hexdigest(),
+        files[PROBES_FILE],
+        files[SCRIPT_DB_FILE],
+        release.name,
+        release.version,
+        dict(release.programs),
+        files,
+    )
+
+
+def _same_folder(reported: bytes, directory: Path) -> bool:
+    expected = os.path.normcase(os.path.normpath(directory))
+    for encoding in ("utf-8", "mbcs") if os.name == "nt" else ("utf-8",):
+        text = reported.decode(encoding, errors="surrogateescape")
+        if os.path.normcase(os.path.normpath(text)) == expected:
+            return True
+    return False
+
+
+def read_only_from(report: bytes, directory: Path) -> bool:
+    """Nmap's own ``-v`` report names this directory, and no other, for its data files."""
+    lines = DATA_REPORT.findall(report)
+    return (
+        len(lines) == 1
+        and lines[0][0] == b"data files from: "
+        and _same_folder(lines[0][1], directory)
     )
