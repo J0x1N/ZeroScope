@@ -483,3 +483,42 @@ Not verified: Microsoft Windows or Active Directory, WinRM against any server, `
 FTP server, latency, packet loss, a VPN or any remote target, a wheel build of these changes, the
 test suite on Linux, and `pip-audit`.
 
+
+## Audit reconciliation and integrity (9 December 2026)
+
+`zeroscope audit check -w WORKSPACE` checks the current local record and returns a nonzero exit
+when discrepancies or unverifiable omissions are found. It reports malformed JSONL lines with
+line numbers and byte hashes; SQLite integrity and foreign-key errors; missing import references;
+import evidence and recorded import hash mismatches; missing or changed source snapshots; and
+missing or changed generated files directly in the workspace evidence directory. Evidence
+intentionally omitted by the retention policy is explicitly unverifiable. Recorded generated file
+paths elsewhere are reported as unverified, not read by this check. Source and file hashes compare against
+values stored locally, not an independent authority.
+
+An import needs an explicit `import_id` or `import_ids` link; an inventory of all imports attached
+to an unrelated command does not prove that the import was audited. A start without a terminal
+record is `unfinished-operation`: it may be interrupted, still running, or its completion write may
+have failed. Explicitly recorded completed, failed and interrupted outcomes retain their own
+status. `audit reconcile` appends a separate `pending-reconciliation` observation for each
+unlinked import and unfinished operation, without rewriting the original records or inventing a
+result. The historical gap remains a discrepancy after this observation. Repeating reconciliation
+is idempotent for each observed gap, including after a partial write failure. A later actual
+completion or import link is respected. Reconciliation is serialized with other reconciliation
+runs, but not with ordinary operations: use it on a quiescent workspace for a stable view. Even
+then a missing finish cannot prove what happened. Audit inspection and reconciliation themselves
+are not recorded as command executions; reconciliation observations are recorded explicitly.
+
+The audit listing shows the check's status. Archives include `audit/integrity.json` with the status
+and counts, including in the redacted variant. A clean result means only that these checks found
+no discrepancies at that instant; it does not certify complete auditing. Export can still fail on
+invalid evidence or snapshots, and a successful export is not proof of completeness. The check is
+not a transaction spanning SQLite and JSONL, so concurrent writes can produce transient results.
+
+The log and database are writable local files, not immutable or cryptographically authenticated.
+Truncation causing malformed JSON, broken references and changes to bytes without corresponding
+hash updates can be detected; deletion of whole valid records or the entire log/database, coordinated
+changes to evidence and all local hashes, valid-looking forged events, reordered records, and
+changes to both code and checks cannot reliably be detected. There is no trusted external anchor,
+signature, secure clock or guarantee against a compromised host. Keep independent protected backups
+and compare against externally retained checksums when stronger assurance is required. Recovery
+cannot reconstruct missing commands, output, or the outcome of an interrupted execution.

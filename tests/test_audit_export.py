@@ -138,7 +138,7 @@ def test_invalid_cli_and_failure_are_recorded(tmp_path):
         result = runner.invoke(app, args)
         assert result.exit_code == 2
         event = read_events(root)[-1]
-        assert event["status"] == "completed"
+        assert event["status"] == "failed"
         assert event["return_code"] == result.exit_code
         assert event["stderr"] == result.stderr
 

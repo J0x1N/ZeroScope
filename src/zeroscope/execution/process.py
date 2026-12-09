@@ -252,7 +252,7 @@ def store(
                 "import_status": status,
             },
         )
-    except OSError as exc:
+    except Exception as exc:
         raise ExecutionError(
             f"Import #{identifier} was saved, but its audit record failed: {exc}"
         ) from exc

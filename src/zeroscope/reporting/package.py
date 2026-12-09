@@ -8,6 +8,7 @@ from pathlib import Path
 
 from zeroscope.core.observations import ImportDataError
 from zeroscope.reporting.audit import digest, fingerprint, read_events
+from zeroscope.reporting.reconciliation import inspect as inspect_audit
 from zeroscope.reporting.reports import redact, report
 from zeroscope.storage.database import evidence_state
 from zeroscope.storage.views import read_view
@@ -20,6 +21,7 @@ EXTERNAL_TOOLS = frozenset(
 def export_package(root: Path, output: Path, private: bool = False) -> None:
     view = read_view(root)
     events = read_events(root)
+    check = inspect_audit(root)
     files: dict[str, bytes] = {}
 
     def add(name: str, content: str) -> None:
@@ -66,6 +68,21 @@ def export_package(root: Path, output: Path, private: bool = False) -> None:
                     raise ImportDataError("External tool evidence failed integrity verification.")
                 files[f"evidence/external/{path.name}"] = data
     add("evidence/manifest.json", json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    add(
+        "audit/integrity.json",
+        json.dumps(
+            {
+                "status": check["status"],
+                "issue_counts": {
+                    kind: sum(item["kind"] == kind for item in check["issues"])
+                    for kind in sorted({item["kind"] for item in check["issues"]})
+                },
+            },
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n",
+    )
     if private:
         exported_events = events
     else:

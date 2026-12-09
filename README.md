@@ -814,3 +814,11 @@ The supplied `.gitignore` is a safeguard, not a guarantee: review all changes be
 - [Roadmap](docs/ROADMAP.md)
 - [OSCP+ compliance](docs/OSCP_COMPLIANCE.md)
 - [Development guide](docs/DEVELOPMENT.md)
+
+Audit gaps and integrity can be inspected with `zeroscope audit check -w WORKSPACE`.
+`zeroscope audit reconcile -w WORKSPACE` appends observations of missing import links and starts
+without finishes; it cannot reconstruct lost events or decide whether an operation is still
+running. Run reconciliation when the workspace is quiescent. Detected gaps remain visible, and
+both commands return a nonzero exit status while discrepancies remain. See the
+[security audit](docs/SECURITY_AUDIT.md#audit-reconciliation-and-integrity-9-december-2026) for
+the checks and their limitations; locally stored hashes and logs are not an immutability guarantee.

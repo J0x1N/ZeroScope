@@ -100,7 +100,10 @@ def _append(path: Path, line: bytes) -> None:
                             line = b"\n" + line
                 view = memoryview(line)
                 while view:
-                    view = view[os.write(descriptor, view) :]
+                    written = os.write(descriptor, view)
+                    if written <= 0:
+                        raise OSError("Audit write made no progress")
+                    view = view[written:]
                 os.fsync(descriptor)
             finally:
                 os.close(descriptor)
@@ -108,8 +111,8 @@ def _append(path: Path, line: bytes) -> None:
             filelock.release(guard)
 
 
-def read_events(root: Path) -> list[dict]:
-    """Return the recorded events; damaged lines are reported as events, never dropped silently.
+def read_records(root: Path) -> list[dict]:
+    """Return individual records; damaged lines are reported, never dropped silently.
 
     Only a line feed ends a record: str.splitlines() would also split on U+2028, U+0085 and
     similar characters that tool output may legitimately contain.
@@ -118,7 +121,6 @@ def read_events(root: Path) -> list[dict]:
     if not path.exists():
         return []
     events = []
-    pending = {}
     for number, raw in enumerate(path.read_bytes().split(b"\n"), 1):
         if not raw.strip():
             continue
@@ -136,12 +138,21 @@ def read_events(root: Path) -> list[dict]:
                 }
             )
             continue
+        events.append(event)
+    return events
+
+
+def read_events(root: Path) -> list[dict]:
+    """Combine records for each operation for display, keeping malformed lines visible."""
+    events = []
+    pending = {}
+    for event in read_records(root):
         event_id = event.get("event_id")
-        if event_id and event_id in pending:
+        if isinstance(event_id, str) and event_id and event_id in pending:
             pending[event_id].update(event)
         else:
             events.append(event)
-            if event_id:
+            if isinstance(event_id, str) and event_id:
                 pending[event_id] = event
     return events
 
@@ -304,7 +315,7 @@ class AuditedGroup(TyperGroup):
     def main(self, args=None, **kwargs):
         global _ACTIVE
         args = list(sys.argv[1:] if args is None else args)
-        if args and args[0] == "audit" and "export" in args:
+        if args and args[0] == "audit":
             return super().main(args=args, **kwargs)
         workspace = _option(args, "--workspace", "-w")
         if (
@@ -348,6 +359,8 @@ class AuditedGroup(TyperGroup):
                 or "Aborted!" in "".join(stderr.parts)
             ):
                 status = "interrupted"
+            elif exit_code:
+                status = "failed"
             raise
         finally:
             _ACTIVE = previous

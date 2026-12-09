@@ -24,6 +24,8 @@ from zeroscope.overview.correlate import identification, port_facts
 from zeroscope.parsers import captures, curl, gobuster, nmap
 from zeroscope.reporting.audit import AuditedGroup, link_command_import, read_events
 from zeroscope.reporting.package import export_package
+from zeroscope.reporting.reconciliation import inspect as inspect_audit
+from zeroscope.reporting.reconciliation import reconcile as reconcile_audit
 from zeroscope.reporting.reports import export_obsidian, report, write_managed
 from zeroscope.storage.database import (
     body_inventory,
@@ -153,9 +155,12 @@ def audit_command(ctx: typer.Context, workspace: WorkspaceOption = Path(".")) ->
     if ctx.invoked_subcommand:
         return
     try:
-        events = read_events(workspace_root(workspace))
-    except (WorkspaceError, OSError, ValueError) as exc:
+        root = workspace_root(workspace)
+        events = read_events(root)
+        check = inspect_audit(root)
+    except (WorkspaceError, ImportDataError, OSError, ValueError) as exc:
         _show_error(exc)
+    console.print(f"Audit: {check['status']} ({len(check['issues'])} issues)")
     console.print(f"Recorded operations: {len(events)}")
     for event in events:
         console.print(
@@ -166,6 +171,36 @@ def audit_command(ctx: typer.Context, workspace: WorkspaceOption = Path(".")) ->
                 )
             )
         )
+
+
+def _show_audit_check(result: dict) -> None:
+    console.print(f"Audit: {result['status']}")
+    for issue in result["issues"]:
+        console.print(Text(safe(json.dumps(issue, ensure_ascii=False, sort_keys=True))))
+
+
+@audit_app.command("check")
+def audit_check(workspace: WorkspaceOption = Path(".")) -> None:
+    """Check local evidence, references and audit gaps without changing them."""
+    try:
+        result = inspect_audit(workspace_root(workspace))
+    except (WorkspaceError, ImportDataError, OSError, ValueError) as exc:
+        _show_error(exc)
+    _show_audit_check(result)
+    if result["issues"]:
+        raise typer.Exit(code=1)
+
+
+@audit_app.command("reconcile")
+def audit_reconcile(workspace: WorkspaceOption = Path(".")) -> None:
+    """Record observed gaps without changing original records or guessing outcomes."""
+    try:
+        result = reconcile_audit(workspace_root(workspace))
+    except (WorkspaceError, ImportDataError, OSError, ValueError) as exc:
+        _show_error(exc)
+    _show_audit_check(result)
+    if result["issues"]:
+        raise typer.Exit(code=1)
 
 
 @audit_app.command("export")

@@ -486,3 +486,19 @@ approval of ZeroScope. No clarification about AI-assisted development is inferre
 **Read the current official pages and exam instructions yourself** before relying on any
 operation or default; they may change. Review future features separately and seek clarification
 from OffSec where needed.
+
+### Audit reconciliation review (9 December 2026)
+
+The audit check and append-only reconciliation operate on existing local workspace records only;
+they add no network operation, exploitation, credential attack, vulnerability automation or AI.
+They identify observable gaps and integrity errors without claiming to reconstruct missing events.
+A start without a finish might still be running; a recovery observation records uncertainty rather
+than inventing an outcome. See [the security audit](SECURITY_AUDIT.md#audit-reconciliation-and-integrity-9-december-2026)
+for verification scope, concurrency and tampering limitations. An audit export reports detected
+discrepancies and is not proof of complete documentation.
+
+The [official OSCP+ exam guide](https://help.offsec.com/hc/en-us/articles/360040165632-OSCP-Exam-Guide)
+was consulted again on 9 December 2026. Its exam restrictions prohibit automated exploitation,
+mass vulnerability scanners and AI chatbots, among other items, and limit Metasploit/Meterpreter.
+The candidate must check the current guide and exam instructions; ZeroScope is not approved or
+certified by OffSec, and this local change does not establish exam compliance.
