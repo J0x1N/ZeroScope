@@ -20,7 +20,7 @@ from zeroscope.core.workspace import WorkspaceError, init_workspace, inspect_wor
 from zeroscope.execution import protocols
 from zeroscope.findings.engine import analyze as analyze_findings
 from zeroscope.findings.engine import evidence_metadata, read_findings, review
-from zeroscope.overview.correlate import identification, port_facts
+from zeroscope.overview.correlate import identification, port_facts, source_description
 from zeroscope.parsers import captures, curl, gobuster, nmap
 from zeroscope.reporting.audit import AuditedGroup, link_command_import, read_events
 from zeroscope.reporting.package import export_package
@@ -462,7 +462,7 @@ def _with_identification(root: Path, rows: list[tuple]) -> list[tuple]:
         fact = facts.get((row[0].split(", ")[0], protocol, int(number)))
         known = row[3]
         if fact and (fact.tentative or (fact.confirmed and fact.source != "Nmap probe")):
-            known = f"{known}\nnow: {identification(fact)} ({fact.source})".strip()
+            known = f"{known}\nnow: {identification(fact)} ({source_description(fact)})".strip()
         result.append((*row[:3], known, *row[4:]))
     return result
 

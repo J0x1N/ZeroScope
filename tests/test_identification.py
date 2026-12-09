@@ -196,3 +196,20 @@ def test_the_script_check_passes_only_when_nmap_finds_nothing(
     assert event["return_code"] == code
     assert event["status"] == ("completed" if passes else "failed")
     assert ("expected answer" in event.get("interpretation", "")) is passes
+
+
+def test_lab_evaluator_keeps_recorded_partial_http_tentative(tmp_path):
+    from scripts.lab.advanced_evaluate import compare
+
+    root = tmp_path / "w"
+    assert invoke(["init", str(root)]).exit_code == 0
+    source = tmp_path / "scan.xml"
+    source.write_bytes(scan_xml(PORTAL).replace(b'portid="4000"', b'portid="19006"'))
+    assert invoke(["import", "nmap", str(source), "-w", str(root)]).exit_code == 0
+    (row,) = build(root).open_ports
+    assert row.tentative == "http" and not row.confirmed
+    report = compare([row])
+    item = next(item for item in report["services"] if item["port"] == 19006)
+    assert item["protocol_verdict"] == "tentative-compatible"
+    assert item["identified"] is None and item["tentative"] == "http"
+    assert 19006 not in report["false_identifications"]

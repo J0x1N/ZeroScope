@@ -101,6 +101,7 @@ class Evidence:
         self.tls: list[dict] = []
         self.probes: dict[str, list[tuple[str, str]]] = defaultdict(list)
         self.probe_imports: dict[str, set[int]] = defaultdict(set)
+        self.probe_records: dict[str, list[dict]] = defaultdict(list)
         self.imports: set[int] = set()
 
 
@@ -117,6 +118,7 @@ def collect(data: Snapshot) -> dict[int, Evidence]:
     for row in data["responses"]:
         item = found[row["port"]]
         item.probes[row["probe"]].append((row["name"], row["value"]))
+        item.probe_records[row["probe"]].append(row)
         item.probe_imports[row["probe"]].add(row["import_id"])
         item.imports.add(row["import_id"])
     return found
@@ -132,6 +134,21 @@ def greeting_bytes(
     lines = [value for name, value in evidence.probes.get("greeting", []) if name == "greeting"]
     data = "\n".join(lines).encode("latin-1", errors="replace")
     return data, banners.interpret(data)
+
+
+def greeting_source(evidence: Evidence, originals: dict[int, bytes]) -> int | None:
+    """Identify the import chosen by ``greeting_bytes``, including its legacy fallback."""
+    for number in sorted(evidence.probe_imports.get("greeting", ()), reverse=True):
+        if number in originals:
+            return number
+    return next(
+        (
+            row["import_id"]
+            for row in evidence.probe_records.get("greeting", ())
+            if row["name"] == "greeting"
+        ),
+        None,
+    )
 
 
 def labelled(label: str | None) -> str | None:
@@ -198,6 +215,7 @@ def port_rows(
         product = None if is_label else record["product"]
         version = None if is_label else record["version"]
         product_origin = "reported" if product or version else ""
+        product_source = None
         sources: list[str] = []
         families: set[str] = set()
         if probed:
@@ -298,6 +316,39 @@ def port_rows(
                 if banner.product:
                     product, version = banner.product, banner.version
                     product_origin = "banner"
+                    source_id = greeting_source(item, originals)
+                    product_source = f"banner #{source_id}" if source_id is not None else "banner"
+        # A STARTTLS exchange separately retains its initial SMTP greeting as an observation.
+        # Do not attribute that declaration to Nmap or attach it to a conflicting protocol.
+        starts = [r for r in item.probe_records.get("starttls", []) if r["name"] == "greeting"]
+        if starts:
+            recorded = max(starts, key=lambda row: (row["import_id"], row["id"]))
+            mail = banners.interpret(recorded["value"].encode("latin-1", errors="replace"))
+            if mail and mail.protocol == "SMTP":
+                if (
+                    confirmed
+                    and service
+                    and service.lower() not in ("ssl", "tls")
+                    and not _same_protocol(service, "SMTP")
+                ):
+                    highlights.append(
+                        Highlight(
+                            "contradiction",
+                            f"tcp/{number}: {service} conflicts with the STARTTLS SMTP greeting",
+                            "The product declaration is kept separate; review both sources.",
+                            f"tcp/{number} · STARTTLS greeting #{recorded['import_id']}",
+                            number,
+                            f"{number:05d}c",
+                        )
+                    )
+                else:
+                    service, confirmed = "SMTP", True
+                    sources.append("STARTTLS greeting")
+                    families.add("smtp")
+                    if mail.product and product_origin != "banner":
+                        product, version = mail.product, mail.version
+                        product_origin = "banner"
+                        product_source = f"STARTTLS greeting #{recorded['import_id']}"
         # Product/version evidence from one protocol cannot be attached to a different one.
         if product_origin == "reported" and (
             (label and service and not _same_protocol(label, service)) or (not probed and sources)
@@ -357,6 +408,7 @@ def port_rows(
                 version=version or None,
                 source=" + ".join(sources) or "-",
                 reported=reported,
+                product_source=product_source,
                 imports=tuple(sorted({record["import_id"], *item.imports})),
                 stale_by=stale,
                 note=note,
@@ -484,6 +536,14 @@ def identification(row: PortRow, language: str = "en") -> str:
     return "no identificado" if es else "not identified"
 
 
+def source_description(row: PortRow, language: str = "en") -> str:
+    """Keep the origin of a declared product separate from the protocol's sources."""
+    if not row.product_source:
+        return row.source
+    label = "producto/versión declarados" if language == "es" else "product/version declared"
+    return f"{row.source}; {label}: {row.product_source}"
+
+
 SUPPORTING = ("responses", "tls", "resources")
 
 
@@ -535,13 +595,15 @@ def service_records(root: Path, data: Snapshot, imports: list[dict]) -> list[dic
             "version": row.version,
             "confirmed": row.confirmed,
             "port_based_label": bool(not row.confirmed and raw.get("port_based_label") and service),
-            "evidence": row.source,
+            "evidence": source_description(row),
             "correlated": True,
         }
         if raw.get("service_method") and (not row.confirmed or row.source == "Nmap probe"):
             record["service_method"] = raw["service_method"]
         if row.tentative:
             record["tentative"] = row.tentative
+        if row.product_source:
+            record["product_source"] = row.product_source
         # Earlier records that said the same stay cited; older, different names do not.
         record["history"] = [
             earlier

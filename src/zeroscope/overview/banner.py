@@ -20,6 +20,12 @@ class Banner:
 
 SSH = re.compile(r"^SSH-(?P<proto>\d+\.\d+)-(?P<software>\S+)(?:\s+(?P<comment>.*))?$")
 SOFTWARE = re.compile(r"^(?P<product>[A-Za-z][A-Za-z0-9.\-]*?)[_-](?P<version>\d[\w.+~\-]*)$")
+SMTP_DECLARATION = re.compile(
+    r"^220[ -]\S+ ESMTP (?P<product>[A-Za-z][A-Za-z0-9_.-]{1,63})"
+    r"[ /](?P<version>\d+(?:\.\d+){1,3}[A-Za-z0-9.+~_-]*)$",
+    re.IGNORECASE,
+)
+SMTP_GENERIC_WORDS = frozenset({"ready", "service", "server", "smtp", "esmtp", "version"})
 FTP_DAEMONS = (
     "vsFTPd",
     "ProFTPD",
@@ -119,6 +125,9 @@ def interpret(data: bytes) -> Banner | None:
     if re.match(r"^220[ -]", first):
         if re.search(r"(?i)\bE?SMTP\b", first):
             name, number = _daemon(SMTP_DAEMONS, first)
+            if not name and (declared := SMTP_DECLARATION.fullmatch(first)):
+                if declared["product"].casefold() not in SMTP_GENERIC_WORDS:
+                    name, number = declared["product"], declared["version"]
             return Banner("SMTP", name, number, None if name else first[4:].strip() or None)
         name, number = _daemon(FTP_DAEMONS, first)
         if name or re.search(r"(?i)\bFTP\b", first):

@@ -19,6 +19,7 @@ from rich.table import Table
 from rich.text import Text
 
 from zeroscope.overview import webmap, webtech, windows
+from zeroscope.overview.correlate import source_description
 from zeroscope.overview.model import Block, Highlight, Overview, PortRow, WebOrigin, WebRow
 from zeroscope.ui.terminal import safe
 
@@ -383,7 +384,10 @@ def render_ports(look: Look, rows: list[PortRow]) -> None:
             look.out(line)
             detail = " ".join(x for x in (row.product, row.version) if x)
             look.out(
-                Text(look.fit(f"  {detail + ' ' if detail else ''}({row.source})"), style="dim")
+                Text(
+                    look.fit(f"  {detail + ' ' if detail else ''}({source_description(row)})"),
+                    style="dim",
+                )
             )
         return
     table = Table(box=box.SIMPLE_HEAD, show_edge=False, pad_edge=False, padding=(0, 1))
@@ -403,7 +407,7 @@ def render_ports(look: Look, rows: list[PortRow]) -> None:
             _service_text(row),
             Text(look.fit(row.product or "-"), style="" if row.product else "dim"),
             Text(look.fit(row.version or "-"), style="" if row.version else "dim"),
-            Text(look.fit(row.source), style="dim"),
+            Text(look.fit(source_description(row)), style="dim"),
         )
     look.out(table)
 

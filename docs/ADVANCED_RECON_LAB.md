@@ -88,3 +88,17 @@ TLS handshake bytes, kernel retransmissions, or work on other processes. Time an
 representative of a remote network. The evaluator relies on the workspace and load file supplied;
 it cannot prove they are from the same run or that the environment was isolated. Compare the raw
 evidence before filing any separate presentation or interpretation correction.
+
+### Interpreting the evaluator
+
+A compatible tentative indication, such as `http?` for the partial response on tcp/19006, is
+reported separately from both confirmed identifications and cases with no indication. It remains
+tentative and is not included in the correct-confirmed count. A tentative indication that does
+not match the known service is inconclusive, not a confirmed false identification. A product and
+version read from an SMTP greeting are server declarations, not independent confirmation by Nmap;
+the recorded import remains the source.
+
+The Markdown report lists accepted connections, peak active handlers, peak connections per second,
+and application bytes received and sent for each service. Concurrency and connection rate are
+different measurements; missing counters are shown as not recorded. The limitations of the
+counters and of the source data described above still apply.

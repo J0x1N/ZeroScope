@@ -14,7 +14,7 @@ from zeroscope.core.provenance import service_provenance
 from zeroscope.findings.rules import STANDARD_HEADERS
 from zeroscope.overview import webtech, windows
 from zeroscope.overview.build import build
-from zeroscope.overview.correlate import identification, port_facts
+from zeroscope.overview.correlate import identification, port_facts, source_description
 from zeroscope.overview.model import PortRow
 from zeroscope.storage.views import ViewData, latest_ports, summary
 from zeroscope.ui.terminal import safe
@@ -231,7 +231,7 @@ def _highlight_rows(view: ViewData) -> list[tuple]:
 def _port_cells(record: dict, fact: PortRow) -> tuple[str, str, str, str]:
     """One port: what all the evidence says it is, where that comes from and which imports."""
     known = identification(fact)
-    source = fact.source
+    source = source_description(fact)
     if source in ("Nmap probe", "port label", "reported", "-") and (
         record["service"] or record.get("service_method") or record["product"]
     ):

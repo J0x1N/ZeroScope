@@ -26,10 +26,19 @@ def compare(rows, inventory=INVENTORY):
         reported = row.service if row is not None and row.confirmed else None
         family = FAMILIES.get((reported or "").lower(), (reported or "").lower())
         wanted = expected["protocol"]
+        tentative = row.tentative if row is not None and not row.confirmed else None
+        tentative_family = FAMILIES.get((tentative or "").lower(), (tentative or "").lower())
         if row is None:
             verdict = "port-not-observed"
         elif not reported:
-            verdict = "unknown-insufficient-evidence" if not expected["identifiable"] else "unknown"
+            if tentative and wanted and tentative_family == wanted:
+                verdict = "tentative-compatible"
+            elif tentative:
+                verdict = "tentative-inconclusive"
+            else:
+                verdict = (
+                    "unknown-insufficient-evidence" if not expected["identifiable"] else "unknown"
+                )
         elif wanted is None:
             verdict = "unsupported-identification"
         elif wanted == "https" and family == "http":
@@ -64,6 +73,7 @@ def compare(rows, inventory=INVENTORY):
                 "protocol_verdict": verdict,
                 "version_verdict": version_verdict,
                 "evidence": row.source if row else None,
+                "product_source": row.product_source if row else None,
                 "cause": row.cause if row else None,
             }
         )
@@ -90,6 +100,12 @@ def compare(rows, inventory=INVENTORY):
             for r in matrix
             if r["protocol_verdict"] in ("unknown", "unknown-insufficient-evidence")
         ],
+        "tentative_compatible_ports": [
+            r["port"] for r in matrix if r["protocol_verdict"] == "tentative-compatible"
+        ],
+        "tentative_inconclusive_ports": [
+            r["port"] for r in matrix if r["protocol_verdict"] == "tentative-inconclusive"
+        ],
         "ambiguous_cases": [
             port for port, item in sorted(inventory.items()) if not item["identifiable"]
         ],
@@ -108,7 +124,9 @@ def render(report):
         f"Other open ports (not automatically false positives): {report['other_open_ports']}",
         f"Protocol outcomes: {report['protocol_verdicts']}",
         f"Version outcomes: {report['version_verdicts']}",
-        f"Unidentified open ports: {report['unidentified_ports']}",
+        f"Unknown open ports with no tentative indication: {report['unidentified_ports']}",
+        f"Compatible tentative indications (not confirmed): {report['tentative_compatible_ports']}",
+        f"Inconclusive tentative indications: {report['tentative_inconclusive_ports']}",
         f"Ambiguous or insufficient-evidence cases: {report['ambiguous_cases']}",
         "",
         "| Port | Case | Expected | Observed | Protocol assessment | "
@@ -116,16 +134,47 @@ def render(report):
         "| --- | --- | --- | --- | --- | --- | --- |",
     ]
     for row in report["services"]:
+        observed = row["identified"] or (
+            f"{row['tentative']}? (tentative)" if row["tentative"] else "unknown"
+        )
+        source = row["evidence"] or "none"
+        if row.get("product_source"):
+            source += f"; product/version declared: {row['product_source']}"
         lines.append(
             f"| {row['port']} | {row['case']} | {row['expected_protocol'] or 'ambiguous'} "
-            f"{row['expected_version'] or ''} | {row['identified'] or 'unknown'} "
+            f"{row['expected_version'] or ''} | {observed} "
             f"{row['version'] or ''} | {row['protocol_verdict']} | "
-            f"{row['version_verdict']} | {row['evidence'] or 'none'} |"
+            f"{row['version_verdict']} | {source} |"
         )
     lines += [
         "",
-        "Load per service: see the accompanying JSON. Counts represent accepted TCP "
-        "connections, application bytes and peak concurrency, not packets sent to closed ports.",
+        "## Observed service load",
+        "",
+        "| TCP port | Accepted connections | Peak concurrent handlers | "
+        "Peak connections/s | Bytes received | Bytes sent |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+    for port, values in sorted(report.get("load", {}).items(), key=lambda item: str(item[0])):
+        if not isinstance(values, dict):
+            values = {}
+
+        def cell(key):
+            return str(values.get(key, "not recorded")).replace("|", "\\|").replace("\n", " ")
+
+        lines.append(
+            f"| {str(port).replace('|', '')} | {cell('connections')} | {cell('peak_active')} | "
+            f"{cell('peak_connections_per_second')} | {cell('received_bytes')} | "
+            f"{cell('sent_bytes')} |"
+        )
+    if not report.get("load"):
+        lines.append("| Not recorded | — | — | — | — | — |")
+    lines += [
+        "",
+        "Load counts accepted TCP connections and application bytes at the lab services. "
+        "Peak concurrent handlers and peak connections per second measure different things. "
+        "They exclude closed-port traffic, TLS handshake bytes, kernel retransmissions, "
+        "other processes, and remote-network effects.",
+        "Tentative indications are not confirmed identifications.",
         "Unknown is not counted as incorrect when the evidence is insufficient.",
         "Unobserved ports are not necessarily missed if coverage is incomplete.",
         "An HTTP identification on an HTTPS listener does not prove TLS was identified.",

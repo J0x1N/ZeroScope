@@ -531,3 +531,14 @@ The [official OSCP+ exam guide](https://help.offsec.com/hc/en-us/articles/360040
 was reviewed on 9 December 2026; it prohibits automated exploitation, mass vulnerability scanners,
 spoofing and AI chatbots, among other restrictions. This local lab is not an OffSec approval of
 ZeroScope or evidence of exam compliance. Check current rules and the exam's instructions.
+
+### Evidence correlation and lab evaluation review (9 December 2026)
+
+The SMTP change reads already stored greeting and STARTTLS observations. A syntactically explicit
+product and version in an SMTP greeting are shown as declarations by the server, with the greeting
+import as their source; a separate Nmap protocol result does not independently verify them. The
+lab evaluator distinguishes compatible tentative indications from confirmed identifications and
+presents existing local service load counters. These changes add no network traffic, probe, NSE,
+exploitation, credential attack, vulnerability scanner or integrated AI. The
+[official OSCP+ exam guide](https://help.offsec.com/hc/en-us/articles/360040165632-OSCP-Exam-Guide)
+was consulted on 9 December 2026. This review does not establish exam compliance or OffSec approval.

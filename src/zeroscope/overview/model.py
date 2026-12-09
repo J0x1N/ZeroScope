@@ -69,6 +69,7 @@ class PortRow:
     tentative: str | None = None  # suggested by evidence; never counted as identified
     cause: str | None = None  # why there is no identification (overview.identify)
     reported: bool = False  # named by an import that does not say how it was obtained
+    product_source: str | None = None  # product/version declared by this specific evidence
 
 
 @dataclass(frozen=True)

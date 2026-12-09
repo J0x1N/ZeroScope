@@ -211,3 +211,95 @@ def test_the_portmapper_query_goes_to_the_portmapper(tmp_path):
     assert [step.port for step in steps if step.kind == "rpc"] == [111]
     elsewhere, _ = selection.select([(32771, "rpcbind")], identified={32771: "rpcbind"})
     assert [step.port for step in elsewhere if step.kind == "rpc"] == [32771]
+
+
+def smtp_workspace(tmp_path, *, probe, nmap_service="smtp"):
+    root = tmp_path / "smtp-work"
+    assert invoke(["init", str(root)]).exit_code == 0
+    data = f'''<?xml version="1.0"?><nmaprun scanner="nmap">
+    <scaninfo type="connect" protocol="tcp" numservices="1" services="8443"/>
+    <host><status state="up"/><address addr="{TARGET}" addrtype="ipv4"/><ports>
+    <port protocol="tcp" portid="8443"><state state="open"/>
+    <service name="{nmap_service}" method="probed" conf="10"/></port>
+    </ports></host><runstats><finished exit="success"/></runstats></nmaprun>'''.encode()
+    source = tmp_path / "smtp-scan.xml"
+    source.write_bytes(data)
+    assert invoke(["import", "nmap", str(source), "-w", str(root)]).exit_code == 0
+    greeting = b"220 mail.invalid ESMTP QuillMail 4.2\r\n"
+    identifier = save_import(
+        root,
+        probe,
+        tmp_path / "mail.bin",
+        greeting,
+        f"zeroscope:{probe}",
+        Observations(
+            services=[
+                ServiceObservation(TARGET, 8443, probe, [("greeting", greeting.decode().strip())])
+            ]
+        ),
+    )
+    return root, identifier, greeting
+
+
+@pytest.mark.parametrize(
+    "probe, expected_source", [("greeting", "banner"), ("starttls", "STARTTLS greeting")]
+)
+def test_smtp_declaration_is_correlated_with_exact_provenance(tmp_path, probe, expected_source):
+    from scripts.lab.advanced_evaluate import compare
+
+    root, identifier, original = smtp_workspace(tmp_path, probe=probe)
+    row = next(row for row in build(root, TARGET).ports if row.number == 8443)
+    assert (row.service.lower(), row.product, row.version) == ("smtp", "QuillMail", "4.2")
+    assert row.confirmed and row.product_source == f"{expected_source} #{identifier}"
+    assert "Nmap probe" in row.source
+    assert original_evidence(root, identifier) == original
+    lab_entry = next(item for item in compare([row])["services"] if item["port"] == 8443)
+    assert lab_entry["version_verdict"] == "correct"
+    assert lab_entry["product_source"] == f"{expected_source} #{identifier}"
+    for command in (
+        ("summary",),
+        ("target", "show", TARGET),
+        ("services",),
+        ("report", "--language", "en"),
+    ):
+        text = flat(*command, "-w", str(root))
+        assert "QuillMail" in text and "4.2" in text
+        assert "product/version declared" in text and expected_source in text
+        assert f"#{identifier}" in text
+
+
+def test_conflicting_starttls_greeting_does_not_attach_smtp_version_to_http(tmp_path):
+    root, _, _ = smtp_workspace(tmp_path, probe="starttls", nmap_service="http")
+    data = build(root, TARGET)
+    row = next(row for row in data.ports if row.number == 8443)
+    assert row.service == "http" and row.product is None and row.version is None
+    assert row.product_source is None
+    assert any(
+        "conflicts with the STARTTLS SMTP greeting" in item.title for item in data.highlights
+    )
+
+
+def test_latest_greeting_product_is_attributed_to_its_own_import(tmp_path):
+    root, first, _ = smtp_workspace(tmp_path, probe="greeting")
+    greeting = b"220 mail.invalid ESMTP SecondMail 8.6\r\n"
+    second = save_import(
+        root,
+        "greeting",
+        tmp_path / "second.bin",
+        greeting,
+        "zeroscope:second-greeting",
+        Observations(
+            services=[
+                ServiceObservation(
+                    TARGET, 8443, "greeting", [("greeting", greeting.decode().strip())]
+                )
+            ]
+        ),
+    )
+    row = next(item for item in build(root, TARGET).ports if item.number == 8443)
+    assert (row.product, row.version, row.product_source) == (
+        "SecondMail",
+        "8.6",
+        f"banner #{second}",
+    )
+    assert first in row.imports and second in row.imports

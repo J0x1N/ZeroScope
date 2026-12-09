@@ -294,3 +294,22 @@ def test_certificate_fixtures_live_with_the_tests():
         "rsa.der",
         "ec.der",
     }
+
+
+def test_generic_smtp_product_version_is_a_server_declaration():
+    found = banner.interpret(b"220 mail.invalid ESMTP QuillMail 4.2\r\n")
+    assert (found.protocol, found.product, found.version) == ("SMTP", "QuillMail", "4.2")
+
+
+@pytest.mark.parametrize(
+    "greeting",
+    [
+        b"220 mail.invalid ESMTP ready 4.2\r\n",
+        b"220 mail.invalid ESMTP QuillMail 4.2 OtherMail 5.0\r\n",
+        b"220 mail.invalid ESMTP QuillMail\r\n",
+        b"220 mail.invalid ESMTP QuillMail 4.2 additional text\r\n",
+    ],
+)
+def test_ambiguous_smtp_product_is_not_guessed(greeting):
+    found = banner.interpret(greeting)
+    assert found.protocol == "SMTP" and found.product is None and found.version is None

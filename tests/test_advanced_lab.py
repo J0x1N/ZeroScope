@@ -76,7 +76,7 @@ def test_evaluator_keeps_unidentified_ambiguous_evidence_distinct_from_error():
         PortRow(19001, "tcp", "open", None, False),
         PortRow(19002, "tcp", "open", "smtp", True),
         PortRow(19003, "tcp", "open", None, False),
-        PortRow(19006, "tcp", "open", None, False),
+        PortRow(19006, "tcp", "open", None, False, tentative="http"),
         PortRow(9999, "tcp", "open", "http", True),
     ]
     result = advanced_evaluate.compare(rows)
@@ -85,12 +85,14 @@ def test_evaluator_keeps_unidentified_ambiguous_evidence_distinct_from_error():
     assert result["other_open_ports"] == [9999]
     assert result["false_identifications"] == [8443]
     assert result["unsupported_identifications"] == [19002]
-    assert result["unidentified_ports"] == [18222, 19001, 19003, 19006]
+    assert result["unidentified_ports"] == [19001, 19003]
+    assert result["tentative_compatible_ports"] == [18222, 19006]
     assert result["ambiguous_cases"] == [19001, 19002, 19003, 19005, 19006]
     assert matrix[19001]["protocol_verdict"] == "unknown-insufficient-evidence"
-    assert matrix[19006]["protocol_verdict"] == "unknown-insufficient-evidence"
+    assert matrix[19006]["protocol_verdict"] == "tentative-compatible"
+    assert matrix[19006]["identified"] is None and matrix[19006]["tentative"] == "http"
     assert matrix[18777]["protocol_verdict"] == "partial-http-tls-unconfirmed"
-    assert matrix[18222]["protocol_verdict"] == "unknown"
+    assert matrix[18222]["protocol_verdict"] == "tentative-compatible"
     assert matrix[2525]["version_verdict"] == "correct"
     assert matrix[8443]["version_verdict"] == "incorrect"
     assert matrix[18222]["version_verdict"] == "unknown"
@@ -109,7 +111,23 @@ def test_evaluator_writes_reports_with_coverage_and_load(tmp_path, monkeypatch):
     import sys
 
     stats = tmp_path / "load.json"
-    stats.write_text(json.dumps({"host": "127.0.0.1", "services": {"2525": {"connections": 2}}}))
+    stats.write_text(
+        json.dumps(
+            {
+                "host": "127.0.0.1",
+                "services": {
+                    "2525": {
+                        "connections": 12,
+                        "peak_active": 3,
+                        "peak_connections_per_second": 7,
+                        "received_bytes": 321,
+                        "sent_bytes": 654,
+                    },
+                    "19001": {"connections": 1},
+                },
+            }
+        )
+    )
     data = types.SimpleNamespace(
         ports=[PortRow(2525, "tcp", "open", "http", True, version="9.3", source="HTTP")],
         run=types.SimpleNamespace(outcome="partial", seconds=10.5),
@@ -138,5 +156,42 @@ def test_evaluator_writes_reports_with_coverage_and_load(tmp_path, monkeypatch):
     result = json.loads(output.read_text())
     assert result["target"] == "127.0.0.1"
     assert result["coverage"]["ports_examined"] == 2000
-    assert result["load"]["2525"]["connections"] == 2
-    assert "not necessarily missed" in markdown.read_text()
+    assert result["load"]["2525"]["connections"] == 12
+    text = markdown.read_text()
+    assert "| 2525 | 12 | 3 | 7 | 321 | 654 |" in text
+    assert "| 19001 | 1 | not recorded | not recorded | not recorded | not recorded |" in text
+    assert "Peak concurrent handlers and peak connections per second" in text
+    assert "TLS handshake bytes" in text and "not necessarily missed" in text
+
+
+def test_incompatible_tentative_remains_inconclusive_and_does_not_count_as_false():
+    row = PortRow(19006, "tcp", "open", None, False, tentative="smtp")
+    result = advanced_evaluate.compare([row])
+    entry = next(item for item in result["services"] if item["port"] == 19006)
+    assert entry["protocol_verdict"] == "tentative-inconclusive"
+    assert entry["identified"] is None and entry["tentative"] == "smtp"
+    assert result["tentative_inconclusive_ports"] == [19006]
+    assert 19006 not in result["false_identifications"]
+
+
+def test_markdown_preserves_tentative_and_declared_provenance():
+    rows = [
+        PortRow(19006, "tcp", "open", None, False, tentative="http"),
+        PortRow(
+            8443,
+            "tcp",
+            "open",
+            "SMTP",
+            True,
+            product="QuillMail",
+            version="4.2",
+            source="Nmap probe + STARTTLS greeting",
+            product_source="STARTTLS greeting #7",
+        ),
+    ]
+    report = advanced_evaluate.compare(rows)
+    report.update(run_outcome="completed", duration_seconds=10, load={})
+    markdown = advanced_evaluate.render(report)
+    assert "http? (tentative)" in markdown and "tentative-compatible" in markdown
+    assert "product/version declared: STARTTLS greeting #7" in markdown
+    assert "Tentative indications are not confirmed identifications." in markdown

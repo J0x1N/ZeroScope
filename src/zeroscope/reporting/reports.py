@@ -11,7 +11,7 @@ from urllib.parse import urlsplit, urlunsplit
 from zeroscope.core.observations import ImportDataError
 from zeroscope.core.provenance import service_provenance
 from zeroscope.overview.build import build
-from zeroscope.overview.correlate import identification, port_facts
+from zeroscope.overview.correlate import identification, port_facts, source_description
 from zeroscope.overview.webtech import describe as describe_technology
 from zeroscope.overview.windows import describe_ad_service
 from zeroscope.storage.database import evidence_state
@@ -165,7 +165,7 @@ def report(root: Path, target: str | None = None, language: str = "es") -> str:
             number,
             fact.state,
             identification(fact, language),
-            fact.source,
+            source_description(fact, language),
             ", ".join(str(item) for item in fact.imports),
         ]
         for (address, protocol, number), fact in facts.items()
