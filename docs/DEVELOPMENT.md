@@ -104,3 +104,97 @@ Workspaces and their contents may contain sensitive information. Do not commit t
 credentials, or lab output; inspect staged changes even with `.gitignore` in place.
 Reporting is incomplete: do not treat its output as a complete audit package. OSCP+ compliance
 and specific approval of ZeroScope remain unconfirmed.
+
+## Release and offline installation
+
+ZeroScope supports Python 3.11 and newer in its package metadata. Exact direct runtime and development
+versions are in `pyproject.toml`; `uv.lock` records resolved transitive dependencies and their
+artifact hashes, including platform markers. The separately generated `requirements/runtime.txt`,
+`requirements/development.txt` and `requirements/build.txt` contain exact versions and hashes;
+the build requirements are separate from both app and test dependencies. Do not edit the exports
+by hand. `uv` is a build-time tool, not an installed ZeroScope dependency.
+
+This procedure has been exercised on **macOS ARM64, CPython 3.14** only. **Kali/Linux and Windows,
+other architectures and other Python versions remain unvalidated for this release process.**
+Create and test a separate bundle on each target OS, architecture and CPython minor version. A
+`py3-none-any` ZeroScope wheel does not make its native transitive dependency wheels portable.
+Support declared by package metadata is not evidence that a specific combination has been tested.
+
+### Prepare on a connected build machine
+
+Install Python (including `venv`/`ensurepip`), Git and uv. Use a reviewed, clean checkout of the
+intended commit, with the intended Python interpreter. The build downloads the pinned build backend
+and binary runtime wheels, checking their locked SHA-256 hashes. It refuses to overwrite a bundle,
+refuses a dirty checkout by default, sets `SOURCE_DATE_EPOCH` from the commit, and verifies that
+source files did not change during the build. Dependency downloads require an available index;
+the final installation does not. uv must be on PATH; `uv export --locked --offline` checks the
+committed lock exports before building. If updating dependencies intentionally, review the new lock
+and regenerate all three exports, then test on every intended platform:
+
+```sh
+uv lock
+uv export --locked --no-header --no-emit-project --no-dev -o requirements/runtime.txt
+uv export --locked --no-header --no-emit-project --extra dev -o requirements/development.txt
+uv export --locked --no-header --only-group release -o requirements/build.txt
+python scripts/release.py build dist/zeroscope-offline
+```
+
+The build prints the SHA-256 of `SHA256SUMS`. The bundle contains the application wheel, only the
+runtime wheels selected for the build platform, a pinned runtime requirements export,
+`release.json`, and a copy of the release script. The manifest covers every file in the bundle
+except itself. The metadata records the ZeroScope version, Git commit, dirty state, source tree
+fingerprint, Python version and tag, OS and architecture, build backend and wheel filenames (which
+identify the chosen dependency versions). A dirty build requires `--allow-dirty` and is a
+**candidate**, not a stable clean-commit release. It records both the commit and a source tree
+fingerprint; it does not pretend the commit alone identifies the dirty source. Build from a clean
+commit before calling the result stable. A new approved release needs a distinct version and its
+own clean build, independently retained manifest and bundle; never silently replace an existing
+bundle. Pinning inputs and `SOURCE_DATE_EPOCH` improve repeatability, but cross-machine bit-for-bit
+reproducibility is not guaranteed: independently rebuild and compare to establish it.
+
+### Independently verify and install
+
+Retain the complete manifest or its SHA-256 **outside the bundle** through a trusted independent
+channel, for example signed and stored separately on protected media. Verify that signature or
+compare the digest with a separately trusted value before installation. If an attacker can replace
+both bundle and manifest, their hashes alone cannot establish provenance or authenticity. Use a
+trusted copy of `scripts/release.py` to perform the check; do not execute the copy in an untrusted
+bundle before verifying it independently. Protect the bundle from modifications between verification
+and installation; the check and pip installation are separate operations and do not prevent races.
+
+Preinstall Python and **pipx 1.19.4** on the destination; this bundle does not bootstrap pipx,
+Python, OS packages, or external tools. Python must have a functional `venv` with bundled pip.
+The following uses the trusted digest obtained separately and a trusted script:
+
+```sh
+python /trusted/zeroscope/scripts/release.py verify /media/zeroscope-offline --expected-manifest-sha256 TRUSTED_SHA256
+python /trusted/zeroscope/scripts/release.py install /media/zeroscope-offline --expected-manifest-sha256 TRUSTED_SHA256
+zeroscope --help
+zeroscope --version
+zeroscope init /path/to/test-workspace
+zeroscope audit check -w /path/to/test-workspace
+```
+
+The verifier refuses absent, changed, unexpected, duplicate or unsafe files and symlinks. `install`
+repeats verification **before** invoking pipx, checks OS, architecture and Python implementation
+and minor version, and uses pipx's pip backend, `--skip-maintenance`, `--fetch-python never`,
+`PIP_NO_INDEX`, no cache and the verified local wheelhouse. No package index is contacted by this
+installation. Paths are passed without invoking a shell. `verify` without a trusted digest is only
+a consistency check. `--pipx /path/to/pipx` selects a non-PATH installation. Configure
+`pipx ensurepath` separately if the executable is not on PATH. On Windows PowerShell, replace
+`python` and paths with the installed Python and Windows paths, for example
+`py -3.14 C:\trusted\zeroscope\scripts\release.py verify C:\offline\zeroscope --expected-manifest-sha256 TRUSTED_SHA256`;
+this command has not yet been validated on Windows.
+
+### Update and recover
+
+Keep the previous independently verified bundle and its independently retained manifest digest.
+Back up workspaces before updates, especially before commands that can migrate a database. Prepare
+and verify the new bundle on each target platform first. Once ready, remove the old pipx app with
+`pipx uninstall zeroscope`, then run the verified `install` command above for the new bundle and
+repeat the local smoke checks. This creates a brief gap; it is not an atomic upgrade. If installation
+or validation fails, uninstall any partial app and repeat the same verified installation using the
+previous bundle and its original trusted digest. Restoring an older executable does not reverse a
+workspace migration: restore the appropriate workspace backup if required. Do not use pipx's
+network upgrade command for an offline rollback. The verifier and hashes do not defend against a
+compromised OS, Python, pipx, build environment or signing key.

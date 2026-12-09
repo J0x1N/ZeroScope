@@ -175,15 +175,23 @@ def audit_command(ctx: typer.Context, workspace: WorkspaceOption = Path(".")) ->
 
 def _show_audit_check(result: dict) -> None:
     console.print(f"Audit: {result['status']}")
+    for reference in result.get("file_references", []):
+        console.print(Text(safe(json.dumps(reference, ensure_ascii=False, sort_keys=True))))
     for issue in result["issues"]:
         console.print(Text(safe(json.dumps(issue, ensure_ascii=False, sort_keys=True))))
 
 
 @audit_app.command("check")
-def audit_check(workspace: WorkspaceOption = Path(".")) -> None:
-    """Check local evidence, references and audit gaps without changing them."""
+def audit_check(
+    workspace: WorkspaceOption = Path("."),
+    verify_file: Annotated[
+        list[Path] | None,
+        typer.Option("--verify-file", help="Verify this exact recorded file; repeat as needed."),
+    ] = None,
+) -> None:
+    """Check evidence and optionally verify explicitly selected generated files."""
     try:
-        result = inspect_audit(workspace_root(workspace))
+        result = inspect_audit(workspace_root(workspace), verify_files=tuple(verify_file or ()))
     except (WorkspaceError, ImportDataError, OSError, ValueError) as exc:
         _show_error(exc)
     _show_audit_check(result)

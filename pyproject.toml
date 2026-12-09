@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=69"]
+requires = ["setuptools==84.2.1"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -10,17 +10,20 @@ readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
 dependencies = [
-    "defusedxml>=0.7.1,<1",
-    "pydantic>=2.7,<3",
-    "rich>=13.7,<15",
-    "typer>=0.12,<1",
+    "defusedxml==0.7.1",
+    "pydantic==2.14.4",
+    "rich==14.3.4",
+    "typer==0.29.3",
 ]
 
 [project.optional-dependencies]
 dev = [
-    "pytest>=8,<10",
-    "ruff>=0.8,<1",
+    "pytest==9.2.0",
+    "ruff==0.17.6",
 ]
+
+[dependency-groups]
+release = ["setuptools==84.2.1"]
 
 [project.scripts]
 zeroscope = "zeroscope.cli.main:app"

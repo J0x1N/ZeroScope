@@ -1,6 +1,11 @@
 """Read-only audit checks and append-only observations of gaps in the record."""
 
+import errno
+import hashlib
+import os
+import re
 import sqlite3
+import stat
 import threading
 import uuid
 from contextlib import closing
@@ -10,16 +15,87 @@ from pathlib import Path
 from zeroscope.core import filelock
 from zeroscope.core.observations import ImportDataError
 from zeroscope.core.workspace import private_directory
-from zeroscope.reporting.audit import digest, fingerprint, read_records, record_event
+from zeroscope.reporting.audit import fingerprint, read_records, record_event
 from zeroscope.storage.database import DATABASE, evidence_state, list_rows
 
 _LOCK = threading.Lock()
 
 
-def inspect(root: Path) -> dict:
+def _file_status(path: Path, expected: str) -> tuple[str, str | None]:
+    """Hash a regular file through no-follow directory descriptors where supported."""
+    if not (
+        os.name == "posix"
+        and hasattr(os, "O_NOFOLLOW")
+        and hasattr(os, "O_DIRECTORY")
+        and os.open in os.supports_dir_fd
+        and os.stat in os.supports_dir_fd
+        and os.stat in os.supports_follow_symlinks
+    ):
+        return "unverified", "Safe no-follow file verification is unavailable on this platform"
+    descriptors = []
+    try:
+        directory = os.open(path.anchor, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        descriptors.append(directory)
+        for index, name in enumerate(path.parts[1:]):
+            last = index == len(path.parts) - 2
+            info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            if stat.S_ISLNK(info.st_mode):
+                return "unsafe", "Symbolic link in path"
+            if not (stat.S_ISREG(info.st_mode) if last else stat.S_ISDIR(info.st_mode)):
+                return "unsafe", "Path component is not a regular file or directory"
+            flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+            if not last:
+                flags |= os.O_DIRECTORY
+            descriptor = os.open(name, flags, dir_fd=directory)
+            descriptors.append(descriptor)
+            opened = os.fstat(descriptor)
+            if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                return "unsafe", "Path changed during verification"
+            if last:
+                if not stat.S_ISREG(opened.st_mode):
+                    return "unsafe", "Not a regular file"
+                hasher = hashlib.sha256()
+                while block := os.read(descriptor, 1024 * 1024):
+                    hasher.update(block)
+                after = os.fstat(descriptor)
+                current = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                if (
+                    after.st_dev,
+                    after.st_ino,
+                    after.st_size,
+                    after.st_mtime_ns,
+                    after.st_ctime_ns,
+                ) != (
+                    opened.st_dev,
+                    opened.st_ino,
+                    opened.st_size,
+                    opened.st_mtime_ns,
+                    opened.st_ctime_ns,
+                ) or (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino):
+                    return "unsafe", "File changed during verification"
+                return (
+                    ("verified", None)
+                    if hasher.hexdigest() == expected
+                    else ("hash-mismatch", None)
+                )
+            directory = descriptor
+        return "unsafe", "Path is not a file"
+    except FileNotFoundError:
+        return "missing", "File or directory does not exist"
+    except OSError as exc:
+        return ("unsafe" if exc.errno in (errno.ELOOP, errno.ENOTDIR) else "unreadable", str(exc))
+    finally:
+        for descriptor in reversed(descriptors):
+            os.close(descriptor)
+
+
+def inspect(root: Path, verify_files: tuple[Path, ...] = ()) -> dict:
     """Describe observable gaps; a start without a finish may still be running."""
     events = read_records(root)
     issues = []
+    references = []
+    requested = {Path(os.path.abspath(os.path.expanduser(str(path)))) for path in verify_files}
+    matched = set()
 
     def issue(kind, **fields):
         issues.append({"kind": kind, **fields})
@@ -146,26 +222,64 @@ def inspect(root: Path) -> dict:
                     issue("invalid-file-reference", event_id=event.get("event_id"))
                     continue
                 path = Path(entry["path"])
-                # Only read workspace evidence, never arbitrary paths from an untrusted log.
-                if path.parent != root / "evidence":
-                    issue("unverified-file-reference", path=str(path))
+                if (
+                    "\x00" in str(path)
+                    or not path.is_absolute()
+                    or ".." in path.parts
+                    or path == Path(path.anchor)
+                ):
+                    issue("invalid-file-reference", event_id=event_id, path=str(path))
                     continue
-                try:
-                    if (
-                        (root / "evidence").is_symlink()
-                        or path.is_symlink()
-                        or digest(path.read_bytes()) != entry.get("sha256")
-                    ):
-                        raise OSError("missing, unsafe, or hash mismatch")
-                except OSError as exc:
-                    issue("file-integrity", path=str(path), detail=str(exc))
+                expected = entry.get("sha256")
+                if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
+                    issue("invalid-file-reference", event_id=event_id, path=str(path))
+                    continue
+                internal_evidence = path.parent == root / "evidence"
+                category = (
+                    "internal-evidence"
+                    if internal_evidence
+                    else "workspace-generated"
+                    if path.is_relative_to(root)
+                    else "external-generated"
+                )
+                if path in requested:
+                    matched.add(path)
+                if internal_evidence or path in requested:
+                    file_status, detail = _file_status(path, expected)
+                else:
+                    file_status, detail = "unverified", None
+                reference = {
+                    "path": str(path),
+                    "category": category,
+                    "status": file_status,
+                    "event_id": event_id,
+                    "sha256": expected,
+                }
+                if detail:
+                    reference["detail"] = detail
+                references.append(reference)
+                if file_status != "verified":
+                    kind = (
+                        "unverified-file-reference"
+                        if file_status == "unverified"
+                        else "file-integrity"
+                        if internal_evidence
+                        else "generated-file-" + file_status
+                    )
+                    issue(kind, **reference)
+    for path in sorted(requested - matched):
+        issue("requested-file-not-recorded", path=str(path))
     for identifier in imports.keys() - linked:
         issue(
             "missing-import-audit", import_id=identifier, recovered=identifier in recovered_imports
         )
     for event_id in sorted(unfinished):
         issue("unfinished-operation", event_id=event_id, recovered=event_id in recovered_operations)
-    return {"status": "discrepancies" if issues else "no-discrepancies-detected", "issues": issues}
+    return {
+        "status": "discrepancies" if issues else "no-discrepancies-detected",
+        "issues": issues,
+        "file_references": references,
+    }
 
 
 def reconcile(root: Path) -> dict:

@@ -44,15 +44,16 @@ development platforms. From the project root:
 ```sh
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install -e ".[dev]"
+python -m pip install --require-hashes -r requirements/build.txt
+python -m pip install --require-hashes -r requirements/development.txt
+python -m pip install --no-build-isolation --no-deps -e .
 ```
 
-For a stable Kali installation, install `pipx` using the system package manager, then run
-`pipx ensurepath` and, from the project root, `pipx install .`. Open a new shell if needed:
-`zeroscope --version` should then work from any directory. Installing dependencies may require
-network access; import, reporting and audit operations remain offline. A regular pipx
-installation is separate from the editable development installation above. After updating the
-source, reinstall with `pipx install --force .`.
+For a version-pinned, verified offline installation, prepare a wheelhouse on a connected machine
+with the same OS, architecture and Python implementation/minor as the destination, then follow
+the [release and offline installation guide](docs/DEVELOPMENT.md#release-and-offline-installation).
+Python and pipx must already be installed on the offline machine. The guide covers independent
+manifest verification, updates and rollback; a hash on its own does not authenticate a release.
 
 External tools are located on `PATH` and never installed by ZeroScope:
 
@@ -816,6 +817,10 @@ The supplied `.gitignore` is a safeguard, not a guarantee: review all changes be
 - [Development guide](docs/DEVELOPMENT.md)
 
 Audit gaps and integrity can be inspected with `zeroscope audit check -w WORKSPACE`.
+To verify a specific recorded report or other generated file, add
+`--verify-file /absolute/path/to/file`; repeat the option for each file. Other generated files
+remain explicitly unverified, not classified as missing. Safe file verification requires the
+no-follow filesystem operations described in the security audit.
 `zeroscope audit reconcile -w WORKSPACE` appends observations of missing import links and starts
 without finishes; it cannot reconstruct lost events or decide whether an operation is still
 running. Run reconciliation when the workspace is quiescent. Detected gaps remain visible, and

@@ -190,7 +190,7 @@ def test_the_script_check_passes_only_when_nmap_finds_nothing(
     if passes:
         nmap_execution._check_no_scripts(root, "Nmap version 7.991")
     else:
-        with pytest.raises(nmap_execution.ExecutionError, match="not\s+started"):
+        with pytest.raises(nmap_execution.ExecutionError, match=r"not\s+started"):
             nmap_execution._check_no_scripts(root, "Nmap version 7.991")
     event = [e for e in read_events(root) if e.get("status") != "started"][-1]
     assert event["return_code"] == code

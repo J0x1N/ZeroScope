@@ -491,9 +491,27 @@ when discrepancies or unverifiable omissions are found. It reports malformed JSO
 line numbers and byte hashes; SQLite integrity and foreign-key errors; missing import references;
 import evidence and recorded import hash mismatches; missing or changed source snapshots; and
 missing or changed generated files directly in the workspace evidence directory. Evidence
-intentionally omitted by the retention policy is explicitly unverifiable. Recorded generated file
-paths elsewhere are reported as unverified, not read by this check. Source and file hashes compare against
-values stored locally, not an independent authority.
+intentionally omitted by the retention policy is explicitly unverifiable. Other generated files,
+including exports both inside and outside the workspace, are reported as unverified by default;
+this does not mean they are missing or corrupt. Source and file hashes compare against values
+stored locally, not an independent authority.
+
+To inspect an exact recorded file, use `zeroscope audit check -w WORKSPACE --verify-file PATH`;
+repeat `--verify-file` for additional files. The check reports each reference as internal evidence,
+workspace-generated or external-generated and as verified, unverified, missing, hash-mismatch,
+unsafe or unreadable. An unrecorded requested path is reported. A match is a snapshot of the file
+at verification time; it does not prove authenticity or that an export is still present later.
+Verification is not persisted as an audit event, and a later check without the option again reports
+the reference as unverified. `audit reconcile` does not verify external files or record them as
+lost and does not change original events.
+
+Explicitly selecting a path authorizes checking only that exact recorded path; it does not authorize
+reading arbitrary paths in the audit log. On supported POSIX systems the reader checks each path
+component without following symbolic links, opens through directory descriptors with `O_NOFOLLOW`,
+requires a regular file, and checks for changes while reading. On platforms without those primitives,
+including Windows, it reports the reference as unverified rather than following an unsafe path.
+These checks do not protect against a malicious operating system, hard links to other files, or a
+file changed after verification. Concurrent mutation remains a limitation.
 
 An import needs an explicit `import_id` or `import_ids` link; an inventory of all imports attached
 to an unrelated command does not prove that the import was audited. A start without a terminal

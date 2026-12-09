@@ -502,3 +502,17 @@ was consulted again on 9 December 2026. Its exam restrictions prohibit automated
 mass vulnerability scanners and AI chatbots, among other items, and limit Metasploit/Meterpreter.
 The candidate must check the current guide and exam instructions; ZeroScope is not approved or
 certified by OffSec, and this local change does not establish exam compliance.
+
+### Reproducible release and offline installation review (9 December 2026)
+
+The pinned dependencies, wheelhouse builder, SHA-256 manifest and offline pipx installer affect
+packaging and local verification only. They add no reconnaissance traffic, exploitation,
+credential attack, vulnerability scanner, spoofing, poisoning or integrated AI, and do not change
+existing network operations. Downloading dependencies during preparation requires an authorized
+connected build environment; installation can use a verified local wheelhouse without an index.
+Hashes detect differences from a separately trusted manifest, not authenticity by themselves.
+
+The [official OSCP+ exam guide](https://help.offsec.com/hc/en-us/articles/360040165632-OSCP-Exam-Guide)
+was reviewed on 9 December 2026. Its current restrictions include spoofing, automated exploitation,
+mass vulnerability scanners and AI chatbots. The candidate must review the applicable rules and
+exam instructions; no OffSec approval or certification of ZeroScope is claimed.
