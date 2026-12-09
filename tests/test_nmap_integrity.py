@@ -56,7 +56,7 @@ def assert_refused(root, executed, message, operation="service-detection"):
     assert event["error"] == message and event["target"] == TARGET
 
 
-@pytest.mark.parametrize("operation", ["service-detection", "udp-common"])
+@pytest.mark.parametrize("operation", ["service-detection"])
 @pytest.mark.parametrize(
     "name, change, reason",
     [

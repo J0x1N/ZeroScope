@@ -151,40 +151,21 @@ def test_udp_plan_is_bounded_and_never_detects_versions():
     assert int(arguments[arguments.index("--max-rate") + 1]) <= nmap_execution.UDP_MAX_RATE
 
 
-def test_udp_states_stay_apart_and_silence_is_not_closed(root, monkeypatch):
-    def behaviour(process, arguments):
-        if process.tool == "nmap" and "-sU" in arguments:
-            return udp_xml(STATES), b""
-        return scanner(OPEN, SERVICES)(process, arguments)
-
-    lab(monkeypatch, behaviour)
+def test_udp_scan_is_refused_before_tools_run(root, monkeypatch):
+    calls = lab(monkeypatch, scanner(OPEN, SERVICES))
     result = invoke("scan", TARGET, "--udp", "-w", str(root))
-    assert result.exit_code == 0, result.output
-    coverage = summary_event(root)["udp"]
-    assert coverage["status"] == "completed" and coverage["open"] == [53]
-    assert coverage["states"] == {state: 1 for state in STATES.values()}
-    data = build(root)
-    states = {row.number: row.state for row in data.ports if row.protocol == "udp"}
-    assert states == STATES
-    assert data.stats.closed != 0 and not any(row.step == "UDP ports" for row in data.coverage)
-    text = " ".join(invoke("summary", "-w", str(root)).output.split())
-    assert "2 tcp · 1 udp" in text and "53/udp" in text
-    assert "1 open|filtered (161)" in text and "it is not closed" in text
+    assert result.exit_code != 0
+    assert "UDP scanning is disabled" in " ".join(result.output.split())
+    assert calls == []
 
 
-def test_udp_without_privileges_is_skipped_with_a_manual_command(root, monkeypatch):
-    def behaviour(process, arguments):
-        if process.tool == "nmap" and "-sU" in arguments:
-            process.returncode = 1
-            return b"", b"You requested a scan type which requires root privileges.\nQUITTING!\n"
-        return None
-
-    calls = lab(monkeypatch, behaviour)
-    monkeypatch.setattr(nmap_execution, "needs_privileges", lambda result: True)
+def test_udp_command_is_disabled_without_suggesting_a_manual_bypass(root, monkeypatch):
+    calls = lab(monkeypatch, scanner(OPEN, SERVICES))
     result = invoke("udp", TARGET, "-w", str(root))
-    assert "ZeroScope does not elevate" in " ".join(result.output.split())
-    assert not any("sudo" in str(item) for args, _ in calls for item in args)
-    assert summary_event(root)["udp"]["status"] == "skipped"
+    assert result.exit_code != 0
+    assert "UDP scanning is disabled" in " ".join(result.output.split())
+    assert "sudo" not in result.output
+    assert calls == []
 
 
 def test_the_privilege_refusal_is_recognised():

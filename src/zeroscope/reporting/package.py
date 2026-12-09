@@ -161,6 +161,7 @@ def export_package(root: Path, output: Path, private: bool = False) -> None:
     add(
         "README.txt",
         "ZeroScope audit documentation; manual review is required.\n"
+        "The audit cannot guarantee that all original outputs were captured or retained.\n"
         + (
             "Private package: contains unredacted command output, source and original evidence.\n"
             if private

@@ -66,6 +66,33 @@ def heading(console: Console, title: str) -> None:
     console.print(Text(title, style="bold cyan"), width=_width(console))
 
 
+def records(console: Console, title: str, items: list[dict]) -> None:
+    """Show structured local records without treating their values as terminal instructions."""
+    if not items:
+        return
+    heading(console, f"{title} ({len(items)})")
+    for item in items:
+        keys = sorted(item, key=lambda key: (key not in ("kind", "status"), key))
+        for index, key in enumerate(keys):
+            line = Text("  " if index else "- ")
+            line.append(safe(key) + ": ", style="cyan")
+            value = item[key]
+            if isinstance(value, (dict, list)):
+                value = json.dumps(value, ensure_ascii=False, sort_keys=True)
+            style = ""
+            if key == "status":
+                style = {
+                    "verified": "green",
+                    "unverified": "yellow",
+                    "missing": "red",
+                    "hash-mismatch": "red",
+                    "unsafe": "red",
+                    "unreadable": "red",
+                }.get(value, "")
+            line.append(safe(value), style=style)
+            console.print(line, width=_width(console), highlight=False)
+
+
 def table(console: Console, title: str, columns: tuple[str, ...], rows: list[tuple]) -> None:
     heading(console, title)
     if not rows:

@@ -1,5 +1,10 @@
 # Security, quality and OSCP+ compliance audit (phase 8)
 
+> Conservative hardening: NFS export enumeration and Nmap UDP execution are disabled.
+> Other network operations remain available; a local-only variant has not been isolated or
+> verified. Do not use ZeroScope during the exam. Audit integrity does not prove that all
+> original outputs were captured. Historical findings below describe earlier states.
+
 Date: 2026-12-06. Baseline: commit `1f01117`, 326 tests passing on Kali (Python 3.14.10), loopback
 lab passing (DIRB list of 4,613 entries, 45 audit records, 131 hashed files). This document is the
 record of that audit: method, limits, findings, fixes, pending items and the per-operation

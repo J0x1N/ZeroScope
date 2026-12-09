@@ -136,7 +136,7 @@ def diagnose_udp(number: int, rpc_programs: list[str]) -> Diagnosis:
         number,
         "udp",
         UDP,
-        "UDP ports are discovered with reviewed payloads and are not version-probed",
+        "UDP evidence is historical or imported; the probes used may be unknown",
         names or None,
         "the portmapper's own list of registered programs" if names else "",
     )

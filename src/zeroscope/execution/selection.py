@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from zeroscope.core.observations import Observations
 from zeroscope.execution import metadata, sensitive
 
-# "nfs" follows a portmapper answer and "snmp" a UDP scan: no TCP port selects them.
+# Historical kinds remain available to interpret stored records; neither is selected here.
 KINDS = (
     *("web", "tls", "greeting", "starttls", "smb", "netbios", "ldap", "dns", "rdp", "rpc"),
     *("nfs", "snmp"),

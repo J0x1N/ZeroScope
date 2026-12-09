@@ -1,4 +1,4 @@
-"""The data files ZeroScope gives Nmap for version detection and UDP scans.
+"""The data files ZeroScope gives Nmap for version detection.
 
 ``-sV`` runs the NSE scripts of the ``version`` category and Nmap documents no switch for that,
 and some probes of ``nmap-service-probes`` do more than identify: they ask a service to compile,
@@ -7,16 +7,16 @@ way to replace data files, so ZeroScope builds a private directory with
 
 * ``scripts/script.db`` listing no script,
 * a copy of the installed ``nmap-service-probes`` reduced to the reviewed probes below, and
-* a copy of every other data file those runs can read (service tables, ``nse_main.lua`` and the
-  NSE libraries), because Nmap silently takes a file that is missing there from the system.
+* copies of the listed reviewed data files (service tables, ``nse_main.lua`` and NSE libraries).
+  Nmap may take files missing from that directory from the system.
 
 Nothing is used unless the executable and every one of those files has the SHA-256 recorded for a
 reviewed build (``execution.nmapreleases``), and the private directory holds exactly those files.
 
 Nothing is written or modified by ZeroScope inside a probe: this only removes. Probes that a later
 Nmap adds, or whose payload it changes (PAYLOADS), are left out until they are reviewed.
-UDP payloads come from the same file, so the same
-copy decides what a UDP scan sends.
+This filter does not establish which payload database a UDP scan would load. UDP scanning is
+disabled until its effective payloads can be verified.
 """
 
 import hashlib

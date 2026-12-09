@@ -1,7 +1,7 @@
 """SHA-256 of every file of the Nmap builds ZeroScope's identification was reviewed with.
 
-Version detection and UDP scanning run only when the installed executable and the data files they
-read are exactly one of these. Each listing is in ``sha256sum`` format: program files relative to
+Version detection requires the installed executable and listed data files to match one of these
+builds. Nmap UDP scanning is disabled. Each listing is in ``sha256sum`` format: program files relative to
 the directory of ``nmap`` (the one that is run first), data files relative to Nmap's data
 directory. Provenance, checked on 8 December 2026:
 

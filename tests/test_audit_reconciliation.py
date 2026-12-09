@@ -233,7 +233,7 @@ def test_real_external_report_requires_explicit_verification(tmp_path, monkeypat
     assert (root / ".zeroscope/audit/events.jsonl").read_bytes() == before
     result = runner.invoke(app, ["audit", "check", "-w", str(root), "--verify-file", str(report)])
     assert result.exit_code == 0, result.output
-    assert '"verified"' in result.output
+    assert "status: verified" in result.output
     assert checked == [report]
     assert (root / ".zeroscope/audit/events.jsonl").read_bytes() == before
 

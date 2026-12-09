@@ -49,9 +49,13 @@ from zeroscope.ui.views import (
     sort_findings,
     values,
 )
+from zeroscope.ui.views import records as show_records
 
 app = typer.Typer(
-    help="Organize security assessment work locally.",
+    help=(
+        "Organize security assessment work locally. OSCP+ compliance is not confirmed; "
+        "do not use ZeroScope during the exam."
+    ),
     no_args_is_help=True,
     add_completion=False,
     cls=AuditedGroup,
@@ -175,10 +179,22 @@ def audit_command(ctx: typer.Context, workspace: WorkspaceOption = Path(".")) ->
 
 def _show_audit_check(result: dict) -> None:
     console.print(f"Audit: {result['status']}")
-    for reference in result.get("file_references", []):
-        console.print(Text(safe(json.dumps(reference, ensure_ascii=False, sort_keys=True))))
-    for issue in result["issues"]:
-        console.print(Text(safe(json.dumps(issue, ensure_ascii=False, sort_keys=True))))
+    console.print(
+        "Audit cannot guarantee that all original outputs were captured or retained; "
+        "review the evidence and documentation manually."
+    )
+    issues = result["issues"]
+    # A discrepancy can contain the entire reference; display it once without losing fields.
+    references = [
+        reference
+        for reference in result.get("file_references", [])
+        if not any(
+            all(key in issue and issue[key] == value for key, value in reference.items())
+            for issue in issues
+        )
+    ]
+    show_records(console, "References", references)
+    show_records(console, "Issues", issues)
 
 
 @audit_app.command("check")
@@ -207,8 +223,11 @@ def audit_permissions(workspace: WorkspaceOption = Path(".")) -> None:
     except (WorkspaceError, OSError, ValueError) as exc:
         _show_error(exc)
     console.print(f"Permissions: {result['status']}")
-    for issue in result["issues"]:
-        console.print(Text(safe(json.dumps(issue, ensure_ascii=False, sort_keys=True))))
+    if result["status"] == "unverified":
+        console.print("Permissions could not be verified on this platform.")
+    if result["issues"]:
+        console.print("Existing files were not changed; review permissions and links manually.")
+    show_records(console, "Permission issues", result["issues"])
     if result["status"] != "no-issues-detected":
         raise typer.Exit(code=1)
 
@@ -239,6 +258,10 @@ def audit_export(
     except (WorkspaceError, ImportDataError, OSError, ValueError) as exc:
         _show_error(exc)
     console.print(Text.assemble(("Audit package written: ", "green"), safe(output)))
+    console.print(
+        "The audit package cannot guarantee that all original outputs were captured or retained; "
+        "review it manually."
+    )
 
 
 @report_app.callback()

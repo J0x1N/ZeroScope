@@ -214,9 +214,7 @@ def test_a_run_without_any_import_still_shows_its_steps(root, monkeypatch):
             return b"", b"nmap: failure\n"
 
     fake_tools(monkeypatch, b"", behaviour=broken)
-    result = invoke(
-        ["scan", TARGET, "--ports-only", "--web-url", f"http://{TARGET}", "-w", str(root)]
-    )
+    result = invoke(["scan", TARGET, "--ports-only", "-w", str(root)])
     assert result.exit_code == 1, (result.output, result.exception)
     assert "Nmap failed" in result.output and "Traceback" not in result.output
 

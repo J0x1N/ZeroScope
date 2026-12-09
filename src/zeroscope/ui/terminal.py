@@ -3,11 +3,11 @@
 import unicodedata
 
 from rich.console import Console
-from rich.panel import Panel
 from rich.text import Text
 
 console = Console()
 error_console = Console(stderr=True)
+EXAM_NOTICE = "OSCP+: compliance not confirmed. Do not use ZeroScope during the exam."
 
 
 def safe(value: object) -> str:
@@ -23,6 +23,13 @@ def safe(value: object) -> str:
 
 
 def show_banner() -> None:
-    title = Text("ZEROSCOPE", style="bold green")
-    title.append("\nDiscover. Enumerate. Understand.", style="dim")
-    console.print(Panel(title, border_style="green", expand=False))
+    # Import here because overview uses the shared safe renderer above.
+    from rich.rule import Rule
+
+    from zeroscope.ui.overview import Look, header
+
+    look = Look(console)
+    look.width = min(look.width, 100)
+    header(look, "recorded")
+    look.out(Rule(style="dim", characters="─" if look.g["sep"] == "·" else "-"))
+    look.out(Text(EXAM_NOTICE, style="yellow"))

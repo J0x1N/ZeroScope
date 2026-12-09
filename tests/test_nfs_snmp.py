@@ -127,12 +127,12 @@ def test_discovery_carries_no_community_or_user():
 @pytest.mark.parametrize(
     "programs, skip, expected",
     [
-        (["mountd v3 tcp/20048"], (), [("rpc", 111, None), ("nfs", 20048, "3")]),
+        (["mountd v3 tcp/20048"], (), [("rpc", 111, None)]),
         (["mountd v3 tcp/20048"], ("nfs",), [("rpc", 111, None)]),
         (["nfs v3 tcp/2049"], (), [("rpc", 111, None)]),
     ],
 )
-def test_exports_are_asked_only_after_the_portmapper_names_mountd(
+def test_exports_are_never_asked_after_the_portmapper_names_mountd(
     tmp_path, monkeypatch, programs, skip, expected
 ):
     asked = []

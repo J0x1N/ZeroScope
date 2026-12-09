@@ -172,6 +172,8 @@ def run(
     variant: str | None = None,
 ) -> dict:
     """Perform one fixed query, retaining the exact bytes sent and received."""
+    if probe == "nfs":
+        raise ExecutionError("NFS export enumeration is disabled.")
     root = workspace_root(root)
     target, port = validate(target, port)
     expected = {"starttls": tuple(metadata.MAIL), "nfs": MOUNT_VERSIONS}.get(probe, (None,))

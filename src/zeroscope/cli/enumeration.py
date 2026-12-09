@@ -58,7 +58,7 @@ DISABLED = (
     "vulnerability scanning, SNMP queries (community strings), SMB share and user listing, "
     "FTP/SMB login attempts, DNS zone transfers, NFS export listing, NTLM or CredSSP exchanges. "
     "Version detection (-sV) runs by default on open ports with a reviewed probe set and no NSE "
-    "script. UDP is scanned only on request (scan --udp, or the udp command)."
+    "script. Nmap UDP scanning is disabled because its effective payloads are not verified."
 )
 
 TargetArgument = Annotated[str, typer.Argument(help="One explicitly authorized IP address.")]
@@ -650,22 +650,9 @@ CATALOGUE = {
     "dns": "DNS reverse lookup on the target with recursion disabled",
     "rdp": "RDP security negotiation and certificate; no logon",
     "rpc": "portmapper list of RPC programs",
-    "nfs": "if the portmapper lists mountd, its export list (nothing is mounted)",
-    "snmp": "with --udp and 161 open: one SNMPv3 engine discovery (no community, no user)",
+    "nfs": "disabled: no NFS export listing",
+    "snmp": "not run: Nmap UDP scanning is disabled",
 }
-
-
-SNMP_PORT = 161
-
-
-def _snmp_after_udp(session: Session, authorize: Callable[[list[str]], None]) -> None:
-    """One engine discovery, only when the UDP scan got an answer from the SNMP port."""
-    if not session.udp or SNMP_PORT not in session.udp.get("open", ()):
-        return
-    authorize([f"snmp udp/{SNMP_PORT}: one SNMPv3 engine discovery; no community, no user"])
-    session.probe("snmp", SNMP_PORT, required=False, tentative=True)
-    record = session.records[-1]
-    session.operation("snmp", SNMP_PORT, record.status, record.detail)
 
 
 def _check_earlier_origins(session: Session, ports: set[int]) -> None:
@@ -735,7 +722,6 @@ def _plan_lines(
     follow_words: wordlists.Wordlist | None,
     detect: bool,
     probe_unknown: bool,
-    udp: bool = False,
     check_references: bool = False,
     metadata_only: bool = False,
 ) -> list[str]:
@@ -746,11 +732,6 @@ def _plan_lines(
         if detect
         else "Nmap TCP connect inventory; no -sV, no NSE: service names stay port labels"
     ]
-    if udp:
-        lines.append(
-            f"UDP: {len(nmap_execution.UDP_PORTS)} common ports (reviewed payloads; no version "
-            "detection)"
-        )
     if origin:
         extra = " + GET /, GET /robots.txt, OPTIONS" if get else ""
         gobuster = f" + gobuster ({words.entries} entries)" if words is not None else ""
@@ -760,7 +741,9 @@ def _plan_lines(
     if ports_only:
         lines.append("Follow-up queries disabled (--ports-only)")
         return lines
-    kinds = [kind for kind in selection.KINDS if kind not in skipped]
+    kinds = [
+        kind for kind in selection.KINDS if kind not in skipped and kind not in {"nfs", "snmp"}
+    ]
     lines.append("Then, on open ports only: " + (", ".join(kinds) or "nothing (all skipped)"))
     if probe_unknown and kinds:
         lines.append("Unrecognised open ports: passive greeting read, then HTTP and HTTPS")
@@ -847,7 +830,7 @@ def scan(
         bool,
         typer.Option(
             "--udp",
-            help=f"Also scan {len(nmap_execution.UDP_PORTS)} common UDP ports (needs privileges).",
+            help="Disabled: effective Nmap UDP payloads have not been verified.",
         ),
     ] = False,
     resume: Annotated[
@@ -911,6 +894,31 @@ def scan(
 ) -> None:
     """Examine the TCP ports of one authorized IP, identify services and query them."""
     try:
+        if ports_only:
+            incompatible = [
+                name
+                for name, enabled in (
+                    ("--service-detection", service_detection is True),
+                    ("--udp", udp),
+                    ("--web-url", web_url is not None),
+                    ("--tls-port", tls_port is not None),
+                    ("--get", get),
+                    ("--check-references", check_references),
+                    ("--wordlist", wordlist is not None),
+                    ("--domain", domain is not None),
+                    ("--skip", bool(skip)),
+                    ("--resume", resume),
+                )
+                if enabled
+            ]
+            if incompatible:
+                raise nmap_execution.ExecutionError(
+                    "--ports-only cannot be combined with " + ", ".join(incompatible) + "."
+                )
+        if udp:
+            raise nmap_execution.ExecutionError(
+                "Nmap UDP scanning is disabled: effective payloads are not verified."
+            )
         if metadata_only and (get or check_references or wordlist or gobuster_method != "HEAD"):
             raise nmap_execution.ExecutionError(
                 "--metadata-only excludes --get, --check-references and Gobuster."
@@ -1051,7 +1059,6 @@ def scan(
                     follow_words=follow_words,
                     detect=detect,
                     probe_unknown=probe_unknown,
-                    udp=udp,
                     check_references=check_references,
                     metadata_only=metadata_only,
                 )
@@ -1080,9 +1087,6 @@ def scan(
             say("Planned command, if ports are open: nmap " + " ".join(probe))
         else:
             console.print("Service names are port-based guesses; no NSE or version probes are run.")
-        if udp:
-            datagrams = nmap_execution.plan(selected.target, nmap_execution.UDP, limits=limits)
-            say("Planned command (UDP): nmap " + " ".join(datagrams.arguments))
         if not ports_only:
             console.print("Follow-ups on open ports only, shown exactly before they run:")
             for kind, text in CATALOGUE.items():
@@ -1193,14 +1197,6 @@ def scan(
             )
             if check_references and previous and previous.get("references") != "all":
                 _check_earlier_origins(session, {port for kind, port in done if kind == "web"})
-        if udp and result.silent:
-            session.records.append(
-                Record(discovery.UDP_LABEL, "not run", "the target stopped answering")
-            )
-        elif udp:
-            session.udp = discovery.udp(session, selected.target, limits, authorize)
-            if not ports_only and "snmp" not in skipped:
-                _snmp_after_udp(session, authorize)
         return not result.imports
 
     _execute(session, work, report_count=explicit, overview=True)
@@ -1403,28 +1399,10 @@ def udp_command(
     ] = None,
     load: Load = "normal",
 ) -> None:
-    """Scan a bounded set of common UDP ports: no version detection, no elevation."""
+    """Nmap UDP scanning is disabled pending verification of its effective payloads."""
     try:
-        budget = budgets.resolve(load)
-        limits = nmap_execution.Limits(
-            max_rate or min(budget.rate, nmap_execution.UDP_MAX_RATE), budget.parallelism
-        ).validate()
-        selected = nmap_execution.plan(target, nmap_execution.UDP, limits=limits)
-
-        def work(session: Session) -> None:
-            session.udp = discovery.udp(
-                session,
-                selected.target,
-                limits,
-                lambda lines: _record_authorization(session.root, session.target, lines),
-            )
-
-        _single(
-            selected.target,
-            workspace,
-            dry_run,
-            lambda: _planned(["nmap " + " ".join(selected.arguments)]),
-            work,
+        raise nmap_execution.ExecutionError(
+            "Nmap UDP scanning is disabled: effective payloads are not verified."
         )
     except ERRORS as exc:
         show_error(exc)
@@ -1514,7 +1492,7 @@ def doctor(workspace: SelectedWorkspace = None) -> None:
     try:
         say(f"Nmap files: reviewed ({nmapdata.verify(binary).release.name})")
     except ERRORS as exc:
-        warn(f"Nmap files: {exc} Version detection and UDP scanning will not run.")
+        warn(f"Nmap files: {exc} Version detection will not run.")
     root = None
     try:
         if workspace is not None or (Path.cwd() / MARKER).is_file():
@@ -1538,7 +1516,7 @@ def doctor(workspace: SelectedWorkspace = None) -> None:
             except ERRORS as exc:
                 warn(str(exc))
     say(f"TLS, greeting and SMB negotiation: Python ssl/socket; {ssl.OPENSSL_VERSION}")
-    say(f"UDP scan (optional): {nmap_execution.privilege_note(binary)}")
+    say("Nmap UDP scan: disabled; effective payloads have not been verified.")
     words, source = wordlists.default_path()
     shown = words if words is not None and words.is_file() else "not available"
     say(f"Default web wordlist: {shown} ({source})")

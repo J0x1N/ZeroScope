@@ -776,5 +776,5 @@ def test_the_overview_puts_open_ports_and_gaps_first(root, monkeypatch, answerin
     first = text.split("PORTS AND SERVICES")[0]
     assert "2222 SSH" in first and "3000 http" in first and "INCOMPLETE COVERAGE" in first
     assert text.index("PORTS AND SERVICES") < text.index("KEY HIGHLIGHTS")
-    assert f"zeroscope udp {TARGET}" in text
+    assert f"zeroscope udp {TARGET}" not in text
     assert overview_ui.HIGHLIGHTS_SHOWN == 10

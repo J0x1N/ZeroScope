@@ -48,8 +48,7 @@ MAX_RATE = 500
 PARALLELISM_RANGE = (1, 256)
 RATE_RANGE = (1, 5000)
 
-# Version detection (-sV) and the UDP profile run with ZeroScope's reduced data directory
-# (execution.nmapdata): no NSE script is available to them and only reviewed probes are sent.
+# Version detection (-sV) uses a reduced data directory. Nmap UDP execution is disabled.
 SERVICE_DETECTION = "service-detection"
 SERVICE_TIMEOUT = 3600
 MAX_PROBED_PORTS = 200
@@ -248,6 +247,8 @@ def run_operation(
     limits: Limits | None = None,
 ) -> Result:
     """Execute only a predefined version, inventory or identification operation, audited."""
+    if operation == UDP:
+        raise ExecutionError("Nmap UDP scanning is disabled: effective payloads are not verified.")
     try:
         root = workspace_root(root)
     except WorkspaceError as exc:

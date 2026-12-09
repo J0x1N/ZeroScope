@@ -4,7 +4,7 @@
 
 ZeroScope is a local-first tool for organizing and documenting security assessment work. One
 command examines all 65,535 TCP ports of a single explicitly authorized IP, identifies the
-services on the open ones, runs a closed set of descriptive queries on them, stores every output with its SHA-256 in a local SQLite
+services on the open ones, runs a closed set of descriptive queries on them, stores captured output with its SHA-256 in a local SQLite
 workspace, and records a private audit trail. It also imports previously collected Nmap XML,
 Gobuster text and HTTP responses. ZeroScope does not perform exploitation, automated vulnerability
 detection, credential attacks, or AI/API integration.
@@ -17,12 +17,14 @@ ZeroScope is licensed under the [MIT License](LICENSE).
 > development is allowed under stated conditions, including no AI or LLM in the tool. We have
 > not independently verified that correspondence. It is not approval of ZeroScope; check the
 > current rules and your exam instructions with OffSec.
+> **Do not use ZeroScope during the exam:** no separately isolated local-only variant has been
+> verified. See [the final review](docs/OSCP_FINAL_REVIEW.md).
 
 ## Quick start
 
 ```sh
 zeroscope doctor                       # which external tools are available
-zeroscope scan 192.0.2.10 --dry-run    # preview: no tools, no traffic, nothing created
+zeroscope scan 192.0.2.10 --dry-run    # preview: no tools or traffic; an existing workspace may be audited
 zeroscope scan 192.0.2.10              # from any directory
 zeroscope scan 192.0.2.10 --wordlist ./paths.txt
 ```
@@ -32,9 +34,8 @@ A default scan takes minutes rather than seconds: it puts quality of the result 
 the load on the target bounded (see [Load on the target](#load-on-the-target)).
 Running the command with a target **is** the authorization: `scan` shows the workspace, scope,
 dependencies and exact commands, then runs the configured flow without asking per tool or stage.
-Safety comes from technical validation (one literal IP, a closed operation catalogue, origin
-checks on every request, no automatic scope expansion), the full audit log and `--dry-run`, not
-from repeated questions. While it runs it prints one calm line per step; it ends with an
+Technical validation limits scope, but the audit log and `--dry-run` do not guarantee safety or
+complete original output. While it runs it prints one calm line per step; it ends with an
 overview of what was found, what was not covered and where the evidence is (see
 [Terminal output](#terminal-output)). Add `-v` for the full command, file and response detail.
 
@@ -118,9 +119,7 @@ zeroscope scan 192.0.2.10 --profile tcp-common -w /path/to/workspace
 zeroscope scan 192.0.2.10 --ports-only
 zeroscope scan 192.0.2.10 --max-rate 200 --max-parallelism 16
 zeroscope scan 192.0.2.10 --load low --max-connections 4
-zeroscope scan 192.0.2.10 --udp
 zeroscope scan 192.0.2.10 --resume
-zeroscope udp 192.0.2.10
 zeroscope windows -w /path/to/workspace
 zeroscope scan 192.0.2.10 --no-service-detection --no-wordlist
 zeroscope scan 192.0.2.10 --skip ldap --skip greeting
@@ -156,10 +155,11 @@ or DNS answers are recorded but never queried.
    is recorded in the audit log together with the displayed plan.
 3. **Port discovery** with the selected Nmap profile, `tcp-full` unless you choose another.
 4. **Service identification** (`nmap -sV`, reviewed probes only) on the ports found open, and
-   only on them. With `--udp`, the [UDP port set](#udp) is scanned after the TCP queries.
+   only on them. Nmap UDP scanning is disabled pending verification of its effective payloads.
 5. **Follow-up selection** from the open ports, shown with their exact arguments and recorded as
    part of the authorization. There is no second question; use `--ports-only` or `--skip KIND` to
-   leave queries out.
+   leave queries out. `--ports-only` rejects explicit service detection, UDP, web, TLS, domain,
+   wordlist, skip, reference and resume options that are incompatible with that scope.
 6. **Queries**, one at a time; each result is imported and a failure does not discard earlier ones.
 7. **Analysis and overview.** The same deterministic analysis as `analyze`, then the overview
    described under [Terminal output](#terminal-output). A run summary (profile, outcome, duration,
@@ -180,8 +180,7 @@ queries. Otherwise the usual meaning of the port number does:
 | 389, 3268 (cleartext), 636, 3269 (TLS) | `ldap` |
 | 53 | `dns` |
 | 3389 | `rdp` |
-| 111 | `rpc`; then the export list of `mountd`, if the portmapper registers it on TCP |
-| UDP 161 found open by `--udp` | `snmp` (one SNMPv3 engine discovery) |
+| 111 | `rpc`; NFS export listing is disabled |
 
 An open port that matches neither is still looked at (except with `tcp-basic`): a passive greeting
 read and, only if the server does not speak first, HTTP and then HTTPS. Silence there is recorded
@@ -273,7 +272,7 @@ a removed probe or a script would recognise stays unidentified, and the overview
 queried. Names marked `probed` are what Nmap concluded from the answers, not proof; the product it
 guesses can be wrong (in the lab, dnsmasq was reported as NSD).
 
-**Only reviewed Nmap builds.** Version detection and UDP scanning run only when the executable and
+**Only reviewed Nmap builds.** Version detection runs only when the executable and
 data files match, by SHA-256, Nmap 7.94 (Windows installer from nmap.org) or 7.991+dfsg-1kali1
 (Kali amd64). Otherwise ZeroScope does not start them and says which file differs; TCP discovery
 still runs. `zeroscope doctor` shows the result, and `python scripts/nmap_manifest.py` prints the
@@ -294,12 +293,12 @@ bounds whatever is running.
 | Activity | `--load normal` (default) | `--load low` |
 | --- | --- | --- |
 | Nmap TCP discovery and identification | 500 probes/s, 32 awaiting an answer | 100 probes/s, 8 awaiting |
-| UDP profile | at most 100 probes/s, 32 awaiting | at most 100 probes/s, 8 awaiting |
+| Nmap UDP profile | disabled | disabled |
 | Gobuster (in `scan` and in `web`) | 5 workers, 10 ms per worker | 2 workers, 100 ms per worker |
 | Pause between follow-up queries | none | 1 s |
 | `curl`, sockets, TLS, `dig`, `ldapsearch` | one request at a time; 10 s to connect, 30 s per request | same |
 
-`web` takes `--load`, `--max-rate` and `--max-connections` too, and `udp` takes `--load`: a
+`web` takes `--load`, `--max-rate` and `--max-connections` too: a
 standalone command is not a faster one. Single queries (`banner`, `smb`, `tls`, `dns`, `ldap`) send
 one fixed exchange each.
 
@@ -477,8 +476,8 @@ and review status.
 | `netbios` (scan) | one node status request to UDP 137 | names with their roles, MAC address |
 | `rdp` (scan) | the X.224 negotiation request, then only the TLS handshake | selected security layer, certificate; no CredSSP, NTLM or logon |
 | `rpc` (scan) | portmapper `DUMP`, what `rpcinfo -p` asks | registered programs, versions and ports |
-| `nfs` (scan, after `rpc`) | MOUNT `EXPORT`, what `showmount -e` asks; nothing is mounted | exported paths and the clients allowed |
-| `snmp` (scan `--udp`) | one SNMPv3 engine discovery; **no community string, user or password** | engine identifier, vendor number, boots and uptime |
+| `nfs` | disabled; no export query | historical imported records may remain |
+| `snmp` after Nmap UDP | not run because Nmap UDP is disabled | historical imported records may remain |
 | `dns` | `dig` to the target over TCP with recursion disabled: reverse lookup, `SOA`/`NS` for `--domain`, and three AD SRV queries only with `--ad-srv` | status and records returned |
 | `ldap` | `ldapsearch -x` base-scope read of the rootDSE (anonymous bind), cleartext or `ldaps` (certificate not verified), fixed attribute list | naming contexts, host and server names, functional levels, SASL mechanisms, vendor |
 
@@ -487,18 +486,10 @@ widen a query. Nothing here reads directory entries, files or shares.
 
 ### UDP
 
-UDP is scanned only on request: `scan TARGET --udp`, or `zeroscope udp TARGET`. The set is bounded
-to 22 ports (53, 67, 69, 88, 111, 123, 135, 137, 138, 161, 162, 389, 445, 464, 500, 514, 520, 623,
-1434, 1900, 4500, 5353), at most 100 probes/s, with reviewed Nmap payloads only, no version
-detection and no NSE. Nmap's default payload for SNMP carries the community string `public`; it is
-removed, so UDP 161 receives only an SNMPv3 discovery or an empty datagram.
-
-Results keep Nmap's four states. `closed` means an ICMP port-unreachable answer; `filtered` another
-ICMP refusal; **`open|filtered` means nothing answered and is never counted as closed**. UDP scans
-need raw-socket privileges. ZeroScope never runs `sudo`: without them the step is recorded as
-skipped and the manual command is printed (`sudo nmap -sU --top-ports 100 -oX udp.xml TARGET`,
-then `import nmap udp.xml`). Kali's `nmap` launcher usually has the capability already; `doctor`
-reports what can be known without sending anything.
+Nmap UDP scanning is disabled in both `scan --udp` and `udp`: the effective payload database
+has not been sufficiently verified. Existing UDP evidence can still be imported and inspected;
+its provenance and payloads may be unknown. This does not disable the separate NetBIOS UDP
+follow-up in laboratory scans. The conservative exam recommendation excludes all active operations.
 
 ### Windows and directory services
 
@@ -613,11 +604,19 @@ Commands:
 | `zeroscope inventory [-w PATH]` | Every recorded port with its state, including closed and filtered ones |
 | `zeroscope windows [-w PATH]` | Windows and directory inventory from recorded evidence; no traffic |
 | `zeroscope scan TARGET -v` | Restores the detailed stream: every planned command, evidence file and response |
-| `zeroscope scan TARGET --dry-run` | The exact plan and the tools found; no traffic, nothing created |
+| `zeroscope scan TARGET --dry-run` | The plan and tools found; no traffic or new workspace, but an existing workspace may receive audit events |
 
-The single-purpose commands (`web`, `tls`, `banner`, `smb`, `dns`, `ldap`, `udp`) keep their own output.
+The active single-purpose commands (`web`, `tls`, `banner`, `smb`, `dns`, `ldap`) keep their own output. `udp` is disabled.
 
 ## Execution, evidence and audit
+
+Integrity checks and private audit exports cannot guarantee that every original output was captured
+or retained. Truncation, interruption, omitted bodies and external tools can leave gaps even when
+no discrepancy is detected; review the original evidence and documentation manually. Before
+importing or retaining exam data, review the official rules and obtain clarification where needed.
+Importing a file can copy sensitive or restricted content into SQLite, evidence and audit records;
+redaction or deleting an external original does not remove all copies.
+
 
 External tools receive a fixed argument vector built by ZeroScope, without a shell, with proxy,
 loader-injection, tool-configuration and `LDAP*` environment variables removed. A tool is run only
@@ -654,7 +653,7 @@ protect workspaces, backups and exports; permissions are not encryption.
 
 `doctor` lists tools; with `-w` (or inside a workspace) it also runs and audits their local version
 queries. `--dry-run` runs no tool, opens no connection and creates no workspace; it is recorded
-when an existing workspace is used. `scan`, `web`, `tls`, `banner`, `smb`, `dns`, `ldap` and `udp` update
+when an existing workspace is used. `scan`, `web`, `tls`, `banner`, `smb`, `dns` and `ldap` update
 the analysis automatically; run `analyze` after manual imports.
 
 ## Lab test

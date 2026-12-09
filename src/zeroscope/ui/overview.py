@@ -21,7 +21,7 @@ from rich.text import Text
 from zeroscope.overview import webmap, webtech, windows
 from zeroscope.overview.correlate import source_description
 from zeroscope.overview.model import Block, Highlight, Overview, PortRow, WebOrigin, WebRow
-from zeroscope.ui.terminal import safe
+from zeroscope.ui.terminal import EXAM_NOTICE, safe
 
 MAX_WIDTH = 118
 NARROW = 64  # below this tables become stacked lines
@@ -68,7 +68,7 @@ class Look:
 
     def __init__(self, console: Console):
         self.console = console
-        self.width = max(40, min(console.width, MAX_WIDTH))
+        self.width = max(1, min(console.width, MAX_WIDTH))
         utf = (console.encoding or "").lower().replace("-", "").startswith("utf")
         self.g = UNICODE if utf and not console.options.ascii_only else PLAIN
 
@@ -145,8 +145,6 @@ def header(look: Look, status: str, verdict: str | None = None) -> None:
     grid.add_column(ratio=1)
     grid.add_column(justify="right", no_wrap=True)
     title = Text("ZEROSCOPE", style="bold cyan")
-    if look.width >= 60:
-        title.append("  Discover. Enumerate. Understand.", style="dim")
     state = Text(f"v{version('zeroscope')} {g['sep']} ", style="dim")
     state.append(f"{g['dot']} {status}", style=STATUS_STYLE.get(status, "dim"))
     if verdict and look.width >= 70:  # narrower: the Coverage row below says it
@@ -154,6 +152,13 @@ def header(look: Look, status: str, verdict: str | None = None) -> None:
         state.append(f" {g['sep']} ", style="dim")
         word = "no known gaps" if verdict == "no known gaps" else f"coverage {verdict}"
         state.append(word, style=VERDICT_STYLE[verdict])
+    slogan = "  Discover. Enumerate. Understand."
+    if look.width >= len(title.plain) + len(slogan) + len(state.plain) + 2:
+        title.append(slogan, style="dim")
+    if look.width < 40:
+        look.out(title)
+        look.out(state)
+        return
     grid.add_row(title, state)
     look.out(grid)
 
@@ -221,7 +226,8 @@ def _coverage_text(look: Look, data: Overview) -> Text:
     if gaps.unfinished:
         text.append(look.fit(": " + "; ".join(gaps.unfinished)))
     if gaps.not_requested:
-        text.append(look.fit(f"\nNot requested: {'; '.join(gaps.not_requested)}"), style="dim")
+        text.append("\nNot requested: ", style="dim")
+        text.append(look.fit("; ".join(gaps.not_requested)), style="dim")
     return text
 
 
@@ -243,6 +249,14 @@ def target_panel(look: Look, data: Overview) -> None:
     if data.names:
         rows.append(("Names", Text(look.fit(", ".join(data.names[:4])))))
     grid = Table.grid(padding=(0, 2))
+    if look.width < 45:
+        grid.add_column(overflow="fold")
+        for label, value in rows:
+            item = Text(label + "\n", style="dim")
+            item.append_text(value)
+            grid.add_row(item)
+        look.out(Panel(grid, box=box.ROUNDED, border_style="dim", padding=(0, 1), expand=True))
+        return
     grid.add_column(no_wrap=True)
     grid.add_column(ratio=1, overflow="fold")
     for label, value in rows:
@@ -300,11 +314,11 @@ def cards(look: Look, data: Overview, total: int) -> None:
             f"{ev.imports} imports",
             f"{look.g['fail']} {len(ev.damaged)} damaged"
             if ev.damaged
-            else f"{look.g['ok']} verified",
-            "red" if ev.damaged else "green",
+            else f"{ev.verified}/{ev.imports} verified",
+            "red" if ev.damaged else "green" if ev.verified == ev.imports else "yellow",
         ),
     ]
-    per_row = 6 if look.width >= 96 else 3 if look.width >= 60 else 2
+    per_row = 6 if look.width >= 96 else 3 if look.width >= 60 else 2 if look.width >= 44 else 1
     for start in range(0, len(items), per_row):
         grid = Table.grid(expand=True, padding=(0, 1))
         chunk = items[start : start + per_row]
@@ -358,7 +372,7 @@ def highlights(look: Look, data: Overview, show_all: bool) -> None:
 
 
 def _service_text(row: PortRow) -> Text:
-    name = safe(row.service or "-")
+    name = safe(row.service or "unknown")
     if row.confirmed:
         return Text(name, style="bold green")
     if row.tentative:
@@ -425,7 +439,10 @@ def _no_open_ports(data: Overview) -> str:
 
 def inventory(look: Look, data: Overview, show_all: bool = False) -> None:
     g, stats = look.g, data.stats
-    section(look, "Ports and services", "green = answered; grey? = port label")
+    section(look, "Ports and services")
+    look.out(
+        Text("? = port label; tentative = indication; product/version: see source", style="dim")
+    )
     rows = data.ports if show_all else data.open_ports
     if rows:
         render_ports(look, rows)
@@ -943,9 +960,6 @@ def evidence(look: Look, data: Overview) -> None:
         ("Audit", f"zeroscope audit export --private --output audit.zip -w {quoted}"),
     ):
         look.out(_pair(label, Text(look.fit(command), style="dim"), 8))
-    if data.run.profile and not any(row.protocol == "udp" for row in data.ports):
-        command = f"zeroscope udp {data.target} -w {quoted}"
-        look.out(_pair("UDP", Text(look.fit(command), style="dim"), 8))
 
 
 def render(
@@ -959,6 +973,7 @@ def render(
     look = Look(console)
     header(look, status, data.gaps.verdict)
     look.out(Rule(style="dim", characters="─" if look.g is UNICODE else "-"))
+    look.out(Text(EXAM_NOTICE, style="yellow"))
     target_panel(look, data)
     warnings_panel(look, data)
     cards(look, data, len(data.highlights))

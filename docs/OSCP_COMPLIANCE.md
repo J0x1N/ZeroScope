@@ -1,5 +1,11 @@
 # OSCP+ compliance
 
+> **Conservative hardening:** NFS export enumeration and Nmap UDP scanning are disabled.
+> `--ports-only` rejects incompatible active options. Other active operations remain available,
+> so there is no verified isolated local-only variant and ZeroScope should not be used during
+> the exam. [The final review](OSCP_FINAL_REVIEW.md) is a historical review of the earlier
+> behavior; later historical descriptions below are not current behavior or exam approval.
+
 **Compatibility with OSCP+ rules and specific approval of ZeroScope are not confirmed.**
 ZeroScope is not represented as approved or permitted for use during an exam.
 
@@ -116,7 +122,7 @@ arguments. This is the complete catalogue; no command accepts free-form tool arg
 | --- | --- |
 | Nmap `tcp-full` (default), `tcp-common`, `tcp-basic` | TCP connect scan at no more than 500 probes/s and 32 outstanding (configurable); no NSE, UDP or OS detection |
 | Nmap service identification | `-sT -sV --datadir` on the open ports only: reviewed probes, no NSE script ([review](#nmap-version-detection-review)); on by default except for `tcp-basic` and `--ports-only` |
-| Nmap UDP profile (only with `--udp` or `udp`) | `-sU --datadir` on 22 fixed ports, at most 100 probes/s; reviewed payloads, no `-sV`, no NSE |
+| Nmap UDP profile | Disabled: effective payloads have not been verified |
 | curl | `HEAD /`, `GET /`, `GET /robots.txt`, `OPTIONS /`; no redirects |
 | curl, content and references | `GET /sitemap.xml`, `/.well-known/security.txt`, one path that should not exist, and the same-origin scripts, source maps and redirect targets of stored pages; with `--check-references` also links and listed or API-looking paths. No query strings, form targets, write operations or action-like names; at most 500 per origin by default |
 | Gobuster `dir` | `HEAD` or `GET` of the paths in a wordlist (dirb `common.txt` by default in `scan`), on the authorized origin only; 5 threads by default |
@@ -128,8 +134,8 @@ arguments. This is the complete catalogue; no command accepts free-form tool arg
 | NetBIOS | one node status request to UDP 137 when 139 or 445 is open |
 | RDP | X.224 negotiation request; when TLS or CredSSP is selected, only the TLS handshake |
 | RPC | one portmapper `DUMP` call |
-| NFS | when the portmapper registers `mountd` on TCP, one MOUNT `EXPORT` call (`showmount -e`); nothing is mounted |
-| SNMP (only after `scan --udp` finds 161 open) | one SNMPv3 engine discovery (RFC 3414); no community, user or password |
+| NFS export enumeration | Disabled, including automatic follow-up after RPC |
+| SNMP after UDP scan | Not run: Nmap UDP scanning is disabled |
 | dig | reverse lookup of the target, optional `SOA`/`NS` of a user-supplied zone; `dns --ad-srv --domain` adds three fixed AD SRV queries; no recursion or transfer |
 | ldapsearch | anonymous base-scope read of the rootDSE, cleartext or LDAPS (certificate not verified); fixed attributes |
 
@@ -145,8 +151,8 @@ review is the developer's engineering review, not an OffSec determination. No pr
 against a Microsoft Windows server: the Active Directory results come from a Samba AD domain
 controller, which implements the same protocols with different software.
 
-No operation takes a user name or a password. Everything below needs only network reach to the
-port, except UDP discovery, which needs the privileges Nmap needs for `-sU`.
+No operation takes a user name or a password. Nmap UDP discovery and NFS export listing are
+disabled. The test descriptions below include historical results from before those blocks.
 
 | Protocol | Information collected | Operation | Possible side effects | Limits | Tested |
 | --- | --- | --- | --- | --- | --- |
@@ -158,10 +164,10 @@ port, except UDP discovery, which needs the privileges Nmap needs for `-sU`.
 | SMB / NetBIOS | dialect, signing; names, roles, MAC | `NEGOTIATE`; node status | logged | no session, so no shares or users | real (Samba, also as AD controller) |
 | LDAP / LDAPS | rootDSE attributes | anonymous base search | logged anonymous bind | no directory entries | real (OpenLDAP, Samba AD) |
 | Kerberos | whether a KDC answers | Nmap `Kerberos` probe: an AS-REQ for a principal that does not exist | a failed request in the KDC log | no user enumeration, no ticket requests for real principals | real (Samba AD KDC) |
-| RPC / NFS | registered programs; export paths and allowed clients | portmapper `DUMP`; MOUNT `EXPORT` when `mountd` is registered on TCP | logged | nothing is mounted or read; MS-RPC endpoints are not queried | real (rpcbind, NFS-Ganesha) |
+| RPC / NFS | registered programs | portmapper `DUMP`; NFS export listing disabled | logged | nothing is mounted or read; MS-RPC endpoints are not queried | RPC real; NFS tests are historical |
 | RDP | security layer, certificate | negotiation and handshake | logged connection | no logon; Nmap names xrdp "Microsoft Terminal Service", so that product name is not proof of Windows | real (xrdp) and fictional |
 | WinRM | HTTP headers, authentication offered | web queries without enumeration | logged | no request to the WS-Management service itself | unit |
-| SNMP | engine ID and vendor number | one SNMPv3 engine discovery, after `scan --udp` finds 161 open | the agent may count an unknown engine | no community, user or object read; the standalone `udp` command only reports the port | real (Net-SNMP) |
+| SNMP | historical engine ID and vendor number | not run after UDP: Nmap UDP is disabled | historical data may remain | no community, user or object read | historical (Net-SNMP) |
 | Databases | product/version when a probe matches | Nmap probes (for example Redis `INFO`, memcached `stats`, MongoDB status, MS SQL pre-login, Oracle TNS version) | logged connection; these read server status without credentials | no login, no queries | real (MariaDB, PostgreSQL, Redis, memcached); others not tested |
 | TLS | protocol, cipher, certificate | one handshake | logged | trust is not verified | real (OpenLDAP, Postfix, Dovecot) and fictional |
 
@@ -249,7 +255,7 @@ enumeration:
 | No scope expansion from redirects, names, certificates or DNS | The ban on a base path in `--url`; other routes of the same origin may be enumerated |
 | Entries that would change protocol, host or port, or that carry a query, fragment, backslash, control character or NUL, are reported and skipped | The 1–10 thread and 100 ms delay ceilings (now 1–100 threads, optional delay) |
 | Dot segments (`.`, `..`, `...`, encoded or `;`-parametrized forms) are not requested: they are traversal syntax, not names | Rejection of lists as a whole when a single entry is unusable (unusable entries are skipped and listed; `--strict-wordlist` restores abort) |
-| Complete audit of commands, wordlist hash and snapshot, rejected entries and output; `--dry-run` | |
+| Audit of commands, wordlist hash and captured output; `--dry-run` | Completeness of original output is not guaranteed |
 
 Names that merely contain dots or start with one, such as `.svn`, `.git`, `.well-known`, `.htaccess`,
 `..foo` or `a..b`, are ordinary path text and are requested. Every request URL is built with a URL
@@ -268,7 +274,7 @@ attack or test credentials, spoof or poison, generate payloads, or integrate AI 
 | NSE scripts, including the `version` category | selection by ZeroScope is not possible for `version`; none is available to the run |
 | Nmap probes outside the fixed list | some ask a server to compile, print, list jobs or log in; the rest were not reviewed |
 | Version probes and queries on sensitive ports and services | printers print what they receive; controllers and brokers can be disturbed or disclose messages |
-| UDP version detection and UDP outside the 22-port set | not reviewed; Nmap's default UDP payloads include the SNMP community `public` |
+| Nmap UDP scanning | disabled because the effective payload database has not been verified |
 | SNMP reads (any OID) | require a community string or a user; supplying or guessing one is credential testing |
 | SMB shares, users, anonymous sessions; NTLM or CredSSP messages | access through a session, or authentication |
 | FTP or other logins, including anonymous | authentication |
@@ -334,7 +340,7 @@ in an exam is the candidate's determination**; each one can be turned off.
 
 ## Advanced reconnaissance review
 
-This review **changed network behaviour**:
+Historical review; Nmap UDP is now disabled. This review **changed network behaviour**:
 
 | Change | Traffic | Safeguard |
 | --- | --- | --- |
@@ -350,7 +356,7 @@ observation is classified as a vulnerability.
 
 ## Enumeration depth and precision review
 
-This review **changed network behaviour**:
+Historical review; NFS exports and Nmap UDP are now disabled. This review **changed network behaviour**:
 
 | Change | Traffic | Safeguard |
 | --- | --- | --- |
@@ -392,8 +398,8 @@ usual `safe`/`intrusive` meaning. Reading the installed scripts (46 in Nmap 7.94
 on whatever port a service is recognised, and `skypev2-version` and `rpc-grind` start on **any**
 open port. No documented option disables them.
 
-**What ZeroScope does instead.** Nmap reads its data files from `--datadir` first. For `-sV` and
-`-sU`, ZeroScope builds a directory in the workspace holding an empty `scripts/script.db`, a
+**What ZeroScope does instead.** Nmap reads its data files from `--datadir` first. For `-sV`,
+ZeroScope builds a directory in the workspace holding an empty `scripts/script.db`, a
 reduced copy of the installed `nmap-service-probes` (its header, including `Exclude`, and only the
 probes in a fixed list: 40 TCP, 13 UDP) and unchanged copies of the other data files those runs can
 read ([integrity review](#nmap-integrity-and-reproducibility-review)). Before each run it asks `nmap --datadir D --script-help
@@ -424,7 +430,7 @@ error. Tracing Nmap 7.94 showed that the earlier two-file directory left `nmap-s
 `nmap-protocols`, `nse_main.lua` and NSE libraries (code that runs even with no script loaded) to
 the installation.
 
-**Reviewed builds.** Version detection and UDP scanning run only with one of:
+**Reviewed builds.** Version detection runs only with one of these builds. Nmap UDP scanning is disabled:
 
 | Build | Provenance checked on 8 December 2026 |
 | --- | --- |

@@ -155,10 +155,7 @@ def describe(
             "certificate; no logon"
         ]
     if step.kind == "rpc":
-        return [
-            prefix + "portmapper DUMP: registered RPC programs; no mount or file access",
-            prefix + "if mountd is registered on TCP, its export list (as showmount -e)",
-        ]
+        return [prefix + "portmapper DUMP: registered RPC programs; NFS exports are not queried"]
     operations = _query_operations(step, domain, ad_srv=ad_srv)
     tool = protocols.TOOLS[step.kind]
     return [
@@ -214,7 +211,7 @@ class Session:
         self.greeted: set[int] = set()  # ports whose server spoke first
         self.throttled: set[str] = set()  # web origins that asked to be queried less
         self.operations: dict[tuple[str, int], dict] = {}  # what applies to which port
-        self.udp: dict | None = None  # coverage of the optional UDP scan
+        self.udp: dict | None = None  # historical UDP coverage in recorded runs
         self.budget = None  # the load budget of a scan (execution.budget)
         self.pause = 0.0  # seconds between follow-ups under a reduced load budget
         self.check_references = False  # request what stored pages link to, not only scripts
@@ -818,10 +815,6 @@ class Session:
         elif step.kind == "rpc":
             self.mountd = None
             self.probe(step.kind, step.port, required=False)
-            if self.mountd and "nfs" not in self.skip:
-                port, version = self.mountd
-                self.probe("nfs", port, required=False, variant=version)
-                self.operation("nfs", port, self.records[-1].status, self.records[-1].detail)
         elif step.kind == "netbios":
             # Silence to a UDP request says nothing about the host.
             self.probe(step.kind, step.port, required=False, tentative=True)

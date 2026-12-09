@@ -531,8 +531,6 @@ def identify(
 
 
 UDP_LABEL = "nmap udp-common"
-UDP_STATES = ("open", "open|filtered", "filtered", "closed")
-MANUAL_UDP = "sudo nmap -sU --top-ports 100 -oX udp.xml {target}"
 
 
 def udp(
@@ -541,73 +539,7 @@ def udp(
     limits: nmap_execution.Limits,
     authorize: Callable[[list[str]], None],
 ) -> dict:
-    """Scan the bounded UDP port set once. No version detection, no elevation of privileges.
-
-    The returned coverage keeps the four states apart: silence is ``open|filtered``, never closed.
-    """
-    asked = port_ranges.spell(port_ranges.from_ports(nmap_execution.UDP_PORTS))
-    coverage = {"ports": asked, "status": "not run", "import": None, "states": {}, "open": []}
-    selected = nmap_execution.plan(target, nmap_execution.UDP, limits=limits)
-    authorize(["nmap " + " ".join(selected.arguments)])
-    say(
-        f"Scanning {len(nmap_execution.UDP_PORTS)} UDP ports (nmap -sU, reviewed payloads only; "
-        "no version detection)..."
+    """Refuse UDP discovery while the effective payloads are not verified."""
+    raise nmap_execution.ExecutionError(
+        "Nmap UDP scanning is disabled: effective payloads are not verified."
     )
-    started = time.monotonic()
-
-    def record(status: str, detail: str) -> None:
-        coverage["status"] = status
-        seconds = time.monotonic() - started
-        coverage["seconds"] = round(seconds, 1)
-        session.records.append(Record(UDP_LABEL, status, detail, seconds))
-        live.step(console, status, UDP_LABEL, detail, seconds)
-
-    try:
-        version = session.version(
-            "nmap",
-            lambda: nmap_execution.detected_version(
-                nmap_execution.run_operation(session.root, "version")
-            ),
-        )
-        result = nmap_execution.run_operation(
-            session.root,
-            nmap_execution.UDP,
-            target=target,
-            tool_version=version,
-            authorized=True,
-            progress=_progress(session.compact, nmap_execution.UDP_TIMEOUT),
-            limits=limits,
-        )
-        session.files(result.files)
-        if nmap_execution.needs_privileges(result):
-            command = MANUAL_UDP.format(target=target)
-            record(
-                "skipped",
-                f"UDP needs raw-socket privileges; ZeroScope does not elevate. Run: {command}",
-            )
-            return coverage
-        coverage["import"] = nmap_execution.import_result(session.root, selected, result)
-    except ERRORS as exc:
-        interrupted = getattr(exc, "status", None) == "interrupted"
-        record("interrupted" if interrupted else "failed", str(exc))
-        if interrupted:
-            warn(str(exc))
-            raise KeyboardInterrupt from exc
-        warn(f"UDP scan failed: {exc}")
-        return coverage
-    except KeyboardInterrupt:
-        record("interrupted", "")
-        raise
-    session.imports.append(coverage["import"])
-    ports = [
-        port
-        for host in nmap.parse(result.stdout).hosts
-        for port in host.ports
-        if port.protocol == "udp"
-    ]
-    states = {state: sum(port.state == state for port in ports) for state in UDP_STATES}
-    coverage["states"] = {state: count for state, count in states.items() if count}
-    coverage["open"] = sorted(port.number for port in ports if port.state == "open")
-    counted = ", ".join(f"{count} {state}" for state, count in coverage["states"].items())
-    record("completed", f"{counted}; import #{coverage['import']}")
-    return coverage
