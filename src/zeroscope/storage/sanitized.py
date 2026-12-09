@@ -12,9 +12,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from zeroscope.core.observations import ImportDataError
+from zeroscope.core.privacy import open_private, reject_symlinks
 from zeroscope.core.workspace import init_workspace
 from zeroscope.reporting.audit import read_events, record_event
-from zeroscope.storage.database import DATABASE
+from zeroscope.storage.database import DATABASE, read_connection
 
 COLUMNS = {
     "imports": "id kind source_path sha256 context imported_at original",
@@ -152,6 +153,10 @@ def sanitized_copy(source: Path, destination: Path) -> Path:
     """Publish a new workspace; the source and its evidence files are never altered."""
     source = source.resolve()
     destination = destination.expanduser().absolute()
+    try:
+        reject_symlinks(destination)
+    except OSError as exc:
+        raise ImportDataError(f"Unsafe destination: {exc}") from exc
     parent = destination.parent.resolve()
     destination = parent / destination.name
     if destination.exists() or destination.is_symlink():
@@ -163,9 +168,7 @@ def sanitized_copy(source: Path, destination: Path) -> Path:
     with closing(sqlite3.connect(":memory:")) as copy:
         if source_db.exists():
             try:
-                with closing(
-                    sqlite3.connect(source_db.as_uri() + "?mode=ro", uri=True)
-                ) as original:
+                with closing(read_connection(source_db)) as original:
                     original.backup(copy)
                 _scrub(copy)
             except sqlite3.Error as exc:
@@ -175,6 +178,8 @@ def sanitized_copy(source: Path, destination: Path) -> Path:
         try:
             init_workspace(stage)
             if source_db.exists():
+                with open_private(stage / DATABASE):
+                    pass
                 copy.execute("VACUUM INTO ?", (str(stage / DATABASE),))
             for event in events:
                 filtered = {key: event[key] for key in EVENT_FIELDS if key in event}
@@ -204,7 +209,7 @@ def sanitized_copy(source: Path, destination: Path) -> Path:
                     ],
                 },
             )
-            destination.mkdir()
+            destination.mkdir(mode=0o700)
             published = True
             for name in ("results", "evidence", "reports", ".zeroscope"):
                 os.rename(stage / name, destination / name)

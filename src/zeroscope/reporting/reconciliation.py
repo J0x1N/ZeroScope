@@ -14,9 +14,9 @@ from pathlib import Path
 
 from zeroscope.core import filelock
 from zeroscope.core.observations import ImportDataError
-from zeroscope.core.workspace import private_directory
+from zeroscope.core.privacy import open_private, private_directory
 from zeroscope.reporting.audit import fingerprint, read_records, record_event
-from zeroscope.storage.database import DATABASE, evidence_state, list_rows
+from zeroscope.storage.database import DATABASE, evidence_state, list_rows, read_connection
 
 _LOCK = threading.Lock()
 
@@ -104,7 +104,7 @@ def inspect(root: Path, verify_files: tuple[Path, ...] = ()) -> dict:
     rows = []
     if db.exists():
         try:
-            with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as connection:
+            with closing(read_connection(db)) as connection:
                 for (message,) in connection.execute("PRAGMA integrity_check"):
                     if message != "ok":
                         issue("sqlite-integrity", detail=message)
@@ -287,7 +287,7 @@ def reconcile(root: Path) -> dict:
     directory = root / ".zeroscope" / "audit"
     private_directory(directory.parent)
     private_directory(directory)
-    with _LOCK, (directory / "reconcile.lock").open("a+b") as guard:
+    with _LOCK, open_private(directory / "reconcile.lock", append=True) as guard:
         filelock.acquire(guard, wait=True)
         try:
             result = inspect(root)

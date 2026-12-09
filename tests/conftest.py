@@ -95,8 +95,9 @@ def detection_output(monkeypatch):
     original = nmap._detection_output
 
     def collect(path, interactive):
-        if path.exists():
+        if path.exists() and path.stat().st_size:
             return original(path, interactive)
+        path.unlink(missing_ok=True)
         (data,) = (path.parents[1] / ".zeroscope" / "nmap-data").iterdir()
         log = f"NSE: Loaded 0 scripts for scanning.\nRead data files from: {data}\n"
         return interactive, log.encode()

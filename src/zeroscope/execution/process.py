@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from zeroscope.core.observations import DuplicateImportError, ImportDataError, Observations
+from zeroscope.core.privacy import open_private
 from zeroscope.execution import runtime
 from zeroscope.execution.nmap import Result
 from zeroscope.execution.runtime import (  # noqa: F401
@@ -99,7 +100,7 @@ def execute(
     files = []
     for label, path, data in inputs:
         try:
-            with path.open("xb") as stream:
+            with open_private(path) as stream:
                 stream.write(data)
             files.append({"type": label, "path": str(path), "sha256": digest(data)})
         except OSError as exc:
@@ -191,7 +192,7 @@ def execute(
     try:
         for label, data in (("stdout", stdout), ("stderr", stderr)):
             path = root / "evidence" / f"{tool}-{event_id}-{label}.bin"
-            with path.open("xb") as stream:
+            with open_private(path) as stream:
                 stream.write(data)
             files.append({"type": label, "path": str(path), "sha256": digest(data)})
         reported = _first_line(stdout, stderr) if operation.startswith("version") else None

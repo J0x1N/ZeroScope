@@ -161,10 +161,11 @@ skipped on Windows).
   directory were created with the umask. They hold unredacted tool output, certificates and
   possibly secrets.
 - **Impact:** readable by other local users on a shared host.
-- **Fix:** `private_directory()`/`harden()` create or tighten them to `0o700` and files to `0o600`
-  on POSIX; older workspaces are tightened when opened. Windows relies on the user profile ACLs
-  (not changed by ZeroScope).
-- **Tests:** `test_workspace_directories_are_private_and_old_ones_are_tightened`,
+- **Current fix:** new directories and files are created with at most `0o700` and `0o600` on
+  POSIX. Older permissions are inspected and reported, never silently tightened. Windows ACLs
+  are not inspected or changed by ZeroScope and have not been independently verified here.
+- **Tests:** `test_workspace_directories_are_private_and_old_modes_are_unchanged` (updated for
+  inspection without automatic changes), `tests/test_privacy.py`, and
   `test_audit_archive_and_restored_evidence_are_owner_only` (POSIX only; skipped on Windows).
 
 ### F-08 — Medium — Unsafe archive and evidence output
@@ -291,7 +292,8 @@ for lack of review, not because they are known to be forbidden.
 - **Not confirmed (OffSec has not approved ZeroScope):** whether OffSec accepts this specific
   tool as a custom script; whether the anonymous LDAP rootDSE read, the SMB2 `NEGOTIATE`, `HTTP
   OPTIONS`, Gobuster volumes or TLS handshakes fall inside what the current guide permits; and
-  the AI-assisted development question, which remains unresolved.
+  the independently unverified user-reported clarification about prior AI-assisted development
+  described in the current OSCP+ document.
 - **Student obligations that the tool cannot discharge:** knowing every function and external
   tool it uses, documenting the full code, commands and outputs in the exam report in the
   required format, and not changing the software during the exam.
@@ -540,3 +542,55 @@ changes to both code and checks cannot reliably be detected. There is no trusted
 signature, secure clock or guarantee against a compromised host. Keep independent protected backups
 and compare against externally retained checksums when stronger assurance is required. Recovery
 cannot reconstruct missing commands, output, or the outcome of an interrupted execution.
+
+## Local evidence privacy and permission inspection (9 December 2026)
+
+New workspace directories and application-created directories use mode `0700`, and new evidence,
+SQLite database files, audit records, lock files, source snapshots, restored evidence, reports and
+private or redacted archives use mode `0600` on POSIX, subject to a more restrictive umask and
+filesystem behaviour. Nmap's temporary XML output is reserved with mode `0600` before the child
+starts. The sanitized workspace is created separately, with a private staging directory and an
+empty private SQLite destination before `VACUUM INTO`. Exports do not overwrite existing archive or
+evidence files; an existing report is updated only when it already contains the expected managed
+markers. Private and redacted archives are separate outputs. A failed archive write removes the
+partial output created by that attempt.
+
+`zeroscope audit permissions -w WORKSPACE` reports group/other permission bits, symbolic links and
+inspection errors recursively in the workspace, including SQLite `-journal`, `-wal` and `-shm`
+files when present. It neither writes audit events nor changes old files or modes. New directories
+are private; old directories are not silently chmodded. On POSIX, writes to an existing SQLite
+database or existing SQLite sidecar with group/other bits set are refused; SQLite reads are also
+refused for these files because a read may create a WAL shared-memory sidecar. Appends to an
+insecure existing audit/lock file and updates to an insecure existing managed report. Review the
+reported paths and repair permissions manually before retrying. This check is not a complete ACL,
+ownership, remote-mount, backup or access-control audit.
+
+Write paths reject symbolic links, including in parent components, and new files are created
+exclusively; these measures do not make a hostile shared filesystem race-free. SQLite opens its own
+path and sidecars after application checks, and Nmap opens its pre-created XML path, so a process
+that can modify the containing directory can race those checks. Hard links, a compromised account,
+privileged processes, a malicious OS, snapshots and backups remain outside this protection. Use
+trusted private parent directories and operating-system access controls. This does not encrypt data
+or make the audit trail immutable.
+
+Each application SQLite write connection requests `temp_store=MEMORY`; the database is created
+owner-only before SQLite opens it, and existing database, journal, WAL and shared-memory paths are
+checked before writes. In the macOS ARM64 POSIX tests, rollback journal, WAL and shared-memory
+files created during transactions were observed as `0600` under umask `000`. Behaviour can depend
+on SQLite's VFS, platform and filesystem; `temp_store=MEMORY` is not a guarantee about every
+possible SQLite or OS temporary file, and crashes can leave sidecars. Inspect them and the underlying
+storage. Other tools and the OS can create caches outside the workspace.
+
+Windows permissions are controlled by ACLs and inheritance; Python mode arguments are not proof
+of a private ACL. ZeroScope does not set or verify Windows ACLs, and POSIX permission tests do not
+validate them. `audit permissions` reports `unverified` on Windows. The link checks there do not
+claim race-free reparse-point protection. Review the workspace and export ACLs with Windows tools
+and test the intended filesystem before relying on them.
+
+Original evidence, unredacted stdout/stderr, HTTP headers and bodies, cookies, authorization tokens,
+file paths, usernames, hostnames, arguments, URLs, source snapshots and reports can contain sensitive
+information. The private audit ZIP deliberately contains originals, source and raw output. The
+redacted ZIP omits some material and uses best-effort redaction; it can still disclose secrets in
+unrecognized formats or metadata. Inspect each export before sharing and keep private and redacted
+outputs distinct. Automatic redaction must not be presented as complete documentation for an exam;
+follow the current rules for acquisition, retention and submission of complete required evidence.

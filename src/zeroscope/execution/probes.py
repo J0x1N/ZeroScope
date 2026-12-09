@@ -19,6 +19,7 @@ from zeroscope.core.observations import (
     Observations,
     ServiceObservation,
 )
+from zeroscope.core.privacy import open_private
 from zeroscope.execution import metadata
 from zeroscope.execution.nmap import ExecutionError, plan
 from zeroscope.execution.tls import store_certificate
@@ -225,7 +226,7 @@ def run(
     try:
         for label, data in (("request", request), ("response", response)):
             path = root / "evidence" / f"{probe}-{event_id}-{label}.bin"
-            with path.open("xb") as stream:
+            with open_private(path) as stream:
                 stream.write(data)
             files.append({"type": label, "path": str(path), "sha256": digest(data)})
     except OSError as exc:

@@ -1,12 +1,12 @@
 """Deterministic audit archive generation, with private and shareable variants."""
 
 import json
-import os
 import zipfile
 from importlib.metadata import requires, version
 from pathlib import Path
 
 from zeroscope.core.observations import ImportDataError
+from zeroscope.core.privacy import open_private
 from zeroscope.reporting.audit import digest, fingerprint, read_events
 from zeroscope.reporting.reconciliation import inspect as inspect_audit
 from zeroscope.reporting.reports import redact, report
@@ -172,20 +172,19 @@ def export_package(root: Path, output: Path, private: bool = False) -> None:
         + "Events before audit logging was introduced cannot be reconstructed.\n",
     )
     add("SHA256SUMS", "".join(f"{digest(data)}  {name}\n" for name, data in sorted(files.items())))
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
     created = False
     if output.is_symlink():
         raise ImportDataError(f"Refusing to write through a symbolic link: {output}")
     try:
         # Created owner-only and never over an existing file or symbolic link.
-        descriptor = os.open(output, flags, 0o600)
-        created = True
-        with os.fdopen(descriptor, "wb") as stream, zipfile.ZipFile(stream, "w") as archive:
-            for name, data in sorted(files.items()):
-                info = zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0))
-                info.external_attr = 0o600 << 16
-                info.compress_type = zipfile.ZIP_STORED
-                archive.writestr(info, data)
+        with open_private(output) as stream:
+            created = True
+            with zipfile.ZipFile(stream, "w") as archive:
+                for name, data in sorted(files.items()):
+                    info = zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0))
+                    info.external_attr = 0o600 << 16
+                    info.compress_type = zipfile.ZIP_STORED
+                    archive.writestr(info, data)
     except OSError as exc:
         if created:
             output.unlink(missing_ok=True)  # Never leave a truncated archive that looks valid.

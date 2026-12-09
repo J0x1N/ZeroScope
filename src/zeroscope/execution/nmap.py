@@ -19,6 +19,7 @@ from defusedxml import ElementTree
 from defusedxml.common import DefusedXmlException
 
 from zeroscope.core.observations import ImportDataError
+from zeroscope.core.privacy import open_private
 from zeroscope.core.workspace import WorkspaceError
 from zeroscope.execution import nmapdata, runtime, sensitive
 from zeroscope.execution import ports as port_ranges
@@ -336,6 +337,10 @@ def run_operation(
     stop_progress = threading.Event()
     progress_thread = None
     try:
+        if detection:
+            # Nmap writes XML itself; reserve it with private permissions before starting it.
+            with open_private(xml_path):
+                pass
         process = runtime.Bounded(
             subprocess.Popen(
                 command,
@@ -414,7 +419,7 @@ def run_operation(
     try:
         for label, content in outputs:
             path = root / "evidence" / f"nmap-{event_id}-{label}.bin"
-            with path.open("xb") as stream:
+            with open_private(path) as stream:
                 stream.write(content)
             files.append({"type": label, "path": str(path), "sha256": digest(content)})
         record_event(

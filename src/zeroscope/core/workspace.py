@@ -7,6 +7,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from zeroscope.core.privacy import open_private, private_directory, reject_symlinks
+
 MARKER = Path(".zeroscope") / "workspace.json"
 WORKSPACE_DIRECTORIES = ("results", "evidence", "reports")
 
@@ -22,41 +24,37 @@ class WorkspaceError(Exception):
     """A workspace could not be created or inspected."""
 
 
-def harden(path: Path) -> None:
-    """Make a workspace directory private to its owner (evidence can hold cookies or tokens)."""
-    if os.name != "nt" and path.is_dir() and not path.is_symlink():
-        try:
-            path.chmod(0o700)
-        except OSError:
-            pass  # Not owned by this user, or on a file system without permissions.
-
-
-def private_directory(path: Path) -> None:
-    path.mkdir(parents=True, exist_ok=True)
-    harden(path)
-
-
 def init_workspace(path: Path) -> Path:
-    root = path.expanduser().resolve()
+    requested = path.expanduser().absolute()
+    try:
+        reject_symlinks(requested)
+    except OSError as exc:
+        raise WorkspaceError(f"Cannot initialize workspace at {requested}: {exc}") from exc
+    root = requested.resolve()
     marker = root / MARKER
     if marker.exists():
         raise WorkspaceError(f"A workspace already exists at {root}.")
 
     try:
-        root.mkdir(parents=True, exist_ok=True)
+        private_directory(root)
         for directory in WORKSPACE_DIRECTORIES:
             private_directory(root / directory)
         private_directory(marker.parent)
         metadata = WorkspaceMetadata(format_version=1, created_at=datetime.now(UTC))
-        with marker.open("x", encoding="utf-8") as file:
-            file.write(metadata.model_dump_json(indent=2) + "\n")
+        with open_private(marker) as file:
+            file.write((metadata.model_dump_json(indent=2) + "\n").encode("utf-8"))
     except OSError as exc:
         raise WorkspaceError(f"Cannot initialize workspace at {root}: {exc}") from exc
     return root
 
 
 def inspect_workspace(path: Path) -> tuple[Path, WorkspaceMetadata, list[str]]:
-    root = path.expanduser().resolve()
+    requested = path.expanduser().absolute()
+    try:
+        reject_symlinks(requested)
+    except OSError as exc:
+        raise WorkspaceError(f"Cannot inspect workspace at {requested}: {exc}") from exc
+    root = requested.resolve()
     marker = root / MARKER
     try:
         metadata = WorkspaceMetadata.model_validate_json(marker.read_text(encoding="utf-8"))
@@ -74,4 +72,6 @@ def default_workspace(target: str, current: Path) -> Path:
         return current.resolve()
     base = os.environ.get("ZEROSCOPE_HOME")
     root = Path(base) if base else Path.home() / "zeroscope"
-    return (root.expanduser() / ("ip-" + target.replace(":", "_"))).resolve()
+    requested = (root.expanduser() / ("ip-" + target.replace(":", "_"))).absolute()
+    reject_symlinks(requested)
+    return requested.resolve()

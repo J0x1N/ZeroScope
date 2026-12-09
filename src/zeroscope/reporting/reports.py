@@ -9,6 +9,7 @@ from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 from zeroscope.core.observations import ImportDataError
+from zeroscope.core.privacy import open_existing, open_private, private_directory, reject_symlinks
 from zeroscope.core.provenance import service_provenance
 from zeroscope.overview.build import build
 from zeroscope.overview.correlate import identification, port_facts, source_description
@@ -454,26 +455,36 @@ def report(root: Path, target: str | None = None, language: str = "es") -> str:
 def write_managed(path: Path, content: str) -> None:
     """Update only our marked block; refuse to take ownership of existing files."""
     block = f"{BEGIN}\n{content.rstrip()}\n{END}"
-    if path.is_symlink():
-        raise ImportDataError(f"Refusing symbolic link: {path}")
-    if path.exists():
-        existing = path.read_text(encoding="utf-8")
-        if (
-            existing.count(BEGIN) != 1
-            or existing.count(END) != 1
-            or existing.index(BEGIN) > existing.index(END)
-        ):
-            raise ImportDataError(f"Refusing to overwrite an unmanaged file: {path}")
-        start = existing.index(BEGIN)
-        end = existing.index(END) + len(END)
-        content = existing[:start] + block + existing[end:]
-    else:
-        content = block + "\n"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(content, encoding="utf-8", newline="\n")
+    try:
+        reject_symlinks(path)
+        private_directory(path.parent)
+        if path.exists():
+            with open_existing(path) as stream:
+                existing = stream.read().decode("utf-8")
+                if (
+                    existing.count(BEGIN) != 1
+                    or existing.count(END) != 1
+                    or existing.index(BEGIN) > existing.index(END)
+                ):
+                    raise ImportDataError(f"Refusing to overwrite an unmanaged file: {path}")
+                start = existing.index(BEGIN)
+                end = existing.index(END) + len(END)
+                content = existing[:start] + block + existing[end:]
+                stream.seek(0)
+                stream.write(content.encode("utf-8"))
+                stream.truncate()
+        else:
+            with open_private(path) as stream:
+                stream.write((block + "\n").encode("utf-8"))
+    except (OSError, UnicodeError) as exc:
+        raise ImportDataError(f"Cannot write report: {exc}") from exc
 
 
 def export_obsidian(root: Path, vault: Path, target: str | None, language: str) -> Path:
+    try:
+        reject_symlinks(vault.expanduser().absolute())
+    except OSError as exc:
+        raise ImportDataError(f"Unsafe vault: {exc}") from exc
     vault = vault.expanduser().resolve(strict=True)
     if not vault.is_dir():
         raise ImportDataError("Vault must be an existing directory.")
@@ -532,6 +543,10 @@ def export_obsidian(root: Path, vault: Path, target: str | None, language: str) 
     documents[base / "Evidence" / "manifest.md"] = evidence
     # Preflight all destinations before touching any existing note.
     for path in documents:
+        try:
+            reject_symlinks(path)
+        except OSError as exc:
+            raise ImportDataError(f"Unsafe export path: {exc}") from exc
         if not path.resolve().is_relative_to(vault) or path.is_symlink():
             raise ImportDataError("Export path leaves the vault or is a symbolic link.")
         if path.exists():

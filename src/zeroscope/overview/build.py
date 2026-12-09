@@ -50,7 +50,7 @@ from zeroscope.overview.model import (
     WebRow,
 )
 from zeroscope.reporting.audit import read_events
-from zeroscope.storage.database import DATABASE
+from zeroscope.storage.database import DATABASE, read_connection
 from zeroscope.storage.views import ViewData, latest_ports, read_view
 
 SAME_RESPONSE_MIN = 5  # identical status and size at least this many times is "the same answer"
@@ -75,7 +75,7 @@ def _ids(numbers) -> str:
 
 def _query(root: Path, sql: str, params: tuple = ()) -> list[tuple]:
     try:
-        with closing(sqlite3.connect((root / DATABASE).as_uri() + "?mode=ro", uri=True)) as conn:
+        with closing(read_connection(root / DATABASE)) as conn:
             return conn.execute(sql, params).fetchall()
     except sqlite3.Error as exc:
         raise ImportDataError(f"Cannot read workspace view: {exc}") from exc
@@ -751,9 +751,7 @@ def _evidence(root: Path, view: ViewData, events: list[dict]) -> EvidenceInfo:
     damaged, verified = [], 0
     if (root / DATABASE).exists():
         try:
-            with closing(
-                sqlite3.connect((root / DATABASE).as_uri() + "?mode=ro", uri=True)
-            ) as conn:
+            with closing(read_connection(root / DATABASE)) as conn:
                 for number, expected, original in conn.execute(
                     "SELECT id, sha256, original FROM imports ORDER BY id"
                 ):

@@ -20,7 +20,7 @@ from zeroscope.core.ports import latest_ports
 from zeroscope.overview import banner as banners
 from zeroscope.overview import identify, nmapinfo
 from zeroscope.overview.model import Highlight, PortRow
-from zeroscope.storage.database import DATABASE
+from zeroscope.storage.database import DATABASE, read_connection
 
 Snapshot = dict[str, list[dict]]
 
@@ -485,7 +485,7 @@ def read_originals(root: Path, ids: set[int]) -> dict[int, bytes]:
         return {}
     marks = ",".join("?" for _ in ids)
     try:
-        with closing(sqlite3.connect((root / DATABASE).as_uri() + "?mode=ro", uri=True)) as conn:
+        with closing(read_connection(root / DATABASE)) as conn:
             rows = conn.execute(
                 f"SELECT id, original FROM imports WHERE id IN ({marks})", tuple(ids)
             ).fetchall()

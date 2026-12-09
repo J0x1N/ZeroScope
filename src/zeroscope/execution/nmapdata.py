@@ -28,6 +28,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from zeroscope.core.privacy import open_private, private_directory
 from zeroscope.execution.nmapreleases import RELEASES, Release
 from zeroscope.execution.runtime import ExecutionError
 
@@ -373,8 +374,9 @@ def _create(directory: Path, contents: Mapping[str, bytes]) -> None:
     try:
         for name, data in contents.items():
             path = stage / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(data)
+            private_directory(path.parent)
+            with open_private(path) as stream:
+                stream.write(data)
         os.rename(stage, directory)
     finally:
         if stage.exists():
@@ -407,7 +409,7 @@ def prepare(
     try:
         _check_location(base, directory)
         if not os.path.lexists(directory):
-            directory.parent.mkdir(parents=True, exist_ok=True)
+            private_directory(directory.parent)
             _create(directory, contents)
         check_directory(directory, files)
     except OSError as exc:

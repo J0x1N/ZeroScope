@@ -288,7 +288,7 @@ def test_nmap_runs_with_the_cleaned_environment(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(not POSIX, reason="POSIX file permissions")
-def test_workspace_directories_are_private_and_old_ones_are_tightened(tmp_path):
+def test_workspace_directories_are_private_and_old_modes_are_unchanged(tmp_path):
     root = init_workspace(tmp_path / "work")
     modes = {
         name: (root / name).stat().st_mode & 0o777
@@ -298,7 +298,7 @@ def test_workspace_directories_are_private_and_old_ones_are_tightened(tmp_path):
     for name in modes:
         (root / name).chmod(0o755)  # a workspace created by an older version
     workspace_root(root)
-    assert (root / "evidence").stat().st_mode & 0o777 == 0o700
+    assert (root / "evidence").stat().st_mode & 0o777 == 0o755
     record_event(root, {"event_id": "a"})
     assert (root / ".zeroscope" / "audit" / "events.jsonl").stat().st_mode & 0o777 == 0o600
 

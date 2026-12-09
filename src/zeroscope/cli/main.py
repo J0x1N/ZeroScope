@@ -2,7 +2,6 @@
 
 import ipaddress
 import json
-import os
 from enum import StrEnum
 from importlib.metadata import version
 from pathlib import Path
@@ -16,6 +15,7 @@ from zeroscope.cli import enumeration, summary
 from zeroscope.cli.common import WorkspaceOption
 from zeroscope.cli.common import show_error as _show_error
 from zeroscope.core.observations import ImportDataError, Observations, ServiceObservation
+from zeroscope.core.privacy import inspect_permissions, open_private
 from zeroscope.core.workspace import WorkspaceError, init_workspace, inspect_workspace
 from zeroscope.execution import protocols
 from zeroscope.findings.engine import analyze as analyze_findings
@@ -196,6 +196,20 @@ def audit_check(
         _show_error(exc)
     _show_audit_check(result)
     if result["issues"]:
+        raise typer.Exit(code=1)
+
+
+@audit_app.command("permissions")
+def audit_permissions(workspace: WorkspaceOption = Path(".")) -> None:
+    """Inspect workspace permissions without modifying old files or directories."""
+    try:
+        result = inspect_permissions(workspace_root(workspace))
+    except (WorkspaceError, OSError, ValueError) as exc:
+        _show_error(exc)
+    console.print(f"Permissions: {result['status']}")
+    for issue in result["issues"]:
+        console.print(Text(safe(json.dumps(issue, ensure_ascii=False, sort_keys=True))))
+    if result["status"] != "no-issues-detected":
         raise typer.Exit(code=1)
 
 
@@ -598,10 +612,7 @@ def evidence(
         data = original_evidence(workspace_root(workspace), import_id)
         try:
             # Original evidence can hold cookies or tokens: owner-only, never over a file or link.
-            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
-            if output.is_symlink():
-                raise OSError("refusing to write through a symbolic link")
-            with os.fdopen(os.open(output, flags, 0o600), "wb") as file:
+            with open_private(output) as file:
                 try:
                     file.write(data)
                 except OSError:

@@ -10,7 +10,7 @@ from zeroscope.core.observations import ImportDataError
 from zeroscope.findings.model import canonical
 from zeroscope.findings.rules import RULES, Snapshot
 from zeroscope.overview.correlate import service_records
-from zeroscope.storage.database import DATABASE
+from zeroscope.storage.database import DATABASE, read_connection, write_connection
 
 MIGRATION = (
     """CREATE TABLE findings (
@@ -179,7 +179,7 @@ def analyze(root: Path) -> int:
     if not db.exists():
         raise ImportDataError("No imports have been recorded.")
     try:
-        with closing(sqlite3.connect(db)) as connection, connection:
+        with closing(write_connection(db)) as connection, connection:
             connection.row_factory = sqlite3.Row
             connection.execute("PRAGMA foreign_keys = ON")
             connection.execute("BEGIN IMMEDIATE")
@@ -247,7 +247,7 @@ def analyze(root: Path) -> int:
                 (last_import_id, now),
             )
             return len(findings)
-    except sqlite3.Error as exc:
+    except (sqlite3.Error, OSError) as exc:
         raise ImportDataError(f"Cannot analyze stored data: {exc}") from exc
 
 
@@ -256,7 +256,7 @@ def read_findings(root: Path, *, include_inactive: bool = False) -> list[dict]:
     if not db.exists():
         return []
     try:
-        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as connection:
+        with closing(read_connection(db)) as connection:
             connection.row_factory = sqlite3.Row
             version = connection.execute("PRAGMA user_version").fetchone()[0]
             if version == 1:
@@ -274,7 +274,7 @@ def read_findings(root: Path, *, include_inactive: bool = False) -> list[dict]:
 
 def evidence_metadata(root: Path, import_ids: set[int]) -> dict[int, dict]:
     try:
-        with closing(sqlite3.connect((root / DATABASE).as_uri() + "?mode=ro", uri=True)) as conn:
+        with closing(read_connection(root / DATABASE)) as conn:
             conn.row_factory = sqlite3.Row
             return {
                 row["id"]: dict(row)
@@ -295,7 +295,7 @@ def review(root: Path, finding_id: str, state: str) -> None:
     if not db.exists():
         raise ImportDataError("Finding not found; run analyze first.")
     try:
-        with closing(sqlite3.connect(db)) as conn, conn:
+        with closing(write_connection(db)) as conn, conn:
             if conn.execute("PRAGMA user_version").fetchone()[0] not in (2, 3):
                 raise ImportDataError("Finding not found; run analyze first.")
             cursor = conn.execute(
@@ -304,5 +304,5 @@ def review(root: Path, finding_id: str, state: str) -> None:
             )
             if cursor.rowcount != 1:
                 raise ImportDataError("Finding not found.")
-    except sqlite3.Error as exc:
+    except (sqlite3.Error, OSError) as exc:
         raise ImportDataError(f"Cannot update review state: {exc}") from exc

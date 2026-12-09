@@ -15,7 +15,7 @@ from pathlib import Path
 from typer.core import TyperGroup
 
 from zeroscope.core import filelock
-from zeroscope.core.workspace import private_directory
+from zeroscope.core.privacy import open_private, private_directory, reject_symlinks
 from zeroscope.storage.database import list_rows
 
 
@@ -66,10 +66,14 @@ def record_event(root: Path, event: dict, snapshot: dict[str, bytes] | None = No
         identity = fingerprint(snapshot)
         archive = directory / "sources" / identity
         for name, data in snapshot.items():
+            if Path(name).is_absolute() or ".." in Path(name).parts:
+                raise OSError("Unsafe audit source path")
             path = archive / name
-            path.parent.mkdir(parents=True, exist_ok=True)
+            private_directory(path.parent)
+            reject_symlinks(path)
             if not path.exists():
-                path.write_bytes(data)
+                with open_private(path) as stream:
+                    stream.write(data)
             elif digest(path.read_bytes()) != digest(data):
                 raise OSError("Stored audit source snapshot failed verification")
         event["source_fingerprint"] = identity
@@ -87,17 +91,15 @@ def _append(path: Path, line: bytes) -> None:
     can leave a line without its terminator; the new record then starts on a fresh line instead
     of being glued to the damaged one.
     """
-    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0)
-    with _APPEND, path.with_name("events.lock").open("a+b") as guard:
+    with _APPEND, open_private(path.with_name("events.lock"), append=True) as guard:
         filelock.acquire(guard, wait=True)
         try:
-            descriptor = os.open(path, flags, 0o600)
-            try:
-                if os.path.getsize(path):
-                    with path.open("rb") as existing:
-                        existing.seek(-1, os.SEEK_END)
-                        if existing.read(1) != b"\n":
-                            line = b"\n" + line
+            with open_private(path, append=True) as stream:
+                descriptor = stream.fileno()
+                if os.fstat(descriptor).st_size:
+                    os.lseek(descriptor, -1, os.SEEK_END)
+                    if os.read(descriptor, 1) != b"\n":
+                        line = b"\n" + line
                 view = memoryview(line)
                 while view:
                     written = os.write(descriptor, view)
@@ -105,8 +107,6 @@ def _append(path: Path, line: bytes) -> None:
                         raise OSError("Audit write made no progress")
                     view = view[written:]
                 os.fsync(descriptor)
-            finally:
-                os.close(descriptor)
         finally:
             filelock.release(guard)
 
@@ -326,7 +326,13 @@ class AuditedGroup(TyperGroup):
             and not args[1].startswith("-")
         ):
             workspace = args[1]
-        root = Path(workspace or ".").expanduser().resolve()
+        requested = Path(workspace or ".").expanduser().absolute()
+        try:
+            reject_symlinks(requested)
+        except OSError as exc:
+            print(f"Error: unsafe workspace path: {exc}", file=sys.stderr)
+            raise SystemExit(1) from exc
+        root = requested.resolve()
         auditing = (root / ".zeroscope" / "workspace.json").is_file() or bool(
             args and args[0] == "init" and "--help" not in args
         )

@@ -7,8 +7,12 @@ The user reports a response from OffSec on 3 December 2026 permitting custom too
 automatic enumeration under the exam restrictions, prohibiting automated exploitation, and
 requiring knowledge and disclosure of the full code, commands and output. This is not specific
 approval of ZeroScope.
-The use of AI assistance during development, including the current version, remains
-unresolved. ZeroScope itself contains no AI. Private audit archives
+The user additionally reports written clarification that tools developed beforehand with AI
+assistance are allowed under the stated restrictions, provided the tool itself has no AI or LLM;
+the user reports that complete code, commands and results must be documented. This correspondence
+has not been independently reviewed here and is not specific approval of ZeroScope. AI chatbots
+and LLMs remain prohibited during the exam under the public guide. ZeroScope itself contains no AI.
+Private audit archives
 can include recorded commands, output, captured source files and original evidence; they may
 contain secrets. A redacted archive omits source and original evidence and is not a complete
 record of output. Neither archive establishes compliance. Earlier commands and output outside
@@ -302,8 +306,8 @@ network behaviour.
   greeting list (it would open sockets the catalogue does not cover, so it needs its own review and
   documentation); changing the default profile from `tcp-basic` to a wider one (it changes the
   amount of traffic; the plan instead tells the user that `tcp-common` and `tcp-full` exist).
-- Nothing here is approved or certified by OffSec, and the open points above this section
-  (specific approval and AI-assisted development) are unchanged.
+- Nothing here is approved or certified by OffSec. This historical phase predates the
+  user-reported written clarification about prior AI-assisted development described above.
 
 ## Exhaustive reconnaissance review
 
@@ -481,7 +485,8 @@ and [exam FAQ](https://help.offsec.com/hc/en-us/articles/4412170923924-OSCP-Exam
 retrieved and reviewed on 8 December 2026. A prior automated attempt received HTTP 403; that
 historical failure does not describe the later successful retrieval. The custom-tool response
 dated 3 December is reported by the user and is not an official public source or a specific
-approval of ZeroScope. No clarification about AI-assisted development is inferred.
+approval of ZeroScope. The later clarification about AI-assisted development is user-reported
+private correspondence, not an independently reviewed public source.
 
 **Read the current official pages and exam instructions yourself** before relying on any
 operation or default; they may change. Review future features separately and seek clarification
@@ -542,3 +547,16 @@ presents existing local service load counters. These changes add no network traf
 exploitation, credential attack, vulnerability scanner or integrated AI. The
 [official OSCP+ exam guide](https://help.offsec.com/hc/en-us/articles/360040165632-OSCP-Exam-Guide)
 was consulted on 9 December 2026. This review does not establish exam compliance or OffSec approval.
+
+### Local evidence protection review (9 December 2026)
+
+This change concerns local file creation, permissions inspection, SQLite handling and exports. It
+adds no network operation, recognition, exploit, credential attack, vulnerability scanner or AI.
+The [official OSCP+ guide](https://help.offsec.com/hc/en-us/articles/360040165632-OSCP-Exam-Guide)
+was consulted on 9 December 2026. The user's reported private written clarification about prior
+AI-assisted development is described above and does not approve ZeroScope. The guide prohibits
+chatbots and LLMs during the exam, among other restrictions. Where a feature's admissibility is
+uncertain, do not include it in an exam configuration without clarification; the project does not
+provide an OffSec-approved exam configuration. The candidate must document the complete code,
+commands and results required by the applicable instructions. Protection and redaction do not
+establish admissibility or completeness; see [the security audit](SECURITY_AUDIT.md#local-evidence-privacy-and-permission-inspection-9-december-2026).

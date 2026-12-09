@@ -13,8 +13,10 @@ ZeroScope is licensed under the [MIT License](LICENSE).
 
 > **OSCP+ compliance is not confirmed.** The user reports an OffSec response dated 3 December
 > 2026 allowing custom tools and recognition automation under stated conditions, while forbidding
-> automated exploitation. This is not a specific approval of ZeroScope; the use of AI assistance
-> in its development remains unresolved. Check the applicable rules with OffSec.
+> automated exploitation. The user also reports written clarification that prior AI-assisted
+> development is allowed under stated conditions, including no AI or LLM in the tool. We have
+> not independently verified that correspondence. It is not approval of ZeroScope; check the
+> current rules and your exam instructions with OffSec.
 
 ## Quick start
 
@@ -637,6 +639,18 @@ makes the log unreadable. On POSIX, the workspace, audit log, evidence and archi
 owner-only. HTTPS and TLS queries do **not** verify certificate trust. Redaction in the shareable
 archive is best-effort. See the [security audit](docs/SECURITY_AUDIT.md) for findings, pending
 items and the per-operation compliance matrix; it does not establish OSCP+ approval.
+
+`zeroscope audit permissions -w WORKSPACE` inspects workspace modes and symbolic links without
+changing old files. On POSIX, new private files and directories use modes at most `600` and `700`;
+existing insecure SQLite databases, audit files and managed reports are not silently repaired and
+must be reviewed and fixed manually before use. SQLite reads are also refused when the database or
+sidecars have unsafe modes because a read can create WAL shared memory. SQLite temporary tables and indexes use memory;
+its journal, WAL and shared-memory files also require review. On Windows, POSIX modes do not prove
+ACL privacy and inspection reports `unverified`; this implementation has not verified Windows ACLs.
+Private archives contain originals and unredacted output; redacted archives are separate,
+best-effort exports, not guaranteed secret-free. Reports, headers, arguments, URLs, paths, source
+snapshots, hostnames, tokens and cookies may remain sensitive. Review them before sharing and
+protect workspaces, backups and exports; permissions are not encryption.
 
 `doctor` lists tools; with `-w` (or inside a workspace) it also runs and audits their local version
 queries. `--dry-run` runs no tool, opens no connection and creates no workspace; it is recorded

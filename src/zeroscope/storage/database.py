@@ -2,19 +2,17 @@
 
 import hashlib
 import json
+import os
 import sqlite3
+import stat
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
 from zeroscope.core.observations import DuplicateImportError, ImportDataError, Observations
+from zeroscope.core.privacy import open_private, reject_symlinks
 from zeroscope.core.provenance import service_provenance
-from zeroscope.core.workspace import (
-    WORKSPACE_DIRECTORIES,
-    WorkspaceError,
-    harden,
-    inspect_workspace,
-)
+from zeroscope.core.workspace import WorkspaceError, inspect_workspace
 
 DATABASE = Path(".zeroscope") / "zeroscope.sqlite3"
 MAX_INPUT_SIZE = 50 * 1024 * 1024
@@ -67,10 +65,53 @@ def workspace_root(path: Path) -> Path:
     root, _, missing = inspect_workspace(path)
     if missing:
         raise WorkspaceError("Workspace directories are missing: " + ", ".join(missing))
-    # Workspaces created before directories were private are tightened when they are used.
-    for name in (".zeroscope", *WORKSPACE_DIRECTORIES):
-        harden(root / name)
     return root
+
+
+def _check_database_paths(db: Path) -> None:
+    reject_symlinks(db)
+    for path in (db, *(Path(str(db) + suffix) for suffix in ("-journal", "-wal", "-shm"))):
+        reject_symlinks(path)
+        if path.exists():
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode):
+                raise OSError(f"Not a regular SQLite file: {path}")
+            if os.name == "posix" and info.st_mode & 0o077:
+                raise OSError(f"Insecure SQLite permissions: {path}; inspect and repair manually")
+
+
+def write_connection(db: Path, *, create: bool = False) -> sqlite3.Connection:
+    """Open a private SQLite database without silently changing old permissions."""
+    _check_database_paths(db)
+    if create and not db.exists():
+        try:
+            with open_private(db):
+                pass
+        except FileExistsError:
+            pass
+    _check_database_paths(db)
+    connection = sqlite3.connect(db.as_uri() + "?mode=rw", uri=True)
+    try:
+        connection.execute("PRAGMA temp_store = MEMORY")
+    except BaseException:
+        connection.close()
+        raise
+    return connection
+
+
+def read_connection(db: Path) -> sqlite3.Connection:
+    """Check privacy even for reads: SQLite can create WAL shared-memory sidecars."""
+    try:
+        _check_database_paths(db)
+    except OSError as exc:
+        raise sqlite3.OperationalError(str(exc)) from exc
+    connection = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)
+    try:
+        connection.execute("PRAGMA temp_store = MEMORY")
+    except BaseException:
+        connection.close()
+        raise
+    return connection
 
 
 def read_source(path: Path) -> bytes:
@@ -115,7 +156,7 @@ def save_import(
     digest = hashlib.sha256(data).hexdigest()
     db = root / DATABASE
     try:
-        with closing(sqlite3.connect(db)) as connection, connection:
+        with closing(write_connection(db, create=True)) as connection, connection:
             connection.execute("PRAGMA foreign_keys = ON")
             connection.execute("BEGIN IMMEDIATE")
             schema_version = connection.execute("PRAGMA user_version").fetchone()[0]
@@ -311,7 +352,7 @@ def save_import(
                         (resource_id, resource.method, "\n".join(resource.parameters)),
                     )
             return import_id
-    except sqlite3.Error as exc:
+    except (sqlite3.Error, OSError) as exc:
         raise ImportDataError(f"Cannot store import: {exc}") from exc
 
 
@@ -348,7 +389,7 @@ def list_rows(root: Path, kind: str) -> list[tuple]:
     if not db.exists():
         return []
     try:
-        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as connection:
+        with closing(read_connection(db)) as connection:
             if connection.execute("PRAGMA user_version").fetchone()[0] not in (1, 2, 3):
                 raise ImportDataError("Unsupported or uninitialized database schema.")
             rows = connection.execute(QUERIES[kind]).fetchall()
@@ -404,7 +445,7 @@ def evidence_state(root: Path, import_id: int) -> tuple[bytes | None, dict]:
     if not db.exists():
         raise ImportDataError("No imports have been recorded.")
     try:
-        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as connection:
+        with closing(read_connection(db)) as connection:
             if connection.execute("PRAGMA user_version").fetchone()[0] not in (1, 2, 3):
                 raise ImportDataError("Unsupported or uninitialized database schema.")
             row = connection.execute(
@@ -478,7 +519,7 @@ def body_inventory(root: Path) -> list[dict]:
     if not db.exists():
         return []
     try:
-        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as connection:
+        with closing(read_connection(db)) as connection:
             rows = connection.execute(
                 "SELECT i.id, i.kind, COUNT(r.id), "
                 "SUM(CASE WHEN length(r.body) > 0 THEN 1 ELSE 0 END) "
@@ -508,7 +549,7 @@ def import_details(root: Path, import_id: int) -> dict:
     if not db.exists():
         raise ImportDataError("No imports have been recorded.")
     try:
-        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as connection:
+        with closing(read_connection(db)) as connection:
             connection.row_factory = sqlite3.Row
             if connection.execute("PRAGMA user_version").fetchone()[0] not in (1, 2, 3):
                 raise ImportDataError("Unsupported or uninitialized database schema.")

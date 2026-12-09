@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from zeroscope.core.observations import DuplicateImportError, Observations, TLSObservation
+from zeroscope.core.privacy import open_private
 from zeroscope.execution.nmap import ExecutionError, plan
 from zeroscope.reporting.audit import digest, record_event, source_snapshot
 from zeroscope.storage.database import save_import, workspace_root
@@ -40,7 +41,7 @@ def store_certificate(
         raise ExecutionError("TLS peer certificate is missing or exceeds 1 MiB.")
     certificate_hash = digest(certificate)
     path = root / "evidence" / f"tls-{event_id}-certificate.der"
-    with path.open("xb") as stream:
+    with open_private(path) as stream:
         stream.write(certificate)
     files.append({"type": "certificate", "path": str(path), "sha256": certificate_hash})
     metadata = {

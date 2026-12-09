@@ -12,7 +12,7 @@ from zeroscope.core.ports import latest_ports
 from zeroscope.findings.engine import snapshot
 from zeroscope.findings.rules import Snapshot
 from zeroscope.overview.correlate import port_facts
-from zeroscope.storage.database import DATABASE
+from zeroscope.storage.database import DATABASE, read_connection
 
 
 @dataclass
@@ -54,7 +54,7 @@ def read_view(root: Path, target: str | None = None) -> ViewData:
     if not db.exists():
         return ViewData(root, selected, set(), empty, [], [], None, "No imports")
     try:
-        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+        with closing(read_connection(db)) as conn:
             conn.row_factory = sqlite3.Row
             conn.execute("BEGIN")
             version = conn.execute("PRAGMA user_version").fetchone()[0]

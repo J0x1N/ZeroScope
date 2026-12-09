@@ -6,13 +6,13 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from zeroscope.core import filelock
-from zeroscope.core.workspace import private_directory
+from zeroscope.core.privacy import open_private, private_directory
 from zeroscope.execution.nmap import ExecutionError
 
 
 @contextmanager
 def _held(path: Path, busy: str) -> Iterator[None]:
-    with path.open("a+b") as stream:
+    with open_private(path, append=True) as stream:
         try:
             filelock.acquire(stream, wait=False)
         except OSError as exc:
@@ -45,7 +45,6 @@ def target_lock(target: str) -> Iterator[None]:
     path = directory / (target.replace(":", "_") + ".lock")
     try:
         private_directory(directory)
-        path.touch(exist_ok=True)
     except OSError as exc:
         raise ExecutionError(
             f"Cannot create the per-target lock in {directory} ({exc}); "

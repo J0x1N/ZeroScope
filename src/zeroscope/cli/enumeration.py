@@ -27,6 +27,7 @@ from zeroscope.cli.session import (
     say,
     warn,
 )
+from zeroscope.core.privacy import reject_symlinks
 from zeroscope.core.workspace import MARKER, default_workspace, init_workspace
 from zeroscope.execution import budget as budgets
 from zeroscope.execution import health, nmapdata, probes, protocols, selection
@@ -302,6 +303,11 @@ def _explicit_web(
 
 def _select_workspace(option: Path | None, target: str, *, echo: bool = True) -> tuple[Path, bool]:
     """Resolve the workspace and start auditing into it when it already exists."""
+    if option:
+        try:
+            reject_symlinks(option.expanduser().absolute())
+        except OSError as exc:
+            raise nmap_execution.ExecutionError(f"Unsafe workspace path: {exc}") from exc
     root = option.expanduser().resolve() if option else default_workspace(target, Path.cwd())
     exists = (root / MARKER).is_file()
     if exists:
