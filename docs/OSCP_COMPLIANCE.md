@@ -516,3 +516,18 @@ The [official OSCP+ exam guide](https://help.offsec.com/hc/en-us/articles/360040
 was reviewed on 9 December 2026. Its current restrictions include spoofing, automated exploitation,
 mass vulnerability scanners and AI chatbots. The candidate must review the applicable rules and
 exam instructions; no OffSec approval or certification of ZeroScope is claimed.
+
+### Advanced loopback lab review (9 December 2026)
+
+The advanced lab uses fictional Python listeners bound exclusively to `127.0.0.1`; its TLS key
+and certificate are public test fixtures. The offline evaluator only reads a workspace and load
+file. No recognition engine, traffic profile, NSE use, credential attack, exploitation,
+vulnerability scanner or integrated AI was added. A full loopback scan can reach unrelated local
+services, so the documented run requires a disposable namespace containing only the lab. On the
+macOS development host the lab listeners were tested locally, but the ZeroScope scan was not run:
+Nmap and an isolated Kali environment were unavailable. See [the lab report](ADVANCED_RECON_LAB.md).
+
+The [official OSCP+ exam guide](https://help.offsec.com/hc/en-us/articles/360040165632-OSCP-Exam-Guide)
+was reviewed on 9 December 2026; it prohibits automated exploitation, mass vulnerability scanners,
+spoofing and AI chatbots, among other restrictions. This local lab is not an OffSec approval of
+ZeroScope or evidence of exam compliance. Check current rules and the exam's instructions.
