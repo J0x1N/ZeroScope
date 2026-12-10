@@ -1,5 +1,6 @@
 """Commands that query one explicitly authorized IP address."""
 
+import os
 import shutil
 import ssl
 import time
@@ -16,6 +17,7 @@ from rich.text import Text
 
 from zeroscope.cli import discovery
 from zeroscope.cli.common import show_error
+from zeroscope.cli.report_output import REPORT_ERRORS, publish_report
 from zeroscope.cli.session import (
     ERRORS,
     TOOLS,
@@ -44,6 +46,7 @@ from zeroscope.reporting.audit import (
     record_event,
     source_snapshot,
 )
+from zeroscope.reporting.runs import select_run
 from zeroscope.storage.database import DATABASE, workspace_root
 from zeroscope.storage.views import read_view
 from zeroscope.ui import live
@@ -393,7 +396,7 @@ def _outcome(session: Session, *, interrupted: bool, failed: bool) -> str:
     return "completed"
 
 
-def _record_run(session: Session, outcome: str) -> None:
+def _record_run(session: Session, outcome: str) -> str:
     """Keep what this execution did, and what it did not do, in the audit trail."""
     steps = [
         {
@@ -404,10 +407,11 @@ def _record_run(session: Session, outcome: str) -> None:
         }
         for item in session.records
     ]
+    identifier = uuid.uuid4().hex
     record_event(
         session.root,
         {
-            "event_id": uuid.uuid4().hex,
+            "event_id": identifier,
             "status": "completed",
             "command": "zeroscope",
             "tool": "ZeroScope",
@@ -429,6 +433,7 @@ def _record_run(session: Session, outcome: str) -> None:
             "steps": steps,
         },
     )
+    return identifier
 
 
 def _show_steps(session: Session) -> None:
@@ -442,8 +447,27 @@ def _finish(
 ) -> None:
     """Analyze whatever was imported and show it, even after failures or cancellation."""
     # A UDP scan on its own is coverage too: record what it asked and what did not answer.
-    if overview or session.udp is not None:
-        _record_run(session, outcome)
+    identifier = _record_run(session, outcome) if overview or session.udp is not None else None
+    try:
+        _present_results(session, outcome=outcome, report_count=report_count, overview=overview)
+    finally:
+        if identifier is not None:
+            _publish_run_report(session.root, identifier)
+
+
+def _publish_run_report(root: Path, identifier: str) -> None:
+    vault = os.environ.get("ZEROSCOPE_OBSIDIAN_VAULT")
+    try:
+        publish_report(
+            root,
+            recorded=select_run(root, identifier),
+            vault=Path(vault) if vault else None,
+        )
+    except REPORT_ERRORS as exc:
+        warn(f"Automatic report export failed: {exc}")
+
+
+def _present_results(session: Session, *, outcome: str, report_count: bool, overview: bool) -> None:
     if not overview:
         _show_summary(session)
     if not (session.root / DATABASE).exists():

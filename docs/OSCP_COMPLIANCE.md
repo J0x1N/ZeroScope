@@ -62,6 +62,27 @@ an unverified search-engine summary, or from the user's report of OffSec's corre
 has not been independently reviewed. The three pages must be read manually before any decision
 about the exam.
 
+**Revisión del flujo local de informes (10 de diciembre de 2026).** Se consultaron las tres
+fuentes oficiales. La guía exige documentar los pasos, los comandos y las salidas necesarios
+para reproducir el trabajo presentado. También restringe la descarga de archivos del entorno
+del examen. La FAQ extiende la prohibición de chatbots a la fase de elaboración del informe y
+la política precisa la prohibición de chatbots y LLM durante el examen OSCP+.
+[Guía oficial](https://help.offsec.com/hc/en-us/articles/360040165632-OSCP-Exam-Guide),
+[FAQ oficial](https://help.offsec.com/hc/en-us/articles/4412170923924-OSCP-Exam-FAQ),
+[Política de IA](https://help.offsec.com/hc/en-us/articles/35549468971156-AI-Usage-Policy-in-OffSec-Exams).
+
+`report prepare` genera documentación descriptiva de un workspace existente a partir de
+registros locales. El informe puede omitir salidas originales y datos sin vínculo explícito.
+La documentación exigida por OffSec debe prepararse por separado. El ticket 460397, facilitado
+por el usuario, contiene aclaraciones generales y condicionadas sobre las herramientas propias
+de enumeración. ZeroScope conserva sus bloqueos técnicos de NSE, Nmap UDP, SNMP y enumeración
+de exportaciones NFS. **No se recomienda usar ZeroScope durante el examen OSCP+.**
+
+Al guardar el resumen final de `scan`, ZeroScope también genera el informe descriptivo
+local de esa ejecución. La exportación utiliza las referencias ya guardadas. Si se configura
+un vault de Obsidian, se genera allí otra copia local. Ambos archivos están sujetos a las
+mismas consideraciones de privacidad y retención que la exportación manual.
+
 **`--tee FILE`.** The file must not exist: it is created owner-only with the workspace's
 private-file mechanism, never overwritten or appended to, and refused when it or a parent folder
 is a symbolic link or not a regular file. It holds the console text without color codes. For

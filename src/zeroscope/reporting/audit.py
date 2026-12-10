@@ -208,6 +208,7 @@ class _CommandAudit:
         self.clock = time.monotonic()
         self.roots: list[Path] = []
         self.import_ids: dict[Path, list[int]] = {}
+        self.generated: dict[Path, list[dict]] = {}
 
     def attach(self, root: Path) -> None:
         """Persist the start event; a failure must prevent the operation."""
@@ -270,7 +271,7 @@ class _CommandAudit:
                 except Exception as exc:
                     evidence_error = f"Cannot list evidence: {exc}"
                     problems.append(evidence_error)
-                generated = []
+                generated = list(self.generated.get(root, ()))
                 output = _option(self.args, "--output", "-o")
                 if exit_code == 0 and output:
                     path = Path(output).expanduser()
@@ -322,6 +323,15 @@ def link_command_import(root: Path, import_id: int) -> None:
     if _ACTIVE is not None:
         root = root.expanduser().resolve()
         _ACTIVE.import_ids.setdefault(root, []).append(import_id)
+
+
+def link_command_output(root: Path, path: Path) -> None:
+    """Record a locally written output whose destination was chosen by the command."""
+    if _ACTIVE is not None:
+        reject_symlinks(path)
+        _ACTIVE.generated.setdefault(root.resolve(), []).append(
+            {"path": str(path.resolve()), "sha256": digest(path.read_bytes())}
+        )
 
 
 # These commands may select or create their workspace after argument parsing.

@@ -123,6 +123,8 @@ zeroscope findings --pending --sort category --workspace /path/to/workspace
 zeroscope findings --include-inactive --verbose --workspace /path/to/workspace
 zeroscope report -w /path/to/workspace
 zeroscope report --target 192.0.2.10 --language en -w /path/to/workspace
+zeroscope report prepare -w /path/to/workspace
+zeroscope report prepare -w /path/to/workspace --run latest --vault /path/to/existing/vault
 zeroscope report export --format markdown --output ./report.md -w /path/to/workspace
 zeroscope report export --format obsidian --vault /path/to/vault -w /path/to/workspace
 zeroscope report export --format obsidian --vault /path/to/vault --migrate-legacy -w /path/to/workspace
@@ -662,6 +664,28 @@ of it. Do not use it on exam machines. See the
 [terminal examples](docs/TERMINAL_UI_EXAMPLES.md#color-de-terminal) for the details. Obsidian exports
 use native callouts (`success`, `warning`, `danger`, `info`, `note`) and text-labeled status
 indicators, without custom CSS or plugins. Standard Markdown exports keep their conventional layout.
+
+`report prepare` reads an existing workspace and writes a Markdown snapshot to
+`reports/report.md`. It reuses identical snapshots and uses numbered filenames for changes.
+With `--run latest` or `--run ID` it writes `reports/run-ID.md` from the saved run summary
+and its explicit import references. Reused imports can appear if the summary cites them.
+Legacy summaries may omit links to some outputs. Scope-specific reports include the saved state
+and observations derived from referenced evidence. Workspace-wide findings remain in the
+accumulated report. A saved interrupted or failed run can still be documented. If it has no
+summary, the accumulated report remains available.
+
+`--vault` also exports to an existing Obsidian vault. A run-specific export is a self-contained
+`Runs/ID.md` note with callouts. An accumulated export updates the workspace's managed vault
+notes. The command displays the file locations and keeps the Markdown snapshot if the vault
+export fails. Files publish atomically on supported filesystems. A vault export updates one note
+at a time. Review and retain reports as derived documents alongside the original evidence.
+
+When `scan` saves its final run summary, it automatically writes the same local Markdown
+snapshot to `reports/run-ID.md` and prints the full path. A recorded failure or interruption
+still produces a report with the evidence available. Dry runs produce no report. Set
+`ZEROSCOPE_OBSIDIAN_VAULT` to an existing vault directory to also write a run note. Previous
+reports and notes are preserved. Export errors appear separately from the execution status,
+and `report prepare --run ID` can regenerate a report from its saved summary.
 
 The active single-purpose commands (`web`, `tls`, `banner`, `smb`, `dns`, `ldap`) keep their own output. `udp` is disabled.
 

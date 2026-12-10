@@ -1,0 +1,210 @@
+"""Prepare reports locally from synthetic historical runs and imports."""
+
+import os
+import re
+import uuid
+
+import overview_data as synthetic
+import pytest
+import typer
+from typer.testing import CliRunner
+
+from zeroscope.cli import enumeration, report_output
+from zeroscope.cli.main import app
+from zeroscope.cli.session import Record, Session
+from zeroscope.core.observations import ImportDataError
+from zeroscope.core.workspace import init_workspace
+from zeroscope.reporting.audit import digest, read_events, record_event
+from zeroscope.reporting.reports import write_managed
+from zeroscope.storage.database import DATABASE, original_evidence
+
+
+def save_run(root, *, outcome="completed", discovery=None, steps=()):
+    identifier = uuid.uuid4().hex
+    record_event(
+        root,
+        {
+            "event_id": identifier,
+            "operation": "run-summary",
+            "target": synthetic.TARGET,
+            "outcome": outcome,
+            "discovery": discovery,
+            "profile": "tcp-full",
+            "steps": list(steps),
+            "not_applicable": ["ldap"],
+        },
+    )
+    return identifier
+
+
+def prepare(root, *options):
+    return CliRunner().invoke(app, ["report", "prepare", "-w", str(root), "-l", "en", *options])
+
+
+def test_scope_uses_only_recorded_links_and_never_uses_workspace_history(tmp_path):
+    root = synthetic.populate(tmp_path / "work", runs=False)
+    older = save_run(root, discovery={"imports": [1], "examined": 16, "requested": 16})
+    current = save_run(
+        root,
+        outcome="partial",
+        discovery={
+            "imports": [1],
+            "examined": 16,
+            "requested": 16,
+            "service_detection": {"imports": [2]},
+        },
+        steps=[
+            {"step": "curl", "status": "completed", "detail": "identical to import #7"},
+            {"step": "web paths", "status": "partial", "detail": "import #11; 3 failed requests"},
+            {"step": "greeting", "status": "failed", "detail": "error refers to import #3"},
+            {"step": "other", "status": "completed", "detail": "import #1000"},
+        ],
+    )
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    before = (root / DATABASE).read_bytes()
+    result = prepare(root, "--run", "latest", "--vault", str(vault))
+    assert result.exit_code == 0, (result.output, result.exception)
+    path = root / "reports" / f"run-{current}.md"
+    text = path.read_text(encoding="utf-8")
+    assert current in text and older not in text and "3 failed requests" in text
+    assert "Not applicable" in text and "References without a verifiable import" in text
+    assert re.findall(r'id="evidence-(\d+)"', text) == ["1", "2", "7", "11"]
+    assert "nginx" not in text and "OpenSSH" in text and "## Web enumeration" in text
+    assert read_events(root)[-1]["generated_files"][0] == {
+        "path": str(path),
+        "sha256": digest(path.read_bytes()),
+    }
+    assert (root / DATABASE).read_bytes() == before
+    (note,) = vault.rglob(f"{current}.md")
+    assert str(path) in result.output and str(note) in result.output
+    assert "> [!info]" in note.read_text(encoding="utf-8")
+    assert not list(vault.rglob("Overview.md"))
+    assert prepare(root, "--run", older).exit_code == 0
+    prior = root / "reports" / f"run-{older}.md"
+    assert re.findall(r'id="evidence-(\d+)"', prior.read_text(encoding="utf-8")) == ["1"]
+
+
+def test_interrupted_run_without_imports_still_has_report(tmp_path):
+    root = init_workspace(tmp_path / "work")
+    identifier = save_run(
+        root,
+        outcome="interrupted",
+        steps=[{"step": "Inventory", "status": "not run", "detail": "interrupted"}],
+    )
+    result = prepare(root, "--run", identifier)
+    assert result.exit_code == 0, (result.output, result.exception)
+    text = (root / "reports" / f"run-{identifier}.md").read_text(encoding="utf-8")
+    assert "interrupted" in text.lower() and "no available linked imports" in text
+    assert "interrupted" in result.output
+
+
+def test_incomplete_or_invalid_run_selection_does_not_infer_membership(tmp_path):
+    root = init_workspace(tmp_path / "work")
+    missing = prepare(root, "--run", "latest")
+    assert missing.exit_code == 1 and "No matching run summary" in missing.output
+    identifier = save_run(root, discovery={"imports": [{}]})
+    malformed = prepare(root, "--run", identifier)
+    assert malformed.exit_code == 1 and "Invalid discovery" in malformed.output
+    assert not list((root / "reports").glob("*.md"))
+
+
+def test_historical_reports_preserve_personal_files_and_previous_hashes(tmp_path):
+    root = synthetic.populate(tmp_path / "work")
+    personal = root / "reports" / "report.md"
+    personal.write_text("Personal note", encoding="utf-8")
+    if os.name == "posix":
+        personal.chmod(0o600)
+    assert prepare(root).exit_code == 0
+    report = personal.with_stem("report-2")
+    original = report.read_bytes()
+    assert prepare(root).exit_code == 0
+    assert sorted(root.joinpath("reports").glob("*.md")) == [report, personal]
+    assert personal.read_text(encoding="utf-8") == "Personal note"
+    assert report.read_bytes() == original
+    assert prepare(root, "-l", "es").exit_code == 0
+    assert personal.with_stem("report-3").exists() and report.read_bytes() == original
+
+
+def test_vault_failure_keeps_the_local_snapshot(tmp_path):
+    root = synthetic.populate(tmp_path / "work")
+    result = prepare(root, "--vault", str(tmp_path / "missing"))
+    assert result.exit_code == 1 and "Obsidian export failed" in result.output
+    path = root / "reports" / "report.md"
+    assert path.is_file() and read_events(root)[-1]["generated_files"][0]["path"] == str(path)
+
+
+def test_failed_atomic_publication_keeps_the_existing_managed_note(tmp_path, monkeypatch):
+    note = tmp_path / "note.md"
+    write_managed(note, "original")
+    before = note.read_bytes()
+
+    def fail(_source, _destination):
+        raise OSError("simulated publication failure")
+
+    monkeypatch.setattr(os, "replace", fail)
+    with pytest.raises(ImportDataError, match="simulated publication failure"):
+        write_managed(note, "updated")
+    assert note.read_bytes() == before and list(tmp_path.iterdir()) == [note]
+
+
+def test_automatic_reports_preserve_history_and_reuse_manual_export(tmp_path, monkeypatch, capsys):
+    root = synthetic.populate(tmp_path / "work", runs=False)
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    monkeypatch.setenv("ZEROSCOPE_OBSIDIAN_VAULT", str(vault))
+    previous = save_run(root)
+    older = root / "reports" / f"run-{previous}.md"
+    write_managed(older, "Earlier report")
+    original = older.read_bytes()
+
+    session = Session(root, synthetic.TARGET)
+    session.records.append(Record("Greeting", "completed", "import #2"))
+    enumeration._finish(session, outcome="completed", overview=True)
+    latest = read_events(root)[-1]["event_id"]
+    path = root / "reports" / f"run-{latest}.md"
+    (note,) = vault.rglob(f"{latest}.md")
+    output = capsys.readouterr()
+    assert str(path) in output.out and str(note) in output.out
+    assert older.read_bytes() == original
+    assert re.findall(r'id="evidence-(\d+)"', path.read_text(encoding="utf-8")) == ["2"]
+    assert "> [!info]" in note.read_text(encoding="utf-8")
+    result = CliRunner().invoke(app, ["report", "prepare", "--run", latest, "-w", str(root)])
+    assert result.exit_code == 0 and str(path) in result.output
+    assert sorted(root.joinpath("reports").glob("*.md")) == sorted([older, path])
+
+
+def test_automatic_vault_failure_keeps_markdown_and_reports_error(tmp_path, monkeypatch, capsys):
+    root = synthetic.populate(tmp_path / "work", runs=False)
+    monkeypatch.setenv("ZEROSCOPE_OBSIDIAN_VAULT", str(tmp_path / "missing"))
+    enumeration._finish(Session(root, synthetic.TARGET), outcome="completed", overview=True)
+    latest = read_events(root)[-1]
+    path = root / "reports" / f"run-{latest['event_id']}.md"
+    output = capsys.readouterr()
+    assert latest["outcome"] == "completed" and path.is_file()
+    assert str(path) in output.out and "Obsidian export failed" in output.err
+
+
+def test_automatic_report_failure_preserves_interruption_and_evidence(
+    tmp_path, monkeypatch, capsys
+):
+    root = synthetic.populate(tmp_path / "work", runs=False)
+    original = original_evidence(root, 2)
+
+    def interrupt():
+        raise KeyboardInterrupt
+
+    def fail(_path, _text):
+        raise OSError("simulated report write failure")
+
+    monkeypatch.setattr(report_output, "write_snapshot", fail)
+    session = Session(root, synthetic.TARGET)
+    session.records.append(Record("Greeting", "completed", "import #2"))
+    with pytest.raises(typer.Exit) as exc:
+        enumeration._execute(session, interrupt, overview=True)
+    assert exc.value.exit_code == 130
+    assert read_events(root)[-1]["outcome"] == "interrupted"
+    assert original_evidence(root, 2) == original
+    assert (
+        "Automatic report export failed: simulated report write failure" in capsys.readouterr().err
+    )

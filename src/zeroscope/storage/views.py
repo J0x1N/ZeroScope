@@ -46,6 +46,7 @@ def read_view(root: Path, target: str | None = None) -> ViewData:
             "hostnames",
             "scripts",
             "resources",
+            "baselines",
             "headers",
             "tls",
             "responses",

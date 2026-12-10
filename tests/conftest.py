@@ -83,6 +83,7 @@ def isolate_from_this_machine(monkeypatch, tmp_path_factory):
     monkeypatch.setattr(nmapdata, "layout", lambda binary: (install, {"nmap": install / "nmap"}))
     locks = tmp_path_factory.mktemp("locks")
     monkeypatch.setenv("ZEROSCOPE_WORDLIST", "none")
+    monkeypatch.delenv("ZEROSCOPE_OBSIDIAN_VAULT", raising=False)
     monkeypatch.setattr(lock, "lock_directory", lambda: locks)
     monkeypatch.setattr(health, "COOLDOWN", 0)
 

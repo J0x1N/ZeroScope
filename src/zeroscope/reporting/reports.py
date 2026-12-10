@@ -3,18 +3,21 @@
 import hashlib
 import html
 import json
+import os
 import re
 import unicodedata
+import uuid
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import replace
+from itertools import count
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 from zeroscope.core.observations import ImportDataError
 from zeroscope.core.privacy import open_existing, open_private, private_directory, reject_symlinks
 from zeroscope.core.provenance import service_provenance
-from zeroscope.overview.build import build
+from zeroscope.overview.build import build, build_from_view
 from zeroscope.overview.correlate import authority, identification
 from zeroscope.overview.model import HIGHLIGHT_ORDER
 from zeroscope.overview.presentation import (
@@ -27,6 +30,7 @@ from zeroscope.overview.presentation import (
 from zeroscope.overview.webtech import describe as describe_technology
 from zeroscope.overview.windows import describe_ad_service
 from zeroscope.reporting import labels
+from zeroscope.reporting.runs import RecordedRun
 from zeroscope.reporting.vault import claim, exclusive, primary_target, workspace_identity
 from zeroscope.storage.database import evidence_state
 from zeroscope.storage.views import read_view
@@ -319,6 +323,7 @@ def report(
     *,
     obsidian: bool = False,
     evidence_href: str | None = None,
+    recorded_run: RecordedRun | None = None,
 ) -> str:
     """Describe the recorded evidence.
 
@@ -327,14 +332,20 @@ def report(
     """
     if language not in ("es", "en"):
         raise ImportDataError("Language must be es or en.")
-    view = read_view(root, target)
+    if recorded_run is not None and (target is not None or evidence_href is not None):
+        raise ImportDataError("A recorded run has its own target and evidence manifest.")
+    view = recorded_run.view(root) if recorded_run else read_view(root, target)
     if target is not None and view.target not in view.known_targets:
         raise ImportDataError("Target not found in workspace.")
     es = language == "es"
     addresses = [view.target] if view.target else sorted(view.known_targets)
     multi = len(addresses) > 1
     scope = view.target or (addresses[0] if addresses else root.name)
-    title = "Informe descriptivo" if es else "Descriptive report"
+    title = (
+        ("Informe de ejecución registrada" if es else "Recorded run report")
+        if recorded_run
+        else ("Informe descriptivo" if es else "Descriptive report")
+    )
     listed = view if evidence_href is None or target is None else read_view(root)
     available = frozenset(item["id"] for item in listed.imports)
     href = evidence_href or ""
@@ -354,7 +365,11 @@ def report(
     def where(address: str) -> str | None:
         return address if multi else None
 
-    overviews = {address: build(root, address) for address in addresses}
+    overviews = (
+        {recorded_run.target: build_from_view(view, recorded_run.target, [recorded_run.event])}
+        if recorded_run
+        else {address: build(root, address) for address in addresses}
+    )
     facts = {
         (address, row.protocol, row.number): row
         for address, overview in overviews.items()
@@ -734,7 +749,11 @@ def report(
         coverage.append(
             [
                 where(address),
-                labels.scope(overview.run.scope, es),
+                (
+                    label("Objetivo del resumen de ejecución", "Target in the run summary")
+                    if recorded_run
+                    else labels.scope(overview.run.scope, es)
+                ),
                 overview.run.profile
                 or overview.stats.profile
                 or ("Importaciones" if es else "Imports"),
@@ -771,6 +790,15 @@ def report(
             ]
             for (status, reason), names in exceptions.items()
         )
+        if recorded_run and overview.not_applicable:
+            incomplete.append(
+                [
+                    where(address),
+                    label("No aplicable", "Not applicable"),
+                    ", ".join(str(item) for item in overview.not_applicable),
+                    None,
+                ]
+            )
 
     # --- summary ----------------------------------------------------------------------------
     open_count = sum(row.state == "open" for row in facts.values())
@@ -863,7 +891,7 @@ def report(
                 "operations not completed.",
             )
         )
-    if view.freshness not in {"Up to date", "No imports"}:
+    if recorded_run is None and view.freshness not in {"Up to date", "No imports"}:
         open_facts.append(
             label(
                 f"Análisis de observaciones: {labels.state(view.freshness, es)}.",
@@ -898,6 +926,45 @@ def report(
         if obsidian
         else "\n\n".join((introduction, scope_line)),
     ]
+    if recorded_run:
+        summary_blocks.append(
+            label("**Ejecución registrada.** ", "**Recorded run.** ")
+            + f"`{recorded_run.identifier}`"
+        )
+        if started := recorded_run.event.get("started_at"):
+            summary_blocks.append(
+                label("**Inicio registrado.** ", "**Recorded start.** ") + _presentation_md(started)
+            )
+        summary_blocks.append(
+            label(
+                "Se incluyen las importaciones referenciadas por este resumen. Una referencia "
+                "puede corresponder a evidencia reutilizada. Pueden faltar importaciones sin "
+                "vínculo explícito. El historial y los hallazgos "
+                "acumulados se consultan en el informe general.",
+                "This report includes imports referenced by this summary. A reference can "
+                "point to reused evidence. Imports without explicit links may be absent. "
+                "Workspace history and accumulated findings "
+                "are available in the general report.",
+            )
+        )
+        missing = sorted(recorded_run.references - available)
+        if missing:
+            problems.append(
+                label(
+                    "Referencias sin una importación verificable para este objetivo",
+                    "References without a verifiable import for this target",
+                )
+                + " ("
+                + ", ".join(f"#{number}" for number in missing)
+                + ")."
+            )
+        if not available:
+            open_facts.append(
+                label(
+                    "El resumen carece de importaciones vinculadas disponibles.",
+                    "The run summary has no available linked imports.",
+                )
+            )
     for kind, heading, items in (
         ("success", label("Confirmado", "Confirmed"), confirmed_facts),
         ("warning", label("Incompleto o tentativo", "Incomplete or tentative"), open_facts),
@@ -1400,32 +1467,100 @@ def _evidence_block(imports, href, obsidian, es, refs, indicator, word, damaged,
     return "\n\n".join(part for part in parts if part)
 
 
-def write_managed(path: Path, content: str) -> None:
-    """Update only our marked block; refuse to take ownership of existing files."""
+def _managed_bounds(text: str, path: Path) -> tuple[int, int]:
+    if text.count(BEGIN) != 1 or text.count(END) != 1 or text.index(BEGIN) > text.index(END):
+        raise ImportDataError(f"Refusing to overwrite an unmanaged file: {path}")
+    return text.index(BEGIN), text.index(END) + len(END)
+
+
+def _file_stamp(info: os.stat_result) -> tuple[int, ...]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def write_managed(path: Path, content: str, *, create_only: bool = False) -> None:
+    """Atomically publish a private note, retaining text outside its managed block."""
     block = f"{BEGIN}\n{content.rstrip()}\n{END}"
+    staging = path.parent / f".zeroscope-{uuid.uuid4().hex}.tmp"
     try:
         reject_symlinks(path)
         private_directory(path.parent)
-        if path.exists():
-            with open_existing(path) as stream:
+        stamp = None
+        text = block + "\n"
+        try:
+            existing_file = open_existing(path)
+        except FileNotFoundError:
+            existing_file = None
+        if existing_file is not None:
+            with existing_file as stream:
+                stamp = _file_stamp(os.fstat(stream.fileno()))
                 existing = stream.read().decode("utf-8")
-                if (
-                    existing.count(BEGIN) != 1
-                    or existing.count(END) != 1
-                    or existing.index(BEGIN) > existing.index(END)
-                ):
-                    raise ImportDataError(f"Refusing to overwrite an unmanaged file: {path}")
-                start = existing.index(BEGIN)
-                end = existing.index(END) + len(END)
-                content = existing[:start] + block + existing[end:]
-                stream.seek(0)
-                stream.write(content.encode("utf-8"))
-                stream.truncate()
-        else:
-            with open_private(path) as stream:
-                stream.write((block + "\n").encode("utf-8"))
+            if create_only:
+                if existing == text:
+                    return
+                raise FileExistsError(path)
+            start, end = _managed_bounds(existing, path)
+            text = existing[:start] + block + existing[end:]
+            if text == existing:
+                return
+
+        staged = open_private(staging)
+        try:
+            with staged as stream:
+                stream.write(text.encode("utf-8"))
+                stream.flush()
+                os.fsync(stream.fileno())
+            reject_symlinks(path)
+            if stamp is None:
+                # Windows rename and POSIX hard linking both fail if the destination appeared.
+                if os.name == "nt":
+                    staging.rename(path)
+                else:
+                    os.link(staging, path)
+            else:
+                if _file_stamp(path.lstat()) != stamp:
+                    raise OSError("The note changed while exporting; retry after saving its edits.")
+                os.replace(staging, path)
+        finally:
+            staging.unlink(missing_ok=True)
+    except FileExistsError as exc:
+        if create_only:
+            raise
+        raise ImportDataError(f"Cannot write report: {exc}") from exc
     except (OSError, UnicodeError) as exc:
         raise ImportDataError(f"Cannot write report: {exc}") from exc
+
+
+def write_snapshot(path: Path, content: str) -> Path:
+    """Keep earlier reports and reuse an identical snapshot."""
+    for version in count(1):
+        destination = path if version == 1 else path.with_stem(f"{path.stem}-{version}")
+        try:
+            write_managed(destination, content, create_only=True)
+        except FileExistsError:
+            continue
+        return destination
+
+
+def _open_vault(vault: Path) -> Path:
+    try:
+        reject_symlinks(vault.expanduser().absolute())
+    except OSError as exc:
+        raise ImportDataError(f"Unsafe vault: {exc}") from exc
+    vault = vault.expanduser().resolve(strict=True)
+    if not vault.is_dir():
+        raise ImportDataError("Vault must be an existing directory.")
+    return vault
+
+
+def export_obsidian_run(root: Path, vault: Path, run: RecordedRun, language: str) -> Path:
+    """Add a self-contained run note without updating the accumulated workspace notes."""
+    vault = _open_vault(vault)
+    workspaces = vault / "ZeroScope" / "Workspaces"
+    text = report(root, language=language, obsidian=True, recorded_run=run)
+    with exclusive(workspaces):
+        known = read_view(root).known_targets or {run.target}
+        base = claim(workspaces, workspace_identity(root), primary_target(known))
+        return write_snapshot(base / "Runs" / f"{run.identifier}.md", text)
 
 
 def export_obsidian(
@@ -1444,13 +1579,7 @@ def export_obsidian(
     version, named after the internal identifier, keeps being used unless ``migrate_legacy``
     renames it, which can be undone by renaming it back.
     """
-    try:
-        reject_symlinks(vault.expanduser().absolute())
-    except OSError as exc:
-        raise ImportDataError(f"Unsafe vault: {exc}") from exc
-    vault = vault.expanduser().resolve(strict=True)
-    if not vault.is_dir():
-        raise ImportDataError("Vault must be an existing directory.")
+    vault = _open_vault(vault)
     view = read_view(root)
     if target is not None and read_view(root, target).target not in view.known_targets:
         raise ImportDataError("Target not found in workspace.")
@@ -1616,12 +1745,7 @@ def export_obsidian(
                 raise ImportDataError("Export path leaves the vault or is a symbolic link.")
             if path.exists():
                 existing = path.read_text(encoding="utf-8")
-                if (
-                    existing.count(BEGIN) != 1
-                    or existing.count(END) != 1
-                    or existing.index(BEGIN) > existing.index(END)
-                ):
-                    raise ImportDataError(f"Refusing to overwrite an unmanaged file: {path}")
+                _managed_bounds(existing, path)
         for path, content in placed.items():
             write_managed(path, content)
     return base / (

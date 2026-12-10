@@ -1183,6 +1183,12 @@ def build(root: Path, target: str | None = None) -> Overview:
     chosen = choose_target(view, target)
     if view.target != chosen:
         view = read_view(root, chosen)
+    return build_from_view(view, chosen, read_events(root))
+
+
+def build_from_view(view: ViewData, chosen: str, events: list[dict]) -> Overview:
+    """Describe a selected snapshot and its accompanying audit records."""
+    root = view.root
     kinds = {item["id"]: item["kind"] for item in view.imports}
     nmap_ids = [i for i, kind in kinds.items() if kind == "nmap"]
     wanted = {r["import_id"] for r in view.data["tls"]}
@@ -1202,7 +1208,6 @@ def build(root: Path, target: str | None = None) -> Overview:
         ):
             if number in wanted_ids:
                 bodies[number] = (bytes(body or b""), length > limit)
-    events = read_events(root)
     highlights: list[Highlight] = []
     evidence = collect(view.data)
     run, coverage, not_applicable = _runs(events, chosen)

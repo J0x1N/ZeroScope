@@ -14,6 +14,7 @@ from rich.text import Text
 from zeroscope.cli import enumeration, summary
 from zeroscope.cli.common import WorkspaceOption
 from zeroscope.cli.common import show_error as _show_error
+from zeroscope.cli.report_output import REPORT_ERRORS, publish_report
 from zeroscope.core.observations import ImportDataError, Observations, ServiceObservation
 from zeroscope.core.privacy import inspect_permissions, open_private
 from zeroscope.core.workspace import WorkspaceError, init_workspace, inspect_workspace
@@ -22,11 +23,16 @@ from zeroscope.findings.engine import analyze as analyze_findings
 from zeroscope.findings.engine import evidence_metadata, read_findings, review
 from zeroscope.overview.correlate import identification, port_facts, source_description
 from zeroscope.parsers import captures, curl, gobuster, nmap
-from zeroscope.reporting.audit import AuditedGroup, link_command_import, read_events
+from zeroscope.reporting.audit import (
+    AuditedGroup,
+    link_command_import,
+    read_events,
+)
 from zeroscope.reporting.package import export_package
 from zeroscope.reporting.reconciliation import inspect as inspect_audit
 from zeroscope.reporting.reconciliation import reconcile as reconcile_audit
 from zeroscope.reporting.reports import export_obsidian, report, write_managed
+from zeroscope.reporting.runs import select_run
 from zeroscope.reporting.vault import workspace_identity
 from zeroscope.storage.database import (
     body_inventory,
@@ -342,6 +348,30 @@ def report_export(
                 style="dim",
             )
         )
+
+
+@report_app.command("prepare")
+def report_prepare(
+    workspace: WorkspaceOption = Path("."),
+    run: Annotated[
+        str | None,
+        typer.Option("--run", help="Use a saved run summary by ID or choose 'latest'."),
+    ] = None,
+    target: Annotated[str | None, typer.Option("--target")] = None,
+    vault: Annotated[
+        Path | None, typer.Option("--vault", help="Also write a note in this existing vault.")
+    ] = None,
+    language: Annotated[str, typer.Option("--language", "-l")] = "es",
+) -> None:
+    """Prepare a report from stored evidence without starting any network operation."""
+    try:
+        root = workspace_root(workspace)
+        recorded = select_run(root, run, target) if run is not None else None
+        publish_report(
+            root, recorded=recorded, target=target, language=language, vault=vault, manual=True
+        )
+    except REPORT_ERRORS as exc:
+        _show_error(exc)
 
 
 def _import_file(

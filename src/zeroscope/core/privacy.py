@@ -23,16 +23,14 @@ def private_directory(path: Path) -> None:
     reject_symlinks(path)
     if path.is_dir():
         return
-    if path.exists():
-        raise OSError(f"Not a directory: {path}")
     if path.parent != path:
         private_directory(path.parent)
     try:
         path.mkdir(mode=0o700)
-    except FileExistsError:
+    except FileExistsError as exc:
         reject_symlinks(path)
         if not path.is_dir():
-            raise
+            raise OSError(f"Not a directory: {path}") from exc
 
 
 def open_private(path: Path, *, append: bool = False):
