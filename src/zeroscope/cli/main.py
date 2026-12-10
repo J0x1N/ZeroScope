@@ -101,8 +101,9 @@ def main(
         Path | None,
         typer.Option(
             "--tee",
-            help="Also append the console text, without color codes, to this file. The screen "
-            "keeps its color.",
+            help="Also write the console text, without color codes, to this NEW file; an "
+            "existing file is refused. It is a derived copy, not original evidence, and is "
+            "outside the audit's retention. The screen keeps its color.",
             dir_okay=False,
         ),
     ] = None,

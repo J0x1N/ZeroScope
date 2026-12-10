@@ -200,7 +200,9 @@ Requested after a default scan missed an open port 3000 on an authorized machine
   services for every view; coverage reported apart from the run outcome; one load budget for
   standalone commands; load events recorded; `--resume` checks; lab fixes reported from a real Kali.
 - Behaviour changed on purpose: web follow-ups request standard content files and the scripts and
-  redirect targets of stored pages; `web` now uses a Gobuster delay.
+  redirect targets of stored pages; `web` now uses a Gobuster delay. *(Superseded on
+  10 December 2026: scripts and source maps are never requested, redirect targets use `HEAD`,
+  and content files are read only with `--check-references`.)*
 
 ## Pending
 

@@ -137,12 +137,16 @@ Una tubería de shell (`| tee`) solo ve lo que recibe: con `--color auto` stdout
 una terminal y la pantalla pierde el color, y con `--color always` la copia guarda los códigos
 ANSI. Para tener las dos cosas, `--tee ARCHIVO` copia lo que se escribe en la consola, stdout
 y stderr en su orden, sin códigos ANSI, mientras la pantalla conserva el color que permita el
-modo. El archivo se abre en modo anexar, se crea privado (0600) y se rechaza si es un enlace
-simbólico o no es un archivo regular.
+modo. El archivo **debe ser nuevo**: se crea privado (0600) con el mecanismo de archivos
+privados del workspace y se rechaza —sin ejecutar nada— si ya existe (no se sobrescribe ni se
+le añade texto), si es un enlace simbólico, si hay un enlace en la ruta o si no es un archivo
+regular. Con un workspace, la auditoría registra su ruta y, al terminar el comando, su tamaño
+y su SHA-256 (el texto hasta ese registro). Es una copia derivada, no evidencia original, y
+queda fuera de `retention`, `sanitize-workspace` y `audit export`: bórrela a mano.
 
 ```bash
-zeroscope --tee resumen.txt summary -w "$WORKSPACE"
-zeroscope --color always --tee sesion.log scan 192.0.2.10 -w "$WORKSPACE"
+zeroscope --tee resumen-1.txt summary -w "$WORKSPACE"
+zeroscope --color always --tee sesion-2.log scan 192.0.2.10 -w "$WORKSPACE"
 ```
 
 Comprobado con el binario real en un pseudo-terminal: la pantalla recibe color, el archivo no
@@ -177,7 +181,7 @@ for line in sys.stdin.buffer:
 ```
 
 En Windows PowerShell y en la terminal integrada de VS Code, `--tee` evita el filtro:
-`zeroscope --tee resumen.txt summary -w $workspace`. `Tee-Object` guarda los códigos si se
+`zeroscope --tee resumen-3.txt summary -w $workspace`. `Tee-Object` guarda los códigos si se
 fuerza el color, y con `--color never` guarda texto plano sin color en pantalla. La
 detección de PowerShell, Kali y VS Code usa la de Rich; en este repositorio solo se ha
 validado con pseudo-terminales POSIX y las pruebas sintéticas, no en un Windows real.

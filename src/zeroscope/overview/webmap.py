@@ -29,8 +29,12 @@ OBSERVED = ("verified", "inaccessible", "ambiguous", "absent")
 REQUESTED_BY = ("direct", "enumeration", "capture")
 # References that only ever describe a request that changes something.
 WRITE_ONLY = frozenset({"form", "api-spec-write"})
-# What a scan requests without being asked: what a browser would load to show the page.
-PAGE_KINDS = frozenset({"script", "redirect", "sourcemap"})
+# What a scan requests without being asked, and only with HEAD: where a stored page redirects.
+# Scripts and source maps are never requested automatically (see SCRIPT_FILE and skip_reason).
+PAGE_KINDS = frozenset({"redirect"})
+# Application code: listed with where it was referenced, but never downloaded by ZeroScope.
+SCRIPT_KINDS = frozenset({"script", "sourcemap"})
+SCRIPT_FILE = re.compile(r"(?i)\.(?:m?js|map)$")
 STATIC = re.compile(
     r"(?i)\.(?:png|jpe?g|gif|webp|svg|ico|bmp|tiff?|css|woff2?|ttf|eot|otf|mp3|mp4|webm|avi|mov)$"
 )
@@ -119,9 +123,11 @@ class Map:
     def candidates(self, *, everything: bool, again: bool) -> list[tuple[str, str]]:
         """(path, curl operation) of what may be requested now.
 
-        Without ``everything``, only what a browser loads for a page: scripts, source maps and
-        redirects. With ``again``, resources observed earlier are requested once more, so that
-        the results describe the current execution.
+        Without ``everything``, only where stored pages redirect, and with HEAD: no body is
+        downloaded. With ``everything`` (``--check-references``) the other references are read
+        with GET. Scripts and source maps are never candidates. With ``again``, resources
+        observed earlier are requested once more, so that the results describe the current
+        execution.
         """
         chosen = []
         for resource in self.resources:
@@ -137,7 +143,7 @@ class Map:
                 unread = everything and resource.state == "verified" and not resource.content_read
                 if not unread or binary:
                     continue
-            chosen.append((resource.path, "headers" if binary else "resource"))
+            chosen.append((resource.path, "headers" if binary or not everything else "resource"))
         return chosen
 
 
@@ -158,9 +164,14 @@ def action_word(path: str) -> str | None:
     return None
 
 
+SCRIPT_SKIP = "script or source map: listed, never downloaded automatically"
+
+
 def skip_reason(path: str, kinds: Iterable[str] = ()) -> str | None:
     """Why a referenced path is never requested automatically, or None when it may be."""
     named = set(kinds)
+    if named & SCRIPT_KINDS or SCRIPT_FILE.search(unquote(path.split("?", 1)[0])):
+        return SCRIPT_SKIP
     if named and named <= {"js-literal"}:
         return "JavaScript reference: not automatically requested"
     if named and named <= WRITE_ONLY:

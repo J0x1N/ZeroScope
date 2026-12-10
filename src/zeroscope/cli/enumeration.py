@@ -58,7 +58,8 @@ DISABLED = (
     "vulnerability scanning, SNMP queries (community strings), SMB share and user listing, "
     "FTP/SMB login attempts, DNS zone transfers, NFS export listing, NTLM or CredSSP exchanges. "
     "Version detection (-sV) runs by default on open ports with a reviewed probe set and no NSE "
-    "script. Nmap UDP scanning is disabled because its effective payloads are not verified."
+    "script. Nmap UDP scanning is disabled: ZeroScope's own conservative restriction, not an "
+    "OffSec rule."
 )
 
 TargetArgument = Annotated[str, typer.Argument(help="One explicitly authorized IP address.")]
@@ -139,7 +140,10 @@ CheckReferences = Annotated[
     bool,
     typer.Option(
         "--check-references",
-        help="GET what stored pages link to on the same origin; never queries or forms.",
+        help=(
+            "Also GET same-origin links of stored pages, sitemap.xml, security.txt and one "
+            "not-found probe; never scripts, source maps, queries or forms."
+        ),
     ),
 ]
 MaxReferences = Annotated[
@@ -268,9 +272,6 @@ def _web_preview(
             )
             planned.append(f"gobuster ({group.count} entries) " + " ".join(arguments))
     if get:
-        planned.append(
-            "then GET /sitemap.xml, /.well-known/security.txt and one path that should not exist"
-        )
         planned.append(references_note(check_references, max_references))
     if load is not None:
         budget = "HEAD requests one at a time" if metadata_only else load.describe_web()
@@ -656,7 +657,7 @@ CATALOGUE = {
     "rdp": "RDP security negotiation and certificate; no logon",
     "rpc": "portmapper list of RPC programs",
     "nfs": "disabled: no NFS export listing",
-    "snmp": "not run: Nmap UDP scanning is disabled",
+    "snmp": "disabled: no SNMP query is sent",
 }
 
 
@@ -669,7 +670,10 @@ def _check_earlier_origins(session: Session, ports: set[int]) -> None:
             _record_authorization(
                 session.root,
                 session.target,
-                [f"{item.origin}: " + references_note(True, session.max_references)],
+                [
+                    f"{item.origin}: "
+                    + references_note(True, session.max_references, content_files=False)
+                ],
             )
             session.explore(item.origin, content_files=False)
 
@@ -737,6 +741,16 @@ def _plan_lines(
         if detect
         else "Nmap TCP connect inventory; no -sV, no NSE: service names stay port labels"
     ]
+    udp = (
+        "Nmap UDP scanning is disabled (ZeroScope's own conservative restriction, not an "
+        "OffSec rule)"
+    )
+    if not ports_only and "netbios" not in skipped:
+        udp += (
+            "; the only UDP sent is one NetBIOS node status request (UDP 137) when 139 or 445 "
+            "is open"
+        )
+    lines.append(udp)
     if origin:
         extra = " + GET /, GET /robots.txt, OPTIONS" if get else ""
         gobuster = f" + gobuster ({words.entries} entries)" if words is not None else ""
@@ -758,9 +772,10 @@ def _plan_lines(
         lines.append("Web: HEAD only; no content or reference requests")
     elif "web" in kinds:
         lines.append(
-            "Web: also request every same-origin reference (--check-references)"
+            "Web: also GET every same-origin link, API path and redirect (--check-references); "
+            "scripts and source maps are never downloaded"
             if check_references
-            else "Web: also scripts and redirects of stored pages; --check-references adds links"
+            else "Web: HEAD of redirect targets of stored pages; --check-references adds links"
         )
     return lines
 
@@ -921,9 +936,7 @@ def scan(
                     "--ports-only cannot be combined with " + ", ".join(incompatible) + "."
                 )
         if udp:
-            raise nmap_execution.ExecutionError(
-                "Nmap UDP scanning is disabled: effective payloads are not verified."
-            )
+            raise nmap_execution.ExecutionError(nmap_execution.UDP_DISABLED)
         if metadata_only and (get or check_references or wordlist or gobuster_method != "HEAD"):
             raise nmap_execution.ExecutionError(
                 "--metadata-only excludes --get, --check-references and Gobuster."
@@ -1399,16 +1412,14 @@ def udp_command(
             "--max-rate",
             min=1,
             max=nmap_execution.UDP_MAX_RATE,
-            help="Ceiling of UDP probes per second (default 100).",
+            help="Accepted for compatibility and ignored: Nmap UDP scanning is disabled.",
         ),
     ] = None,
     load: Load = "normal",
 ) -> None:
-    """Nmap UDP scanning is disabled pending verification of its effective payloads."""
+    """Nmap UDP scanning is disabled: a conservative restriction of ZeroScope itself."""
     try:
-        raise nmap_execution.ExecutionError(
-            "Nmap UDP scanning is disabled: effective payloads are not verified."
-        )
+        raise nmap_execution.ExecutionError(nmap_execution.UDP_DISABLED)
     except ERRORS as exc:
         show_error(exc)
 
@@ -1521,7 +1532,14 @@ def doctor(workspace: SelectedWorkspace = None) -> None:
             except ERRORS as exc:
                 warn(str(exc))
     say(f"TLS, greeting and SMB negotiation: Python ssl/socket; {ssl.OPENSSL_VERSION}")
-    say("Nmap UDP scan: disabled; effective payloads have not been verified.")
+    say(
+        "Nmap UDP scan: disabled; ZeroScope's own conservative restriction (effective payloads "
+        "not verified), not an OffSec rule. A question about UDP is pending with OffSec."
+    )
+    say(
+        "UDP exception: scan sends one NetBIOS node status request (UDP 137) when 139 or 445 is "
+        "open; --skip netbios omits it. No SNMP or NFS query is ever sent."
+    )
     words, source = wordlists.default_path()
     shown = words if words is not None and words.is_file() else "not available"
     say(f"Default web wordlist: {shown} ({source})")

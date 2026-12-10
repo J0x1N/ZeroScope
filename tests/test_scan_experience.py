@@ -90,7 +90,9 @@ def test_the_plan_is_short_and_says_what_is_not_done(tmp_path, monkeypatch):
     output = invoke(["scan", TARGET, "--dry-run"]).output
     assert "one literal IP; no other address is contacted" in output
     assert "no -sV, no NSE" in output and "Then, on open ports only: web, tls" in output
-    assert "tcp-full" in output and "Nmap UDP scanning is disabled" in output
+    flat = " ".join(output.split())
+    assert "tcp-full" in output and "Nmap UDP scanning is disabled" in flat
+    assert "not an OffSec rule" in flat
     basic = invoke(["scan", TARGET, "--dry-run", "--profile", "tcp-basic"]).output
     assert "tcp-basic checks 16 ports" in basic and "--profile tcp-common" in basic
     assert "No --wordlist" in output
@@ -170,7 +172,8 @@ def test_an_interrupted_run_lists_the_steps_it_never_started(root, monkeypatch):
         "detail": "interrupted before it started",
         "seconds": None,
     }
-    assert [row[1] for row in list_rows(root, "imports")].count("curl") == 7  # kept
+    # HEAD, GET /, robots.txt and OPTIONS are kept; no content file is read by default.
+    assert [row[1] for row in list_rows(root, "imports")].count("curl") == 4
     assert any(
         line.startswith("ZEROSCOPE") and "interrupted" in line
         for line in result.output.splitlines()

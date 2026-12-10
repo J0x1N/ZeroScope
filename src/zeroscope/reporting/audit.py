@@ -195,7 +195,10 @@ def _option(args: list[str], long: str, short: str | None = None) -> str | None:
 class _CommandAudit:
     """One CLI invocation, recorded in every workspace it is attached to."""
 
-    def __init__(self, args: list[str], command_args: list[str], stdout: _Tee, stderr: _Tee):
+    def __init__(
+        self, args: list[str], command_args: list[str], stdout: _Tee, stderr: _Tee, log=None
+    ):
+        self.log = log  # the --tee copy of the console, when there is one
         self.args = args
         self.command_args = command_args
         self.stdout = stdout
@@ -238,10 +241,20 @@ class _CommandAudit:
                 "stdout": "",
                 "stderr": "",
                 "return_code": None,
+                **self._console_copy("started"),
             },
             snapshot,
         )
         self.roots.append(root)
+
+    def _console_copy(self, phase: str) -> dict:
+        """Where the --tee copy is. It is derived text, outside the workspace and the audit."""
+        if self.log is None:
+            return {}
+        details = {"path": str(self.log.path), "derived": True, "ansi_removed": True}
+        if phase == "finished":
+            details = self.log.summary()
+        return {"console_copy": details}
 
     def finish(self, status: str, exit_code: int) -> list[str]:
         """Record completion everywhere and report every failure to the caller."""
@@ -281,6 +294,7 @@ class _CommandAudit:
                     "return_code": exit_code,
                     "evidence": evidence,
                     "generated_files": generated,
+                    **self._console_copy("finished"),
                 }
                 if self.import_ids.get(root):
                     event["import_ids"] = list(self.import_ids[root])
@@ -342,10 +356,10 @@ class AuditedGroup(TyperGroup):
                 break
         if args[index : index + 1] == ["--"]:
             index += 1
-        with command_color(mode, tee):
-            return self._audited_main(args, args[index:], **kwargs)
+        with command_color(mode, tee) as log:
+            return self._audited_main(args, args[index:], log, **kwargs)
 
-    def _audited_main(self, args: list[str], command_args: list[str], **kwargs):
+    def _audited_main(self, args: list[str], command_args: list[str], log=None, **kwargs):
         global _ACTIVE
         if command_args[:1] == ["audit"]:
             return super().main(args=args, **kwargs)
@@ -372,7 +386,7 @@ class AuditedGroup(TyperGroup):
         if not auditing and not selecting:
             return super().main(args=args, **kwargs)
         stdout, stderr = _Tee(sys.stdout), _Tee(sys.stderr)
-        session = _CommandAudit(args, command_args, stdout, stderr)
+        session = _CommandAudit(args, command_args, stdout, stderr, log)
         if auditing:
             try:
                 session.attach(root)

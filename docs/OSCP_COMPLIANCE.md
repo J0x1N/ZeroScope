@@ -1,6 +1,8 @@
 # OSCP+ compliance
 
-> **Conservative hardening:** NFS export enumeration and Nmap UDP scanning are disabled.
+> **Conservative hardening:** NFS export enumeration, SNMP queries and Nmap UDP scanning are
+> disabled. The UDP restriction is ZeroScope's own, not an OffSec rule, and a question about UDP
+> is pending with OffSec ([details](#pending-question-to-offsec-udp)).
 > `--ports-only` rejects incompatible active options. Other active operations remain available,
 > so there is no verified isolated local-only variant and ZeroScope should not be used during
 > the exam. [The final review](OSCP_FINAL_REVIEW.md) is a historical review of the earlier
@@ -44,8 +46,31 @@ the restrictions above are those summarised earlier. Check the guide manually be
 audit. This phase added no capability and no network operation: the existing blocks (including
 Nmap UDP scanning and NFS export enumeration) are unchanged, and ZeroScope must still not be used
 during the exam. Two local-only options were added for the later review: `--tee FILE` (writes a
-plain-text copy of console output to a file you choose) and `report export --migrate-legacy`
-(renames a local vault folder; opt-in, reversible). Neither contacts a network or a target.
+plain-text copy of console output to a **new** file you choose; see below) and
+`report export --migrate-legacy` (renames a local vault folder; opt-in, reversible). Neither
+contacts a network or a target.
+
+**Source access in the final corrections (10 December 2026).** The three official pages were
+named for this phase: the
+[exam guide](https://help.offsec.com/hc/en-us/articles/360040165632-OSCP-Exam-Guide), the
+[exam FAQ](https://help.offsec.com/hc/en-us/articles/4412170923924-OSCP-Exam-FAQ) and the
+[AI usage policy](https://help.offsec.com/hc/en-us/articles/35549468971156-AI-Usage-Policy-in-OffSec-Exams).
+Only the guide was requested, and it answered HTTP 403 (not retried, in line with the earlier
+refusals); the FAQ and the AI policy were not read. Nothing in this phase is therefore based on
+their current text: the statements about them in this document come from the earlier review, from
+an unverified search-engine summary, or from the user's report of OffSec's correspondence, which
+has not been independently reviewed. The three pages must be read manually before any decision
+about the exam.
+
+**`--tee FILE`.** The file must not exist: it is created owner-only with the workspace's
+private-file mechanism, never overwritten or appended to, and refused when it or a parent folder
+is a symbolic link or not a regular file. It holds the console text without color codes. For
+workspace commands the audit records the path given and, when the command ends, the size and
+SHA-256 of the text written so far. It is a derived copy: it does not replace the audit, is not
+evidence, and is outside `retention`, `sanitize-workspace` and `audit export`, so its retention
+and deletion are the user's. Commands run without a workspace leave no audit record of it. It
+adds no capability, but it creates another local copy of output the candidate must be able to
+account for; do not use it during the exam.
 
 The guide prohibits using AI chatbots and LLMs during the exam, as well as spoofing, automatic
 exploitation and mass vulnerability scanners. The official FAQ also prohibits chatbots during the
@@ -56,11 +81,17 @@ assertion that OffSec bans NSE.
 
 The guide prohibits downloading applications, files or source code from the exam environment to
 the local machine unless necessary to compromise the exam machine, and requires their deletion
-after completing the exam objectives. **ZeroScope retains HTTP response bodies and may retrieve
-and store JavaScript files** as evidence; private audit archives can also contain those originals.
-The candidate must individually review their acquisition, local storage, export and deletion
-against the current rules. Offline analysis does not make earlier acquisition or retention
-permissible. OffSec has not specifically approved this functionality or ZeroScope.
+after completing the exam objectives. **ZeroScope retains some HTTP response bodies** as evidence;
+private audit archives can also contain those originals. Since the final corrections it no
+longer downloads scripts or source maps at all (they are listed as skipped), asks for redirect
+targets with `HEAD` only, and reads `sitemap.xml`, `security.txt` and the not-found probe only
+with `--check-references`. By default it keeps the bodies of `GET /` and `GET /robots.txt` and
+the answer to `OPTIONS /`; `--metadata-only` keeps no body. Evidence acquired by earlier versions
+is not touched or removed. ZeroScope has no deletion command: the README lists where data lives
+so that it can be removed manually. The candidate must individually review their acquisition,
+local storage, export and deletion against the current rules. Offline analysis does not make
+earlier acquisition or retention permissible. OffSec has not specifically approved this
+functionality or ZeroScope.
 
 Manual curl, HAR and Burp imports accept `--omit-body`: the original file and parsed request and
 response bodies are not copied to the workspace; the supplied file remains unchanged. Body hashes
@@ -132,9 +163,10 @@ arguments. This is the complete catalogue; no command accepts free-form tool arg
 | --- | --- |
 | Nmap `tcp-full` (default), `tcp-common`, `tcp-basic` | TCP connect scan at no more than 500 probes/s and 32 outstanding (configurable); no NSE, UDP or OS detection |
 | Nmap service identification | `-sT -sV --datadir` on the open ports only: reviewed probes, no NSE script ([review](#nmap-version-detection-review)); on by default except for `tcp-basic` and `--ports-only` |
-| Nmap UDP profile | Disabled: effective payloads have not been verified |
+| Nmap UDP profile | Disabled: ZeroScope's own conservative restriction (effective payloads not verified), not an OffSec rule. The `udp` command, `scan --udp` and the execution point refuse it |
 | curl | `HEAD /`, `GET /`, `GET /robots.txt`, `OPTIONS /`; no redirects |
-| curl, content and references | `GET /sitemap.xml`, `/.well-known/security.txt`, one path that should not exist, and the same-origin scripts, source maps and redirect targets of stored pages; with `--check-references` also links and listed or API-looking paths. No query strings, form targets, write operations or action-like names; at most 500 per origin by default |
+| curl, redirect targets | `HEAD` of the same-origin redirect targets of stored pages. Scripts and source maps are never requested |
+| curl, content and references | only with `--check-references`: `GET /sitemap.xml`, `/.well-known/security.txt`, one path that should not exist, and links and listed or API-looking paths. No query strings, form targets, write operations or action-like names; at most 500 per origin by default |
 | Gobuster `dir` | `HEAD` or `GET` of the paths in a wordlist (dirb `common.txt` by default in `scan`), on the authorized origin only; 5 threads by default |
 | Python TLS | one handshake; certificate not verified |
 | Greeting read | TCP connection; nothing sent. Also on open ports whose service is not recognised, followed by the web queries if the server stays silent |
@@ -145,7 +177,7 @@ arguments. This is the complete catalogue; no command accepts free-form tool arg
 | RDP | X.224 negotiation request; when TLS or CredSSP is selected, only the TLS handshake |
 | RPC | one portmapper `DUMP` call |
 | NFS export enumeration | Disabled, including automatic follow-up after RPC |
-| SNMP after UDP scan | Not run: Nmap UDP scanning is disabled |
+| SNMP | Disabled: no datagram is sent; the code that built it is refused at its execution point, as for NFS |
 | dig | reverse lookup of the target, optional `SOA`/`NS` of a user-supplied zone; `dns --ad-srv --domain` adds three fixed AD SRV queries; no recursion or transfer |
 | ldapsearch | anonymous base-scope read of the rootDSE, cleartext or LDAPS (certificate not verified); fixed attributes |
 
@@ -161,8 +193,8 @@ review is the developer's engineering review, not an OffSec determination. No pr
 against a Microsoft Windows server: the Active Directory results come from a Samba AD domain
 controller, which implements the same protocols with different software.
 
-No operation takes a user name or a password. Nmap UDP discovery and NFS export listing are
-disabled. The test descriptions below include historical results from before those blocks.
+No operation takes a user name or a password. Nmap UDP discovery, SNMP queries and NFS export
+listing are disabled. The test descriptions below include historical results from before those blocks.
 
 | Protocol | Information collected | Operation | Possible side effects | Limits | Tested |
 | --- | --- | --- | --- | --- | --- |
@@ -284,7 +316,8 @@ attack or test credentials, spoof or poison, generate payloads, or integrate AI 
 | NSE scripts, including the `version` category | selection by ZeroScope is not possible for `version`; none is available to the run |
 | Nmap probes outside the fixed list | some ask a server to compile, print, list jobs or log in; the rest were not reviewed |
 | Version probes and queries on sensitive ports and services | printers print what they receive; controllers and brokers can be disturbed or disclose messages |
-| Nmap UDP scanning | disabled because the effective payload database has not been verified |
+| Nmap UDP scanning | ZeroScope's own conservative restriction: the effective payload database has not been verified. Not an OffSec rule ([pending question](#pending-question-to-offsec-udp)) |
+| SNMP queries (discovery and reads) | no datagram is sent; the discovery code is refused at its execution point. Reads would also require a community string or a user |
 | SNMP reads (any OID) | require a community string or a user; supplying or guessing one is credential testing |
 | SMB shares, users, anonymous sessions; NTLM or CredSSP messages | access through a session, or authentication |
 | FTP or other logins, including anonymous | authentication |
@@ -294,6 +327,29 @@ attack or test credentials, spoof or poison, generate payloads, or integrate AI 
 Disabled means ZeroScope does not run them; it does not state that the rules forbid them.
 Previously imported NSE output remains unclassified text. Deterministic rules and highlights only
 organize recorded facts. These technical limitations alone do not establish exam compliance.
+
+## Pending question to OffSec (UDP)
+
+The user reports having sent OffSec a specific question about UDP; no answer has been received
+and nothing here is based on one. The date and any reference number are not recorded in this
+repository, and the message itself has not been reviewed here.
+
+Until it arrives, and unless the user decides otherwise afterwards:
+
+- Nmap UDP scanning stays disabled. It is **ZeroScope's own conservative restriction** (its
+  effective payloads are not verified), not a rule attributed to OffSec. The `udp` command,
+  `scan --udp` and the single place that starts Nmap refuse it; `--help`, `doctor`, the plan and
+  the coverage no longer suggest that it can be requested.
+- The residual SNMP discovery datagram is also refused at its execution point, because it was
+  reachable only after a UDP scan. This removes a path and adds none.
+- The NetBIOS node status request to UDP 137 (sent by `scan` when 139 or 445 is open;
+  `--skip netbios` omits it) is **unchanged** and still counts as UDP traffic for the question.
+- `nmap.plan()` can still describe a UDP command line for tests; nothing runs it.
+- No UDP capability is added, widened or removed beyond the above.
+
+If OffSec's answer is received, decide then whether any UDP behaviour changes, and record the
+answer, its date and its source here, in [the final review](OSCP_FINAL_REVIEW.md) and in the
+changelog. Do not describe the answer as approval of ZeroScope unless it says so.
 
 ## Phase 9 review (presentation, enumeration and performance)
 

@@ -58,6 +58,12 @@ UDP_PORTS = (
     53, 67, 69, 88, 111, 123, 135, 137, 138, 161, 162, 389, 445, 464, 500, 514, 520, 623, 1434,
     1900, 4500, 5353,
 )  # fmt: skip
+# ZeroScope's own conservative restriction. It is not an OffSec rule: whether the exam rules
+# say anything about UDP is an open question that has been put to OffSec.
+UDP_DISABLED = (
+    "Nmap UDP scanning is disabled: this is ZeroScope's own conservative restriction "
+    "(its effective payloads are not verified), not an OffSec rule."
+)
 UDP_TIMEOUT = 900
 UDP_MAX_RATE = 100
 CONTROLLED = (SERVICE_DETECTION, UDP)
@@ -248,7 +254,7 @@ def run_operation(
 ) -> Result:
     """Execute only a predefined version, inventory or identification operation, audited."""
     if operation == UDP:
-        raise ExecutionError("Nmap UDP scanning is disabled: effective payloads are not verified.")
+        raise ExecutionError(UDP_DISABLED)
     try:
         root = workspace_root(root)
     except WorkspaceError as exc:

@@ -540,6 +540,4 @@ def udp(
     authorize: Callable[[list[str]], None],
 ) -> dict:
     """Refuse UDP discovery while the effective payloads are not verified."""
-    raise nmap_execution.ExecutionError(
-        "Nmap UDP scanning is disabled: effective payloads are not verified."
-    )
+    raise nmap_execution.ExecutionError(nmap_execution.UDP_DISABLED)

@@ -154,7 +154,8 @@ def test_new_javascript_literals_do_not_add_automatic_requests(tmp_path, monkeyp
     fake_tools(monkeypatch, b"", behaviour=site(pages, requested))
     result = web(tmp_path / "w", "--check-references")
     assert result.exit_code == 0, (result.output, result.exception)
-    assert "/app.js" in [path for _, path in requested]
+    # Scripts are never downloaded, so nothing they declare can lead to a request either.
+    assert "/app.js" not in [path for _, path in requested]
     assert not {"/relative/api", "/relative/write", "/relative/module.js"} & {
         path for _, path in requested
     }

@@ -174,6 +174,9 @@ def run(
     """Perform one fixed query, retaining the exact bytes sent and received."""
     if probe == "nfs":
         raise ExecutionError("NFS export enumeration is disabled.")
+    if probe == "snmp":
+        # Raised before the workspace, the audit or any socket is touched.
+        raise ExecutionError("SNMP queries are disabled: no SNMP datagram is ever sent.")
     root = workspace_root(root)
     target, port = validate(target, port)
     expected = {"starttls": tuple(metadata.MAIL), "nfs": MOUNT_VERSIONS}.get(probe, (None,))

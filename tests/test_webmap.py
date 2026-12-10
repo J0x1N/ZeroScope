@@ -127,7 +127,6 @@ def test_what_is_never_requested_automatically(path, kinds):
         ("/address", ["link"]),
         ("/old/backup", ["link"]),
         ("/updates/news.html", ["link"]),
-        ("/js/delete-dialog.js", ["script"]),
         ("/.git/HEAD", ["robots"]),
     ],
 )
@@ -184,6 +183,31 @@ def test_redirects_like_those_of_missing_paths_are_ambiguous():
     }
 
 
+@pytest.mark.parametrize(
+    "path, kinds",
+    [
+        ("/app.js", ["script"]),
+        ("/static/app.js.map", ["sourcemap"]),
+        ("/bundle", ["script"]),  # no extension: the way it was referenced says what it is
+        ("/lib/x.mjs", ["link"]),
+        ("/lib/x.MAP", ["robots"]),
+        ("/lib/x.js?v=1", ["link"]),
+    ],
+)
+def test_scripts_and_source_maps_are_never_requested(path, kinds):
+    assert webmap.skip_reason(path, kinds) == webmap.SCRIPT_SKIP
+
+
+def test_an_observed_script_stays_observed_but_is_never_asked_for_again():
+    rows = [row("/", "200"), row("/app.js", "200")]
+    found = webmap.build(rows, [("/", "script", "/app.js"), ("/", "script", "/later.js")], {})
+    states = {resource.path: resource.state for resource in found.resources}
+    assert states["/app.js"] == "verified" and states["/later.js"] == "skipped"
+    for everything in (False, True):
+        for again in (False, True):
+            assert not found.candidates(everything=everything, again=again)
+
+
 def test_candidates_depend_on_mode_and_resume():
     rows = [
         row("/", "200"),
@@ -192,24 +216,28 @@ def test_candidates_depend_on_mode_and_resume():
     ]
     relations = [
         ("/", "script", "/app.js"),
+        ("/", "redirect", "/moved"),
         ("/", "link", "/next"),
         ("/", "link", "/seen"),
         ("/", "link", "/report.pdf"),
     ]
     found = webmap.build(rows, relations, {})
-    assert found.candidates(everything=False, again=True) == [("/app.js", "resource")]
+    # By default only a redirect target is asked, with HEAD: no body is downloaded.
+    assert found.candidates(everything=False, again=True) == [("/moved", "headers")]
     assert sorted(found.candidates(everything=True, again=False)) == [
-        ("/app.js", "resource"),
         ("/dir", "resource"),  # enumeration saw it with HEAD: its content was never read
+        ("/moved", "resource"),
         ("/next", "resource"),
         ("/report.pdf", "headers"),
     ]
+    assert not {"/app.js"} & {path for path, _ in found.candidates(everything=True, again=True)}
     assert ("/seen", "resource") in found.candidates(everything=True, again=True)
 
 
 PAGE = (
     b'<script src="/app.js"></script>'
     b'<a href="/docs">d</a><a href="/logout">out</a><a href="/find?q=1">q</a>'
+    b'<a href="/api/items">api</a>'
     b'<a href="http://other.test/x">x</a><form action="/send" method="post"></form>'
 )
 SITE = {
@@ -249,16 +277,22 @@ def web(root, *extra):
     return invoke(["web", TARGET, "--url", ORIGIN, "--get", "-w", str(root), *extra])
 
 
-def test_only_what_a_browser_loads_is_requested_by_default(tmp_path, monkeypatch):
+def test_no_script_source_map_or_content_file_is_downloaded_by_default(tmp_path, monkeypatch):
     requested = []
     fake_tools(monkeypatch, b"", behaviour=site(SITE, requested))
     result = web(tmp_path / "w")
     assert result.exit_code == 0, (result.output, result.exception)
     paths = [path for _, path in requested]
-    assert "/app.js" in paths and "/sitemap.xml" in paths
+    # Only the explicit --get queries: HEAD, GET / and /robots.txt, OPTIONS. Nothing else.
+    assert set(requested) == {("HEAD", "/"), ("GET", "/"), ("GET", "/robots.txt"), ("OPTIONS", "/")}
+    assert not {"/app.js", "/sitemap.xml", "/.well-known/security.txt"} & set(paths)
+    assert not any(path.startswith("/nf-") for path in paths)
     assert not {"/docs", "/api/items", "/private/", "/logout", "/send"} & set(paths)
     found = build(tmp_path / "w").web[0].map
     states = {resource.path: resource.state for resource in found.resources}
+    reasons = {resource.path: resource.reason for resource in found.resources}
+    # The script stays listed, with where it was referenced, and is never fetched.
+    assert states["/app.js"] == "skipped" and "never downloaded" in reasons["/app.js"]
     assert states["/docs"] == states["/api/items"] == states["/private/"] == "pending"
     assert states["/logout"] == states["/send"] == states["/find?q=1"] == "skipped"
 
@@ -271,7 +305,8 @@ def test_check_references_verifies_without_queries_forms_or_actions(tmp_path, mo
     assert {method for method, _ in requested} == {"HEAD", "GET", "OPTIONS"}
     paths = {path for _, path in requested}
     assert {"/docs", "/docs/more", "/api/items", "/private/"} <= paths
-    assert not {"/logout", "/send", "/find"} & paths
+    assert {"/sitemap.xml", "/.well-known/security.txt"} <= paths  # explicit request only
+    assert not {"/logout", "/send", "/find", "/app.js"} & paths  # scripts: never downloaded
     found = build(tmp_path / "w").web[0].map
     states = {resource.path: resource.state for resource in found.resources}
     assert states["/docs/more"] == states["/api/items"] == "verified"

@@ -111,10 +111,6 @@ def describe(
             for operation in operations
         ]
         if not metadata_only:
-            lines.append(
-                prefix + "then GET /sitemap.xml, /.well-known/security.txt "
-                "and one path that should not exist"
-            )
             lines.append(prefix + references_note(check_references, max_references))
         lines.append(prefix + f"if {scheme} does not answer, the same queries over {other}")
         if step.tentative:
@@ -169,16 +165,28 @@ def describe(
     ]
 
 
-def references_note(check_references: bool, max_references: int) -> str:
+def references_note(
+    check_references: bool, max_references: int, *, content_files: bool = True
+) -> str:
     """What will be requested from what the stored pages refer to."""
-    what = (
-        "every same-origin link, API path, script, redirect and listed path"
-        if check_references
-        else "same-origin scripts and redirects of stored pages (--check-references adds links)"
-    )
+    if not check_references:
+        what = (
+            "HEAD of the same-origin redirect targets of stored pages; no body is downloaded "
+            "(--check-references adds GET of links and listed paths)"
+        )
+    else:
+        what = (
+            "GET "
+            + (
+                "/sitemap.xml, /.well-known/security.txt and one path that should not exist, then "
+                if content_files
+                else ""
+            )
+            + "every same-origin link, API path, redirect and listed path"
+        )
     return (
-        f"then GET {what}; at most {max_references}; no query strings, form actions or "
-        "action-like names"
+        f"then {what}; scripts and source maps are never downloaded; at most "
+        f"{max_references}; no query strings, form actions or action-like names"
     )
 
 
@@ -478,7 +486,8 @@ class Session:
         def action():
             nonlocal referenced, left
             attempted = {"/"}
-            if content_files:
+            # Standard content files are files, not metadata: only on explicit request.
+            if content_files and self.check_references:
                 for operation in web.CONTENT_OPERATIONS:
                     url = web.target_url(origin, operation)
                     attempted.add(urlsplit(url).path)

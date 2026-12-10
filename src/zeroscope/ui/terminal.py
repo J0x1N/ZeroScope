@@ -1,8 +1,8 @@
 """Minimal terminal presentation for ZeroScope."""
 
+import hashlib
 import os
 import re
-import stat
 import sys
 import threading
 import unicodedata
@@ -16,7 +16,7 @@ from rich.console import Console
 from rich.text import Text
 from typer import rich_utils
 
-from zeroscope.core.privacy import reject_symlinks
+from zeroscope.core.privacy import open_private
 
 EXAM_NOTICE = "OSCP+: compliance not confirmed. Do not use ZeroScope during the exam."
 TONE_STYLE = {
@@ -63,12 +63,32 @@ def _plain(text: str) -> bytes:
 
 
 class PlainLog:
-    """A text copy of the console without styling codes, written as the console writes."""
+    """A text copy of the console without styling codes, written as the console writes.
 
-    def __init__(self, stream: BinaryIO):
+    It remembers how many bytes it wrote and their SHA-256, so that the audit can say what the
+    copy held when the command finished. It is a derived copy, never the original output.
+    """
+
+    def __init__(self, stream: BinaryIO, path: Path | None = None):
         self.stream = stream
+        self.path = path
         self.pending = ""
         self.lock = threading.Lock()
+        self.size = 0
+        self.digest = hashlib.sha256()
+
+    def summary(self) -> dict:
+        """Where the copy is and what it held at this moment (not what it will hold later)."""
+        with self.lock:
+            self.stream.flush()
+            return {
+                "path": str(self.path) if self.path else None,
+                "bytes": self.size,
+                "sha256": self.digest.hexdigest(),
+                "derived": True,
+                "ansi_removed": True,
+                "covers": "console text up to the completion record of this command",
+            }
 
     def write(self, text: str) -> None:
         with self.lock:
@@ -78,7 +98,10 @@ class PlainLog:
                 text, self.pending = text[: cut.start()], text[cut.start() :]
             else:
                 self.pending = ""
-            self.stream.write(_plain(text))
+            data = _plain(text)
+            self.digest.update(data)
+            self.size += len(data)
+            self.stream.write(data)
 
     def flush(self) -> None:
         with self.lock:
@@ -115,25 +138,21 @@ class _Mirror:
 
 
 def open_log(path: Path) -> PlainLog:
-    """Open the ``--tee`` file for appending: private if new, never through a link."""
+    """Create the ``--tee`` file with the workspace's own private-file mechanism.
+
+    The file must not exist: nothing is overwritten and nothing is appended to a file that held
+    other content. It is created owner-only (``O_EXCL``), never through a link, and a link in
+    any parent directory is refused.
+    """
     requested = Path(path).expanduser().absolute()
-    reject_symlinks(requested)
-    flags = (
-        os.O_WRONLY
-        | os.O_CREAT
-        | os.O_APPEND
-        | getattr(os, "O_BINARY", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-    )
-    descriptor = os.open(requested, flags, 0o600)
     try:
-        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-            raise OSError(f"Not a regular file: {requested}")
-        return PlainLog(os.fdopen(descriptor, "ab"))
-    except BaseException:
-        os.close(descriptor)
-        raise
+        stream = open_private(requested)
+    except FileExistsError as exc:
+        raise OSError(
+            f"{requested} already exists; the --tee file is never overwritten or appended to. "
+            "Choose a new path."
+        ) from exc
+    return PlainLog(stream, requested)
 
 
 @contextmanager
@@ -141,11 +160,12 @@ def command_color(mode: ColorMode, tee: Path | None = None):
     """Configure Rich for this invocation while keeping its output streams dynamic.
 
     With ``tee`` the screen keeps the colours the mode allows, and the file gets the same text
-    without them. Neither the mode nor the terminal checks change: the mirror only copies.
+    without them. Neither the mode nor the terminal checks change: the mirror only copies. It
+    yields the log (or None) so that the audit can record where the copy is.
     """
     if tee is None:
         with _command_color(mode):
-            yield
+            yield None
         return
     try:
         log = open_log(tee)
@@ -158,7 +178,7 @@ def command_color(mode: ColorMode, tee: Path | None = None):
             redirect_stdout(_Mirror(sys.stdout, log)),
             redirect_stderr(_Mirror(sys.stderr, log)),
         ):
-            yield
+            yield log
     finally:
         log.close()
 

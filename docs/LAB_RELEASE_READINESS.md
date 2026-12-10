@@ -42,7 +42,18 @@ actualización de Nmap puede provocar que esa identificación se rechace.
 | macOS ARM64 | En esta revisión se comprobaron localmente `--version`, `--help`, dependencias instaladas, Ruff y pruebas simuladas de los bloqueos con CPython 3.14.10. | No se validó una instalación limpia, Nmap real ni la candidata en este Mac. La `.venv` actual no contiene `pip`. |
 | Laboratorio avanzado | El usuario informa de una ejecución sintética de `368a53f` y reevaluación sin nuevo escaneo en `dd8d8e0`: 65.535 TCP examinados, 10/10 abiertos, 5 protocolos correctos, 1 indicio tentativo compatible, 4 desconocidos por evidencia insuficiente, 0 identificaciones incorrectas, 5 versiones correctas aplicables, 27/27 importaciones verificadas, 69 eventos y 705,6 s. | No atribuir este resultado a `f2be382` ni a una candidata posterior. Los artefactos permanecen en la VM Kali del usuario. Ver [detalle y limitaciones](ADVANCED_RECON_LAB.md#kali-run-and-later-reevaluation-reported-by-the-user). |
 
-Las comprobaciones de esta revisión no ejecutaron escaneos ni la batería de 937 pruebas. Se
+**Actualización del 10 de diciembre de 2026 (correcciones finales).** La batería completa se
+ejecutó en macOS ARM64: 1022 pruebas superadas y 1 omitida (requiere `dnsmasq` y `dig` reales);
+`ruff check` y `ruff format --check` sin incidencias; sin escaneos ni herramientas externas
+reales. Reproducción mínima en Kali (o Windows), desde la raíz del proyecto: crear el entorno
+virtual y seguir la instalación del README (`pip install --require-hashes` sobre
+`requirements/build.txt` y `requirements/development.txt`, y `pip install --no-build-isolation
+--no-deps -e .`); después `python -m pytest -q`, `python -m ruff check .` y `python -m ruff
+format --check .`. En Windows, `scripts\test-windows.ps1` ejecuta la batería con un directorio
+temporal propio. Cualquier fallo distinto de la omisión indicada debe notificarse con la
+versión de Python y de Nmap. Detalle en [la auditoría final](OSCP_FINAL_REVIEW.md#10-validación-definitiva-10-de-diciembre-de-2026).
+
+Las comprobaciones de la revisión anterior no ejecutaron escaneos ni la batería de 937 pruebas. Se
 ejecutaron 43 pruebas locales simuladas de los bloqueos NFS, UDP y combinaciones incompatibles;
 Ruff check y Ruff format pasaron. También se revisaron las ayudas locales, la versión y los
 puntos de bloqueo. Estas verificaciones no sustituyen la ejecución completa de la release.

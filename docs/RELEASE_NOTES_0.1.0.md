@@ -19,9 +19,19 @@ OffSec ticket shared by the user provides general conditional guidance, not proj
 
 ## Known limitations
 
-- NFS export enumeration and Nmap UDP scanning are disabled. `--ports-only` rejects incompatible
+- NFS export enumeration, SNMP queries and Nmap UDP scanning are disabled. The UDP restriction is
+  ZeroScope's own conservative choice, not an OffSec rule; a question about UDP is pending with
+  OffSec and nothing UDP-related changes until it answers. `--ports-only` rejects incompatible
   options including `--resume`. Other operations can contact a target, including a separate
-  NetBIOS UDP query, so the application is not a network-isolated evidence organizer.
+  NetBIOS UDP query (UDP 137), so the application is not a network-isolated evidence organizer.
+- Scripts and source maps are never downloaded. Some web bodies are still kept (`GET /` and
+  `GET /robots.txt` by default; none with `--metadata-only`). ZeroScope has no deletion command:
+  the README lists where data lives so it can be removed by hand.
+- `--tee FILE` writes only to a new file (an existing file or a symbolic link is refused) and is a
+  derived copy outside the audit's retention, sanitizing and export.
+- OffSec's exam guide, FAQ and AI policy could not be read during the final review (the guide
+  answered HTTP 403); none of them was consulted. OffSec has not approved ZeroScope, and it must
+  not be used during the exam.
 - HTTPS and TLS inspection does not validate certificate trust or prove server identity. Nmap
   service detection accepts only specifically reviewed Nmap builds; other versions can be refused.
 - Audit checks cannot guarantee that all original output was captured. Hashes alone do not prove

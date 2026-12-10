@@ -1,5 +1,6 @@
 """Synthetic, local-only checks for terminal layout and evidence presentation."""
 
+import hashlib
 import io
 import os
 import re
@@ -175,25 +176,36 @@ def test_tee_shows_color_on_screen_and_saves_a_plain_copy(tmp_path):
     assert "OSCP+" in saved and "coverage incomplete" in saved
     if os.name == "posix":
         assert log.stat().st_mode & 0o777 == 0o600
-    event = read_events(root)[-1]
+    events = [e for e in read_events(root) if e.get("arguments") == args]
+    started, event = events[0], events[-1]
     assert event["arguments"] == args and event["stdout"] == saved and "\x1b" not in event["stdout"]
+    # The audit says where the derived copy is and what it held when the command finished.
+    assert started["console_copy"]["path"] == str(log)
+    copy = event["console_copy"]
+    assert copy["path"] == str(log) and copy["derived"] is True and copy["ansi_removed"] is True
+    assert copy["bytes"] == log.stat().st_size == len(saved.encode("utf-8"))
+    assert copy["sha256"] == hashlib.sha256(log.read_bytes()).hexdigest()
+    assert "completion record" in copy["covers"]
 
 
 @pytest.mark.usefixtures("compatible_term")
-def test_tee_copies_errors_in_order_and_appends_to_an_existing_file(tmp_path):
+def test_tee_copies_errors_in_order_and_never_appends_to_an_existing_file(tmp_path):
     root = overview_data.populate(tmp_path / "work")
     log = tmp_path / "console.txt"
-    log.write_text("earlier session\n", encoding="utf-8")
     runner = CliRunner()
-    shown = runner.invoke(main.app, ["--color=always", f"--tee={log}", "summary", "-w", str(root)])
     failed = runner.invoke(
         main.app,
-        ["--color=always", "--tee", str(log), "target", "show", "192.0.2.99", "-w", str(root)],
+        ["--color=always", f"--tee={log}", "target", "show", "192.0.2.99", "-w", str(root)],
     )
-    assert shown.exit_code == 0 and failed.exit_code != 0 and ANSI.search(failed.stderr)
+    assert failed.exit_code != 0 and ANSI.search(failed.stderr)
     saved = log.read_text(encoding="utf-8")
-    assert saved.startswith("earlier session\n") and "\x1b" not in saved
-    assert saved.index("ZEROSCOPE") < saved.index(ANSI.sub("", failed.stderr).strip()[:20])
+    assert "\x1b" not in saved and ANSI.sub("", failed.stderr).strip()[:20] in saved
+    events = read_events(root)
+    # A second command may not reuse the file: nothing is overwritten, appended to or run.
+    again = runner.invoke(main.app, ["--tee", str(log), "summary", "-w", str(root)])
+    assert again.exit_code == 2 and "already exists" in again.stderr
+    assert "never overwritten or appended to" in " ".join(again.stderr.split())
+    assert log.read_text(encoding="utf-8") == saved and read_events(root) == events
 
 
 @pytest.mark.parametrize(("variable", "value"), [("NO_COLOR", "1"), ("TERM", "dumb")])
@@ -210,7 +222,7 @@ def test_tee_does_not_override_the_opt_out_of_color(tmp_path, monkeypatch, varia
 
 
 @pytest.mark.usefixtures("compatible_term")
-def test_tee_refuses_links_and_directories_before_running_anything(tmp_path):
+def test_tee_refuses_links_existing_files_and_directories_before_running_anything(tmp_path):
     root = overview_data.populate(tmp_path / "work")
     events = read_events(root)
     target = tmp_path / "elsewhere.txt"
@@ -219,11 +231,16 @@ def test_tee_refuses_links_and_directories_before_running_anything(tmp_path):
     link.symlink_to(target)
     folder = tmp_path / "folder"
     folder.mkdir()
+    through = tmp_path / "through"
+    through.symlink_to(folder, target_is_directory=True)
+    existing = tmp_path / "existing.txt"
+    existing.write_text("mine\n", encoding="utf-8")
     runner = CliRunner()
-    for bad in (link, folder):
+    for bad in (link, folder, through / "copy.txt", existing, tmp_path / "missing" / "copy.txt"):
         result = runner.invoke(main.app, ["--tee", str(bad), "summary", "-w", str(root)])
-        assert result.exit_code == 2 and "cannot open the --tee file" in result.stderr
+        assert result.exit_code == 2 and "cannot open the --tee file" in result.stderr, bad
     assert target.read_text(encoding="utf-8") == "keep\n" and read_events(root) == events
+    assert existing.read_text(encoding="utf-8") == "mine\n" and not list(folder.iterdir())
 
 
 def test_plain_log_removes_codes_split_across_writes(tmp_path):
@@ -269,3 +286,19 @@ def test_report_on_the_console_is_exactly_the_markdown(tmp_path, columns):
         )
         assert result.exit_code == 0 and "\x1b" not in result.stdout
         assert result.stdout.rstrip("\n") == expected
+
+
+def test_plain_log_reports_what_it_wrote(tmp_path):
+    from zeroscope.ui.terminal import open_log
+
+    path = tmp_path / "copy.txt"
+    log = open_log(path)
+    log.write("\x1b[31mred\x1b[0m text\n")
+    log.write("más\n")
+    summary = log.summary()
+    log.close()
+    assert summary["path"] == str(path) and summary["bytes"] == path.stat().st_size
+    assert summary["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert path.read_text(encoding="utf-8") == "red text\nmás\n"
+    if os.name == "posix":
+        assert path.stat().st_mode & 0o777 == 0o600

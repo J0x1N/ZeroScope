@@ -24,9 +24,20 @@ release has been created as part of this review. OSCP+ approval is not claimed.
   Grouped rows never hide anything: a group holds records with the same outcome *and* the same
   source imports, long groups are split into rows of eight values instead of being cut, and
   paths that differ only in an omitted query are counted (`/item ×2`).
-- Adds `--tee FILE`, which copies console text without color codes to a file while the screen keeps
-  its color. `zeroscope report` now prints the exact Markdown instead of wrapping table rows to
-  the terminal width.
+- Adds `--tee FILE`, which copies console text without color codes to a **new** file while the
+  screen keeps its color. The file is created owner-only with the workspace's private-file
+  mechanism; an existing file or a symbolic link is refused (nothing is overwritten or appended
+  to). For workspace commands the audit records its path and, at completion, its size and
+  SHA-256. It is a derived copy, outside retention, sanitizing and export. `zeroscope report` now
+  prints the exact Markdown instead of wrapping table rows to the terminal width.
+- Web acquisition is narrower: scripts and source maps are never downloaded (they are listed as
+  `skipped`), redirect targets are asked with `HEAD` only, and `sitemap.xml`, `security.txt`
+  and the not-found probe are read only with `--check-references`. Existing evidence is not
+  touched. The README now lists where data lives and that deleting it is manual.
+- UDP: messages no longer suggest that Nmap UDP scanning can be requested; they say it is a
+  conservative restriction of ZeroScope itself, not an OffSec rule. The SNMP datagram code is
+  refused at its execution point like NFS. NetBIOS UDP 137 is unchanged. A question about UDP is
+  pending with OffSec; nothing UDP-related changes until it answers.
 - Organizes imported evidence in SQLite with hashes, local reports, provenance, private and
   redacted exports, audit reconciliation, and integrity checks. Hashes alone do not authenticate
   records or prove that all original output was captured.

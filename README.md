@@ -24,8 +24,9 @@ The planned `0.1.0` release is for authorized laboratories and development. For 
 setup, validation evidence and outstanding release checks, see
 [laboratory release readiness](docs/LAB_RELEASE_READINESS.md). No release has yet been published.
 
-**Release limitations:** NFS export enumeration and Nmap UDP scanning are disabled, while other
-active operations remain available. TLS inspection does not validate certificate trust. Audit
+**Release limitations:** NFS export enumeration, SNMP queries and Nmap UDP scanning are disabled
+(the UDP restriction is ZeroScope's own, and a question about it is pending with OffSec), while
+other active operations remain available, including a NetBIOS UDP 137 query. TLS inspection does not validate certificate trust. Audit
 records may be incomplete, and redacted exports may still contain secrets. Windows ACLs are not
 verified automatically; inspect the workspace and its parent. The user-reported 937-test Kali run
 applies to commit `f2be382`, not automatically to later revisions. The advanced TLS lab generates
@@ -364,12 +365,18 @@ which one actually answers (the expected scheme is tried first).
 | root | `GET /` | `scan` follow-up, or `--get` |
 | robots | `GET /robots.txt` | `scan` follow-up, or `--get` |
 | options | `OPTIONS /` | `scan` follow-up, or `--get` |
-| content files | `GET /sitemap.xml`, `/.well-known/security.txt` and one path that should not exist | `scan` follow-up, or `--get` |
-| page resources | `GET` the same-origin scripts, source maps and redirect targets of stored pages | `scan` follow-up, or `--get` |
+| redirect targets | `HEAD` the same-origin redirect targets of stored pages; no body is downloaded | `scan` follow-up, or `--get` |
+| content files | `GET /sitemap.xml`, `/.well-known/security.txt` and one path that should not exist | only with `--check-references` |
 | references | also `GET` links, API-looking paths and paths listed in `robots.txt` or a sitemap | only with `--check-references` |
 
-The path that should not exist shows how the server answers for missing pages; answers like it are
-marked `ambiguous` rather than found. Referenced paths are requested without query string, only on
+**Scripts and source maps are never downloaded**, with or without `--check-references`: ZeroScope
+never requests a `.js`, `.mjs` or `.map` path, nor anything referenced as a script or a source
+map. They are listed as `skipped` with the page that referenced them, and anything those files
+would have revealed is not followed. (Gobuster with `--gobuster-method GET` and manual imports are
+separate, explicit paths.)
+
+With `--check-references`, the path that should not exist shows how the server answers for missing
+pages; answers like it are marked `ambiguous` rather than found. Referenced paths are requested without query string, only on
 the same origin, never when they are form targets, write operations of an API description or look
 like actions (logout, delete, reset and similar). At most `--max-references` per origin (500 by
 default, up to 20,000); the rest stays `pending`. Requests stop when the server answers 429 or three
@@ -463,6 +470,29 @@ It does not change traffic from other selected non-web operations. The retained 
 restricted to one valid HTTP header block; standard error is omitted and its size and hash are
 recorded. Headers and other metadata can still contain sensitive data.
 
+By default `scan` and `web --get` keep the bodies of `GET /` and `GET /robots.txt` (at most 2 MiB
+each) and the answer to `OPTIONS /`; they do not download scripts, source maps, `sitemap.xml`,
+`security.txt` or any referenced page, and redirect targets are only asked with `HEAD`.
+`--check-references` adds the bodies of the pages it verifies. Use `--metadata-only` to keep no
+body at all.
+
+Where the data lives and how to remove it: ZeroScope never deletes evidence and has no purge
+command, because that would be a new capability. Everything below is removed manually, and
+deleting only some of it leaves the rest.
+
+| What | Where |
+| --- | --- |
+| Evidence files, outputs and bodies | `WORKSPACE/evidence/` and the SQLite database (and its `-wal`/`-shm` files) |
+| Commands, outputs and a copy of ZeroScope's own code | `WORKSPACE/.zeroscope/audit/` |
+| Default workspace | `~/zeroscope/ip-<address>/` (or `$ZEROSCOPE_HOME`) |
+| Restored evidence, `--output` files, audit and private ZIP exports, sanitized copies | wherever you wrote them |
+| `--tee` copies | the file you named |
+| Obsidian exports and their `.zeroscope-workspace.json` marker | `VAULT/ZeroScope/Workspaces/<name>/`; a synchronized vault has also copied them elsewhere |
+| Redirected output, shell history, terminal scrollback, backups, operating-system caches | outside ZeroScope |
+
+`retention` only lists; `sanitize-workspace` creates a metadata-only copy and leaves the original
+untouched. Redaction is best effort, so review anything before sharing it.
+
 `import curl`, `import har` and `import burp` accept `--omit-body`: the original input and request
 and response bodies are not copied into the workspace. The source file remains unchanged. Hashes
 of omitted material cannot be verified from the workspace; capture body hashes cover only the
@@ -504,8 +534,14 @@ widen a query. Nothing here reads directory entries, files or shares.
 
 Nmap UDP scanning is disabled in both `scan --udp` and `udp`: the effective payload database
 has not been sufficiently verified. Existing UDP evidence can still be imported and inspected;
-its provenance and payloads may be unknown. This does not disable the separate NetBIOS UDP
-follow-up in laboratory scans. The conservative exam recommendation excludes all active operations.
+its provenance and payloads may be unknown. This is a **conservative restriction of ZeroScope
+itself**, not an OffSec rule: whether the exam rules say anything about UDP has been put to OffSec
+and the reply is pending, so the existing UDP behaviour is unchanged until it arrives. Nothing in
+`--help`, `doctor` or the coverage offers UDP scanning as an option. It does not disable the
+separate NetBIOS node status request to UDP 137, which `scan` still sends when 139 or 445 is open
+(`--skip netbios` omits it); no SNMP or NFS query is ever sent, and the SNMP datagram code is
+refused at its execution point. The conservative exam recommendation excludes all active
+operations.
 
 ### Windows and directory services
 
@@ -615,7 +651,14 @@ choose explicitly. A non-empty `NO_COLOR` or `TERM=dumb` disables color in all m
 `always`. Colors never carry a state alone: every state also has a word or a symbol.
 `--tee FILE` (also before the subcommand) appends a copy of the console text without color codes to
 `FILE` while the screen keeps its color; a plain shell `| tee` stores whatever it receives. The CLI
-audit and `zeroscope report` stdout are always plain text. See the
+audit and `zeroscope report` stdout are always plain text.
+`--tee` writes only to a **new** file: an existing file is refused, never overwritten or appended
+to; the file is created owner-only with the workspace's private-file mechanism, and a symbolic
+link in the path is refused. For workspace commands the audit records its path and, when the
+command finishes, its size and SHA-256 (the text up to that record). The copy is **derived**: it
+is not original evidence, it is not covered by `retention`, `sanitize-workspace` or `audit
+export`, and it is not deleted by anything; commands without a workspace leave no audit record
+of it. Do not use it on exam machines. See the
 [terminal examples](docs/TERMINAL_UI_EXAMPLES.md#color-de-terminal) for the details. Obsidian exports
 use native callouts (`success`, `warning`, `danger`, `info`, `note`) and text-labeled status
 indicators, without custom CSS or plugins. Standard Markdown exports keep their conventional layout.

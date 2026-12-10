@@ -1,7 +1,8 @@
 # Security, quality and OSCP+ compliance audit (phase 8)
 
-> Conservative hardening: NFS export enumeration and Nmap UDP execution are disabled.
-> Other network operations remain available; a local-only variant has not been isolated or
+> Conservative hardening: NFS export enumeration, SNMP queries and Nmap UDP execution are
+> disabled (the UDP restriction is ZeroScope's own, not an OffSec rule; a question about it is
+> pending with OffSec). Other network operations remain available; a local-only variant has not been isolated or
 > verified. Do not use ZeroScope during the exam. Audit integrity does not prove that all
 > original outputs were captured. Historical findings below describe earlier states.
 
@@ -599,3 +600,24 @@ redacted ZIP omits some material and uses best-effort redaction; it can still di
 unrecognized formats or metadata. Inspect each export before sharing and keep private and redacted
 outputs distinct. Automatic redaction must not be presented as complete documentation for an exam;
 follow the current rules for acquisition, retention and submission of complete required evidence.
+
+## Final corrections addendum (10 December 2026)
+
+Rows of the operation tables above that mention scripts, source maps, `sitemap.xml`,
+`security.txt`, the not-found probe or the SNMP discovery datagram describe earlier states. The
+current behaviour, reviewed by reading the code and running only local synthetic tests (no scan,
+no traffic to any system):
+
+| Item | Current state |
+| --- | --- |
+| Scripts and source maps | never requested, with or without `--check-references`; listed as `skipped` with the referencing page |
+| Redirect targets | `HEAD` only |
+| `sitemap.xml`, `security.txt`, not-found probe | `GET` only with `--check-references` |
+| Default bodies kept | `GET /`, `GET /robots.txt` (2 MiB each); none with `--metadata-only` |
+| SNMP discovery datagram | refused in `probes.run` before any workspace, audit or socket; the sending code is kept and unreachable |
+| Nmap UDP | refused at the only place that starts Nmap, and in `scan --udp`, `udp` and `discovery udp` |
+| NetBIOS UDP 137 | unchanged |
+| `--tee FILE` | new file only, owner-only, symbolic links refused, path and SHA-256 audited; derived copy outside retention, sanitizing and export |
+
+Existing evidence, the audit format and the exports are unchanged. The audit remains append-only
+JSONL without tamper evidence; `--tee` copies and files written by the user are outside it.

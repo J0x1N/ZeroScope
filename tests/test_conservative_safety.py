@@ -59,6 +59,26 @@ def test_low_level_udp_and_nfs_are_refused_before_any_process_or_socket(tmp_path
         probes.run(root, TARGET, 20048, "nfs", authorized=True, variant="3")
 
 
+def test_snmp_is_refused_before_any_workspace_write_process_or_socket(tmp_path, monkeypatch):
+    import socket
+    import subprocess
+
+    root = init_workspace(tmp_path / "w")
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("no socket or process may be created for SNMP")
+
+    monkeypatch.setattr(socket, "socket", forbidden)
+    monkeypatch.setattr(socket, "create_connection", forbidden)
+    monkeypatch.setattr(subprocess, "Popen", forbidden)
+    audit = root / ".zeroscope" / "audit"
+    before = sorted(path.name for path in audit.rglob("*")) if audit.exists() else []
+    with pytest.raises(ExecutionError, match="SNMP queries are disabled"):
+        probes.run(root, TARGET, 161, "snmp", authorized=True)
+    after = sorted(path.name for path in audit.rglob("*")) if audit.exists() else []
+    assert before == after
+
+
 def test_audit_warns_even_when_integrity_check_is_clean(tmp_path):
     root = init_workspace(tmp_path / "w")
     runner = CliRunner()

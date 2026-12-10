@@ -564,8 +564,8 @@ def test_integrated_scan_from_any_directory(tmp_path, monkeypatch):
     assert not list(elsewhere.iterdir())
     kinds = [row[1] for row in list_rows(root, "imports")]
     assert sorted(kinds) == sorted(
-        # HEAD, GET /, robots.txt, OPTIONS, sitemap.xml, security.txt and a missing path.
-        ["nmap", *["curl"] * 7, "gobuster", "greeting", "smb", "ldap", "dns"]
+        # HEAD, GET /, robots.txt and OPTIONS. No content file, script or source map is read.
+        ["nmap", *["curl"] * 4, "gobuster", "greeting", "smb", "ldap", "dns"]
     )
     # Every request stays on the authorized address, without proxies or client LDAP settings.
     # 137 is the NetBIOS node status request that goes with an open SMB port.
@@ -583,7 +583,7 @@ def test_integrated_scan_from_any_directory(tmp_path, monkeypatch):
     command = next(e for e in events if e.get("arguments", [None])[0] == "scan")
     assert invocation and command["status"] == "completed" and command["return_code"] == 0
     assert "Follow-up queries selected" in command["stdout"]
-    assert len(command["evidence"]) == 13
+    assert len(command["evidence"]) == 10
     approvals = [e for e in events if e.get("operation") == "authorization"]
     assert [e["authorization"] for e in approvals] == ["explicit-command"] * 2
     assert all(e["plan"] for e in approvals)

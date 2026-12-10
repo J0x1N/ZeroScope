@@ -1218,7 +1218,11 @@ def build(root: Path, target: str | None = None) -> Overview:
     )
     if run.profile and not udp_seen:
         coverage.append(
-            CoverageRow("UDP ports", "not run", "not requested: scan --udp, or zeroscope udp")
+            CoverageRow(
+                "UDP ports",
+                "not run",
+                "Nmap UDP scanning is disabled (ZeroScope's own conservative restriction)",
+            )
         )
     if run.profile == "tcp-basic":
         coverage.append(
