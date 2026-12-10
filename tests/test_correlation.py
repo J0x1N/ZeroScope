@@ -156,7 +156,9 @@ def test_failed_run_without_step_records_is_shown_in_views_and_report(tmp_path):
         {"operation": "run-summary", "target": TARGET, "profile": "tcp-full", "outcome": "failed"},
     )
     assert "the run failed" in build(root, TARGET).gaps.unfinished
-    for command in (("summary",), ("target", "show", TARGET), ("report", "--language", "en")):
+    terminal = flat("summary", "-w", str(root))
+    assert "Run failed" in terminal and "coverage incomplete" in terminal
+    for command in (("target", "show", TARGET), ("report", "--language", "en")):
         assert "the run failed" in flat(*command, "-w", str(root))
 
 
@@ -264,7 +266,8 @@ def test_smtp_declaration_is_correlated_with_exact_provenance(tmp_path, probe, e
     ):
         text = flat(*command, "-w", str(root))
         assert "QuillMail" in text and "4.2" in text
-        assert "product/version declared" in text and expected_source in text
+        declaration = "declared by" if command[0] == "summary" else "product/version declared"
+        assert declaration in text and expected_source in text
         assert f"#{identifier}" in text
 
 

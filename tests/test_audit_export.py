@@ -55,9 +55,16 @@ def test_redaction_and_linked_obsidian(tmp_path):
     vault = tmp_path / "vault"
     vault.mkdir()
     overview = export_obsidian(root, vault, None, "es")
+    evidence_links = []
     for document in overview.parent.rglob("*.md"):
-        for link in re.findall(r"\]\(([^)]+\.md)\)", document.read_text(encoding="utf-8")):
-            assert (document.parent / link).is_file(), (document, link)
+        markdown = document.read_text(encoding="utf-8")
+        for path, anchor in re.findall(r"\]\(([^)#]+\.md)(?:#([^)]*))?\)", markdown):
+            linked = document.parent / path
+            assert linked.is_file(), (document, path)
+            if anchor:
+                assert f'id="{anchor}"' in linked.read_text(encoding="utf-8")
+                evidence_links.append(anchor)
+    assert "evidence-1" in evidence_links
     assert list((overview.parent / "Findings").glob("*.md"))
     assert (overview.parent / "Evidence" / "manifest.md").is_file()
     first = overview.read_text(encoding="utf-8") + "\nMy notes\n"

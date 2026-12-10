@@ -708,7 +708,8 @@ def test_https_is_identified_by_response(tmp_path, monkeypatch):
     fake_sockets(monkeypatch, {8080: b""})  # HTTPS on an unusual port also gets a TLS handshake
     result = invoke(["scan", TARGET, "-w", str(root)])
     assert result.exit_code == 0, (result.output, result.exception)
-    assert "answered as HTTPS" in result.output
+    assert "8080/tcp" in result.output and "Protocol confirmed" in result.output
+    assert f"https://{TARGET}:8080" in result.output
     assert any(e.get("operation") == "tls-handshake" for e in read_events(root))
     urls = [call[0][-1] for call in calls if Path(call[0][0]).stem == "curl" and "--" in call[0]]
     assert urls[0] == f"http://{TARGET}:8080"

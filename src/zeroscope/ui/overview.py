@@ -6,28 +6,27 @@ unconfirmed. Everything also reads without colour (redirected output, NO_COLOR) 
 state has a word or a symbol next to it. Untrusted text is always passed through ``safe``.
 """
 
-import shlex
 from datetime import UTC, datetime
 from importlib.metadata import version
-from pathlib import Path
 
 from rich import box
 from rich.console import Console
-from rich.panel import Panel
+from rich.padding import Padding
 from rich.rule import Rule
 from rich.table import Table
 from rich.text import Text
 
 from zeroscope.overview import webmap, webtech, windows
-from zeroscope.overview.correlate import source_description
 from zeroscope.overview.model import Block, Highlight, Overview, PortRow, WebOrigin, WebRow
+from zeroscope.overview.presentation import operation_summary, recorded_steps, service_status
+from zeroscope.reporting.reports import display_text, safe_reference_path, safe_url
 from zeroscope.ui.terminal import EXAM_NOTICE, safe
 
 MAX_WIDTH = 118
 NARROW = 64  # below this tables become stacked lines
 HIGHLIGHTS_SHOWN = 10
 OPEN_PORTS_LISTED = 24
-WEB_ROWS_SHOWN = 12
+WEB_ROWS_SHOWN = 4
 WEB_CONTENT_SHOWN = 6
 
 UNICODE = {"ok": "✔", "fail": "✖", "warn": "▲", "dot": "●", "sep": "·", "arrow": "→", "skip": "○"}
@@ -78,7 +77,7 @@ class Look:
 
     def fit(self, value: object) -> str:
         """Untrusted text made printable; model separators fall back to ASCII on plain consoles."""
-        text = safe(value)
+        text = safe(display_text(value))
         if self.g is PLAIN:
             text = text.replace("·", "|").replace("…", "...").replace("→", "->")
         return text
@@ -117,13 +116,6 @@ def moment(value: str | None) -> str:
         return datetime.fromisoformat(value).astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
     except ValueError:
         return safe(value)[:32]
-
-
-def shorten(path: str) -> str:
-    home = str(Path.home())
-    if path == home or path.startswith(home + ("\\" if "\\" in path else "/")):
-        return "~" + path[len(home) :]
-    return path
 
 
 def section(look: Look, title: str, note: str = "") -> None:
@@ -174,158 +166,81 @@ def _run_text(look: Look, data: Overview) -> Text:
     if run.started is None and run.seconds is None and not run.outcome:
         return Text("no ZeroScope run recorded; data come from imports", style="dim")
     sep = look.g["sep"]
-    return Text(
-        f"{moment(run.started)} {sep} {duration(run.seconds)}"
-        + (f" {sep} {run.outcome}" if run.outcome else "")
-    )
+    timed = [moment(run.started), duration(run.seconds)] if run.started or run.seconds else []
+    if run.outcome:
+        timed.append(run.outcome)
+    return Text(look.fit(f" {sep} ".join(timed)))
 
 
-def _open_list(look: Look, data: Overview) -> Text | None:
-    """Every open port at a glance, before anything else."""
-    rows = data.open_ports
-    if not rows:
-        return None if data.stats.import_id is None else Text("none recorded", style="dim")
-    line = Text()
-    for index, row in enumerate(rows[:OPEN_PORTS_LISTED]):
-        if index:
-            line.append(f" {look.g['sep']} ", style="dim")
-        port = f"{row.number}" + ("" if row.protocol == "tcp" else f"/{row.protocol}")
-        line.append(port, style="bold green")
-        if row.service:
-            name = look.fit(row.service) + ("" if row.confirmed else "?")
-            line.append(" " + name, style="" if row.confirmed else "dim")
-    if len(rows) > OPEN_PORTS_LISTED:
-        line.append(f"  +{len(rows) - OPEN_PORTS_LISTED} more below", style="dim")
-    return line
-
-
-def warnings_panel(look: Look, data: Overview) -> None:
-    if not data.warnings:
-        return
-    grid = Table.grid(padding=(0, 1))
-    grid.add_column(no_wrap=True, width=1)
-    grid.add_column(ratio=1, overflow="fold")
-    for text in data.warnings:
-        grid.add_row(Text(look.g["warn"], style="yellow"), Text(look.fit(text)))
-    look.out(
-        Panel(
-            grid,
-            title=Text("INCOMPLETE COVERAGE", style="bold yellow"),
-            title_align="left",
-            box=box.ROUNDED,
-            border_style="yellow",
-            padding=(0, 1),
-            expand=True,
+def executive(look: Look, data: Overview, show_all: bool) -> None:
+    section(look, "Executive summary")
+    look.out(_pair("Target", Text(look.fit(data.target), style="bold")))
+    look.out(_pair("Run", _run_text(look, data)))
+    if look.width < 70:
+        verdict = data.gaps.verdict
+        look.out(_pair("Coverage", Text(verdict, style=VERDICT_STYLE[verdict])))
+    profile = data.run.profile or data.stats.profile
+    if profile:
+        look.out(_pair("Profile", look.fit(profile)))
+    if show_all and data.run.scope:
+        look.out(_pair("Scope", look.fit(data.run.scope)))
+    opened = data.open_ports
+    if opened:
+        statuses = [service_status(row) for row in opened]
+        confirmed = statuses.count("Protocol confirmed")
+        nmap = statuses.count("Nmap reported")
+        imported = statuses.count("Import reported") + statuses.count("RPC registry declared")
+        tentative = statuses.count("Tentative")
+        details = []
+        if confirmed:
+            details.append(plural(confirmed, "protocol") + " confirmed")
+        if nmap:
+            details.append(f"{nmap} reported by Nmap")
+        if imported:
+            details.append(f"{imported} from other imports")
+        if tentative:
+            details.append(f"{tentative} tentative")
+        look.out(
+            Text(f" {look.g['sep']} ".join([plural(len(opened), "recorded open port"), *details]))
         )
-    )
-
-
-def _coverage_text(look: Look, data: Overview) -> Text:
-    gaps = data.gaps
-    text = Text(gaps.verdict, style=VERDICT_STYLE[gaps.verdict])
-    if gaps.unfinished:
-        text.append(look.fit(": " + "; ".join(gaps.unfinished)))
-    if gaps.not_requested:
-        text.append("\nNot requested: ", style="dim")
-        text.append(look.fit("; ".join(gaps.not_requested)), style="dim")
-    return text
-
-
-def target_panel(look: Look, data: Overview) -> None:
-    g = look.g
-    run, stats = data.run, data.stats
-    profile = run.profile or stats.profile
-    covered = f" {g['sep']} {stats.scanned} TCP ports" if stats.scanned else ""
-    opened = _open_list(look, data)
-    rows = [
-        ("Target", Text(look.fit(data.target), style="bold")),
-        *([("Open", opened)] if opened is not None else []),
-        ("Workspace", Text(look.fit(shorten(data.workspace)))),
-        ("Profile", Text(look.fit((profile or "imports only") + covered))),
-        ("Run", _run_text(look, data)),
-        ("Scope", Text(look.fit(run.scope))),
-        ("Coverage", _coverage_text(look, data)),
-    ]
-    if data.names:
-        rows.append(("Names", Text(look.fit(", ".join(data.names[:4])))))
-    grid = Table.grid(padding=(0, 2))
-    if look.width < 45:
-        grid.add_column(overflow="fold")
-        for label, value in rows:
-            item = Text(label + "\n", style="dim")
-            item.append_text(value)
-            grid.add_row(item)
-        look.out(Panel(grid, box=box.ROUNDED, border_style="dim", padding=(0, 1), expand=True))
-        return
-    grid.add_column(no_wrap=True)
-    grid.add_column(ratio=1, overflow="fold")
-    for label, value in rows:
-        grid.add_row(Text(label, style="dim"), value)
-    look.out(Panel(grid, box=box.ROUNDED, border_style="dim", padding=(0, 1), expand=True))
-
-
-def _card(label: str, value: str, sub: str, style: str) -> Panel:
-    body = Text.assemble(
-        (label.upper() + "\n", "dim"), (value + "\n", f"bold {style}"), (sub, "dim")
-    )
-    return Panel(body, box=box.ROUNDED, border_style="dim", padding=(0, 1))
-
-
-def cards(look: Look, data: Overview, total: int) -> None:
-    stats, ev = data.stats, data.evidence
-    paths = sum(origin.unique_paths for origin in data.web)
-    scanned = "latest scan"
-    if stats.scanned:
-        scanned = f"of {stats.scanned}" + (" scanned" if look.width >= 110 else "")
-    earlier = sum(row.earlier for row in data.open_ports)
-    if earlier:
-        scanned = f"{earlier} from earlier"
-    udp = sum(row.protocol == "udp" for row in data.open_ports)
-    if udp:
-        scanned = f"{len(data.open_ports) - udp} tcp {look.g['sep']} {udp} udp"
-    not_open = f"{stats.filtered} filtered"
-    if stats.other:
-        not_open += f" {look.g['sep']} {stats.other} other"
-    if stats.not_examined:
-        not_open += f"\n{stats.not_examined} unexamined"
-    items = [
-        _card("Open ports", str(stats.open or len(data.open_ports)), scanned, "green"),
-        _card("Not open", f"{stats.closed} closed", not_open, "white"),
-        _card(
-            "Services",
-            f"{data.confirmed} confirmed",
-            f"{data.labelled} label only",
-            "green" if data.confirmed else "white",
-        ),
-        _card(
-            "Web",
-            plural(paths, "path"),
-            plural(len(data.web), "origin"),
-            "cyan" if paths else "white",
-        ),
-        _card(
-            "Highlights",
-            str(total),
-            "to review" if total else "none",
-            "yellow" if total else "white",
-        ),
-        _card(
-            "Evidence",
-            f"{ev.imports} imports",
-            f"{look.g['fail']} {len(ev.damaged)} damaged"
-            if ev.damaged
-            else f"{ev.verified}/{ev.imports} verified",
-            "red" if ev.damaged else "green" if ev.verified == ev.imports else "yellow",
-        ),
-    ]
-    per_row = 6 if look.width >= 96 else 3 if look.width >= 60 else 2 if look.width >= 44 else 1
-    for start in range(0, len(items), per_row):
-        grid = Table.grid(expand=True, padding=(0, 1))
-        chunk = items[start : start + per_row]
-        for _ in range(per_row):
-            grid.add_column(ratio=1)
-        grid.add_row(*chunk, *("" for _ in range(per_row - len(chunk))))
-        look.out(grid)
+    limited_tcp = any(reason.startswith("TCP:") for reason in data.gaps.not_requested)
+    if data.stats.scanned is not None and not data.stats.not_examined and not limited_tcp:
+        look.out(_pair("TCP examined", str(data.stats.scanned), 14))
+    info = data.evidence
+    if info.damaged:
+        look.out(
+            Text(
+                "Evidence integrity failed for imports " + ", ".join(f"#{n}" for n in info.damaged),
+                style="red",
+            )
+        )
+    run_reasons = {f"the run was {data.run.outcome}", f"the run {data.run.outcome}"}
+    reasons = [reason for reason in data.gaps.unfinished if reason not in run_reasons]
+    if reasons:
+        look.out(Text(look.fit("Still unknown: " + ". ".join(reasons)), style="yellow"))
+    discovery = data.run.discovery or {}
+    if discovery.get("not_examined_ports"):
+        look.out(
+            Text(
+                look.fit(f"TCP ranges not examined: {discovery['not_examined_ports']}"), style="dim"
+            )
+        )
+    if discovery.get("unreliable_ports"):
+        look.out(
+            Text(
+                look.fit(f"Unreliable TCP results: {discovery['unreliable_ports']}"), style="yellow"
+            )
+        )
+    if discovery.get("gave_up"):
+        look.out(Text("Some TCP ports reported filtered may be open.", style="yellow"))
+    if data.gaps.not_requested:
+        look.out(
+            Text(look.fit("Not requested: " + ". ".join(data.gaps.not_requested)), style="dim")
+        )
+    if not show_all and data.windows and data.windows.evidence_limits:
+        look.out(Text(look.fit(data.windows.evidence_limits[0]), style="yellow"))
+    if data.run.load_events:
+        look.out(Text(look.fit("Load: " + data.run.load_events[0]), style="yellow"))
 
 
 def _marker(look: Look, item: Highlight) -> Text:
@@ -337,12 +252,18 @@ def _marker(look: Look, item: Highlight) -> Text:
 
 def highlights(look: Look, data: Overview, show_all: bool) -> None:
     items = data.highlights
-    section(look, "Key highlights", f"{len(items)} to review; declared values are not verified")
-    if not items:
-        look.out(Text("Nothing stands out in the recorded data.", style="dim"))
+    # The service table already presents its banner evidence. Keep attention on other observations.
+    already_covered = {"web-found", "web-status", "redirect", "incomplete"}
+    shown = (
+        items
+        if show_all
+        else [i for i in items if not i.in_port_table and i.kind not in already_covered][
+            :HIGHLIGHTS_SHOWN
+        ]
+    )
+    if not shown:
         return
-    # What the port table already says is repeated here only with --all.
-    shown = items if show_all else [i for i in items if not i.in_port_table][:HIGHLIGHTS_SHOWN]
+    section(look, "Key highlights")
     wide = look.width >= 96
     grid = Table.grid(padding=(0, 1), expand=True)
     grid.add_column(no_wrap=True, width=1)
@@ -353,7 +274,14 @@ def highlights(look: Look, data: Overview, show_all: bool) -> None:
         grid.add_column(justify="right", overflow="fold", width=min(longest, 40))
     explained: set[str] = set()
     for item in shown:
-        body = Text(look.fit(item.title))
+        title = item.title
+        if item.kind == "auth":
+            title = title.split(" asks for authentication:", 1)[0] + " asks for authentication"
+        elif item.kind == "protocol" and " greeting not recognized:" in title:
+            title = title.split(" greeting not recognized:", 1)[0] + " greeting not recognized"
+        body = Text(look.fit(title))
+        if not show_all:
+            body.append("  " + KIND_LABEL.get(item.kind, item.kind), style="dim")
         # The same explanation is given once, under the first item it applies to.
         why = "" if item.why in explained else item.why
         explained.add(item.why)
@@ -372,11 +300,12 @@ def highlights(look: Look, data: Overview, show_all: bool) -> None:
 
 
 def _service_text(row: PortRow) -> Text:
-    name = safe(row.service or "unknown")
+    name = safe(display_text(row.service or "unknown"))
     if row.confirmed:
-        return Text(name, style="bold green")
+        style = "bold green" if service_status(row) == "Protocol confirmed" else "dim"
+        return Text(name, style=style)
     if row.tentative:
-        return Text(safe(row.tentative) + "? (tentative)", style="yellow italic")
+        return Text(safe(display_text(row.tentative)) + "? (tentative)", style="yellow italic")
     return Text(name + ("?" if row.service else ""), style="dim italic")
 
 
@@ -385,24 +314,39 @@ def _state_text(row: PortRow) -> Text:
         return Text("open*", style="yellow")
     if row.earlier:
         return Text("open (earlier)", style="yellow")
-    return Text(row.state, style="green" if row.state == "open" else "dim")
+    return Text(safe(row.state), style="green" if row.state == "open" else "dim")
+
+
+def _service_source(row: PortRow) -> str:
+    source = row.source
+    status = service_status(row)
+    if row.product_source:
+        parts = [status, f"declared by {row.product_source}"]
+        if not row.product_source.startswith(source):
+            parts.insert(1, source)
+    else:
+        parts = [status] if source.casefold() in {"-", status.casefold()} else [status, source]
+    declared_id = (row.product_source or "").rpartition(" #")[2]
+    others = tuple(n for n in row.imports if str(n) != declared_id)
+    if others:
+        ids = ", ".join(f"#{n}" for n in others[:3])
+        more = f" +{len(others) - 3}" if len(others) > 3 else ""
+        parts.append(ids + more)
+    return " | ".join(parts)
 
 
 def render_ports(look: Look, rows: list[PortRow]) -> None:
     if look.narrow:
         for row in rows:
-            line = Text(f"{row.number}/{row.protocol} ")
+            line = Text(look.fit(f"{row.number}/{row.protocol}") + " ")
             line.append_text(_state_text(row))
             line.append("  ")
             line.append_text(_service_text(row))
             look.out(line)
             detail = " ".join(x for x in (row.product, row.version) if x)
-            look.out(
-                Text(
-                    look.fit(f"  {detail + ' ' if detail else ''}({source_description(row)})"),
-                    style="dim",
-                )
-            )
+            prefix = f"{detail}  " if detail else ""
+            evidence_text = Text(look.fit(f"{prefix}{_service_source(row)}"), style="dim")
+            look.out(Padding(evidence_text, (0, 0, 0, 2)))
         return
     table = Table(box=box.SIMPLE_HEAD, show_edge=False, pad_edge=False, padding=(0, 1))
     for label, kwargs in (
@@ -416,12 +360,12 @@ def render_ports(look: Look, rows: list[PortRow]) -> None:
         table.add_column(label, header_style="bold cyan", **kwargs)
     for row in rows:
         table.add_row(
-            f"{row.number}/{row.protocol}",
+            Text(look.fit(f"{row.number}/{row.protocol}")),
             _state_text(row),
             _service_text(row),
             Text(look.fit(row.product or "-"), style="" if row.product else "dim"),
             Text(look.fit(row.version or "-"), style="" if row.version else "dim"),
-            Text(look.fit(source_description(row)), style="dim"),
+            Text(look.fit(_service_source(row)), style="dim"),
         )
     look.out(table)
 
@@ -437,15 +381,16 @@ def _no_open_ports(data: Overview) -> str:
     return text
 
 
-def inventory(look: Look, data: Overview, show_all: bool = False) -> None:
+def inventory(look: Look, data: Overview, show_all: bool = False, *, compact: bool = False) -> None:
     g, stats = look.g, data.stats
     section(look, "Ports and services")
-    look.out(
-        Text("? = port label; tentative = indication; product/version: see source", style="dim")
-    )
+
     rows = data.ports if show_all else data.open_ports
     if rows:
-        render_ports(look, rows)
+        shown = rows[:OPEN_PORTS_LISTED] if compact else rows
+        render_ports(look, shown)
+        if len(rows) > len(shown):
+            look.out(Text(f"{len(rows) - len(shown)} more: zeroscope inventory", style="dim"))
     else:
         look.out(Text(look.fit(_no_open_ports(data)), style="dim"))
     if not show_all and stats.not_open:
@@ -453,12 +398,11 @@ def inventory(look: Look, data: Overview, show_all: bool = False) -> None:
             Text(
                 f"Not open: {stats.closed} closed {g['sep']} {stats.filtered} filtered"
                 + (f" {g['sep']} {stats.other} other" if stats.other else "")
-                + (f" {g['sep']} profile {stats.profile}" if stats.profile else "")
                 + f" {g['sep']} all ports: zeroscope inventory",
                 style="dim",
             )
         )
-    if not show_all and stats.not_examined:
+    if show_all and stats.not_examined:
         look.out(
             Text(f"Not examined by the latest run: {stats.not_examined} TCP ports", style="yellow")
         )
@@ -641,24 +585,31 @@ def _code(status: str) -> Text:
 def _web_table(look: Look, rows: list[WebRow]) -> None:
     if look.narrow:
         for row in rows:
-            line = Text(look.fit(row.path) + " ")
+            line = Text(look.fit(safe_reference_path(row.path)) + " ")
             line.append_text(_code(row.status))
             line.append(look.fit(f" {row.method} {row.size}"), style="dim")
+            line.append(" " + ", ".join(f"#{n}" for n in row.imports[:3]), style="dim")
             look.out(line)
             if row.redirect:
-                look.out(Text(look.fit(f"  {look.g['arrow']} {row.redirect}"), style="dim"))
+                redirect = safe_reference_path(row.redirect)
+                look.out(Text(look.fit(f"  {look.g['arrow']} {redirect}"), style="dim"))
         return
     table = Table(box=box.SIMPLE_HEAD, show_edge=False, pad_edge=False, padding=(0, 1))
     for label in ("PATH", "CODE", "METHOD", "SIZE", "REDIRECT", "SOURCE"):
         table.add_column(label, header_style="bold cyan", overflow="fold")
     for row in rows:
         table.add_row(
-            Text(look.fit(row.path)),
+            Text(look.fit(safe_reference_path(row.path))),
             _code(row.status),
-            Text(row.method, style="dim"),
-            Text(row.size, style="dim"),
-            Text(look.fit(row.redirect or "-"), style="" if row.redirect else "dim"),
-            Text(f"{row.tool} " + ", ".join(f"#{n}" for n in row.imports[:3]), style="dim"),
+            Text(look.fit(row.method), style="dim"),
+            Text(look.fit(row.size), style="dim"),
+            Text(
+                look.fit(safe_reference_path(row.redirect) if row.redirect else "-"),
+                style="" if row.redirect else "dim",
+            ),
+            Text(
+                look.fit(f"{row.tool} " + ", ".join(f"#{n}" for n in row.imports[:3])), style="dim"
+            ),
         )
     look.out(table)
 
@@ -825,15 +776,29 @@ def web(look: Look, origins: list[WebOrigin], show_all: bool) -> None:
     if not origins:
         return
     section(look, "Web enumeration", "recorded answers; references are not proof of existence")
-    for index, item in enumerate(origins):
+    shown_origins = origins if show_all else origins[:4]
+    for index, item in enumerate(shown_origins):
         if index:
             look.out()
-        title = Text(look.fit(item.origin), style="bold")
-        if item.server:
+        title = Text(look.fit(safe_url(item.origin)), style="bold")
+        if not show_all:
+            title.append(f"  {plural(item.unique_paths, 'recorded path')}", style="dim")
+        if show_all and item.server:
             title.append("  " + look.fit(item.server), style="dim")
-        if item.title:
+        if show_all and item.title:
             title.append(look.fit(f'  "{item.title}"'), style="dim")
         look.out(title)
+        if not show_all:
+            paths = {}
+            for row in item.rows:
+                paths.setdefault(row.path, row)
+            shown_rows = list(paths.values()) if len(item.rows) > WEB_ROWS_SHOWN else item.rows
+            if shown_rows:
+                _web_table(look, shown_rows[:WEB_ROWS_SHOWN])
+            if item.same_response:
+                repeated = sum(count for _, _, count in item.same_response)
+                look.out(Text(f"  {plural(repeated, 'path')} with repeated responses", style="dim"))
+            continue
         facts = []
         if item.technologies:
             facts.append("declares " + "; ".join(item.technologies))
@@ -844,13 +809,8 @@ def web(look: Look, origins: list[WebOrigin], show_all: bool) -> None:
         for fact in facts:
             look.out(Text(look.fit("  " + fact), style="dim"))
         _state_line(look, item)
-        shown = item.rows if show_all else item.rows[:WEB_ROWS_SHOWN]
-        if shown:
-            _web_table(look, shown)
-        if len(item.rows) > len(shown):
-            look.out(
-                Text(f"  {len(item.rows) - len(shown)} more: zeroscope summary --all", style="dim")
-            )
+        if item.rows:
+            _web_table(look, item.rows)
         for status, size, count in item.same_response:
             look.out(
                 Text(
@@ -860,6 +820,12 @@ def web(look: Look, origins: list[WebOrigin], show_all: bool) -> None:
                 )
             )
         _web_content(look, item, show_all)
+    if len(shown_origins) < len(origins):
+        look.out(
+            Text(f"{len(origins) - len(shown_origins)} more origins: zeroscope map", style="dim")
+        )
+    elif not show_all:
+        look.out(Text("Web details: zeroscope map or summary --all", style="dim"))
 
 
 def protocols(look: Look, blocks: list[Block]) -> None:
@@ -883,7 +849,8 @@ def protocols(look: Look, blocks: list[Block]) -> None:
 def coverage(look: Look, data: Overview) -> None:
     g = look.g
     section(look, "Enumeration coverage")
-    if not data.coverage:
+    steps = recorded_steps(data)
+    if not steps and not data.run.operations:
         look.out(
             Text(
                 "No ZeroScope run is recorded for this target; data come from imports.", style="dim"
@@ -901,7 +868,7 @@ def coverage(look: Look, data: Overview) -> None:
     grid.add_column(no_wrap=True, width=1)
     grid.add_column(ratio=3, overflow="fold")
     grid.add_column(ratio=2, overflow="fold")
-    for row in data.coverage:
+    for row in steps:
         style = STATUS_STYLE.get(row.status, "dim")
         step = Text(look.fit(row.step))
         if row.earlier:
@@ -913,7 +880,8 @@ def coverage(look: Look, data: Overview) -> None:
                 look.fit(f"{row.status}" + (f": {row.detail}" if row.detail else "")), style=style
             ),
         )
-    look.out(grid)
+    if steps:
+        look.out(grid)
     unfinished: dict[tuple[str, str], list[str]] = {}
     for item in data.run.operations:
         if item.get("status") != "completed":
@@ -929,37 +897,50 @@ def coverage(look: Look, data: Overview) -> None:
     if data.not_applicable:
         look.out(
             Text(
-                "Not applicable (no matching open port): " + ", ".join(data.not_applicable),
+                look.fit(
+                    "Not applicable (no matching open port): " + ", ".join(data.not_applicable)
+                ),
                 style="dim",
             )
         )
 
 
-def evidence(look: Look, data: Overview) -> None:
-    g, info = look.g, data.evidence
+def _compact_operations(look: Look, data: Overview) -> None:
+    counts, exceptions = operation_summary(data)
+    if not counts and not exceptions:
+        return
+    section(look, "Operations")
+    if counts:
+        totals = " | ".join(f"{status} {count}" for status, count in counts.items())
+        look.out(Text(look.fit("Recorded steps: " + totals)))
+    for (status, reason), labels in list(exceptions.items())[:5]:
+        text = f"{status.capitalize()} ({len(labels)})  " + ", ".join(labels[:3])
+        if len(labels) > 3:
+            text += f" +{len(labels) - 3}"
+        if reason:
+            text += f" ({reason})"
+        look.out(Text(look.fit(text), style=STATUS_STYLE.get(status, "dim")))
+    if len(exceptions) > 5:
+        look.out(Text(f"{len(exceptions) - 5} more groups: zeroscope summary --all", style="dim"))
+
+
+def evidence(look: Look, data: Overview, show_all: bool) -> None:
+    info = data.evidence
+    if not info.imports and not info.audit_records:
+        return
     section(look, "Evidence and audit")
-    state = Text()
-    if info.damaged:
-        state.append(
-            f"{g['fail']} integrity failed for imports " + ", ".join(f"#{n}" for n in info.damaged),
-            style="red",
-        )
-    else:
-        state.append(
-            f"{g['ok']} {info.verified}/{info.imports} imports verified by SHA-256", style="green"
-        )
-    state.append(f" {g['sep']} {info.audit_records} audit records", style="dim")
+    state = Text(f"{info.verified}/{info.imports} imports verified by SHA-256")
+    state.append(f" {look.g['sep']} {plural(info.audit_records, 'audit record')}", style="dim")
     look.out(state)
-    if info.refs:
-        refs = f" {g['sep']} ".join(f"#{n} {kind} {sha}" for n, kind, sha in info.refs)
+    if show_all and info.refs:
+        refs = f" {look.g['sep']} ".join(f"#{n} {kind} {sha}" for n, kind, sha in info.refs)
         look.out(Text(look.fit(refs), style="dim"))
-    quoted = shlex.quote(data.workspace) if " " in data.workspace else data.workspace
-    for label, command in (
-        ("Details", f"zeroscope target show {data.target} -v -w {quoted}"),
-        ("Report", f"zeroscope report export --output report.md -w {quoted}"),
-        ("Audit", f"zeroscope audit export --private --output audit.zip -w {quoted}"),
-    ):
-        look.out(_pair(label, Text(look.fit(command), style="dim"), 8))
+    look.out(
+        Text(
+            "Details: summary --all · target show --verbose · import-info · audit check",
+            style="dim",
+        )
+    )
 
 
 def render(
@@ -969,22 +950,25 @@ def render(
     status: str = "recorded",
     show_all: bool = False,
 ) -> None:
-    """Print the whole overview: header, target, cards, highlights and the detail sections."""
+    """Open with a concise result and expose secondary evidence with --all."""
     look = Look(console)
     header(look, status, data.gaps.verdict)
-    look.out(Rule(style="dim", characters="─" if look.g is UNICODE else "-"))
     look.out(Text(EXAM_NOTICE, style="yellow"))
-    target_panel(look, data)
-    warnings_panel(look, data)
-    cards(look, data, len(data.highlights))
-    inventory(look, data)
-    changes(look, data)
+    executive(look, data, show_all)
     highlights(look, data, show_all)
+    inventory(look, data, compact=not show_all)
     web(look, data.web, show_all)
-    protocols(look, data.blocks)
-    windows_summary(look, data)
-    coverage(look, data)
-    evidence(look, data)
+    if show_all:
+        if data.names:
+            section(look, "Recorded names")
+            look.out(Text(look.fit(", ".join(data.names))))
+        changes(look, data)
+        protocols(look, data.blocks)
+        windows_summary(look, data)
+        coverage(look, data)
+    else:
+        _compact_operations(look, data)
+    evidence(look, data, show_all)
 
 
 def render_inventory(console: Console, data: Overview) -> None:

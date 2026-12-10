@@ -40,7 +40,7 @@ def test_missing_realm_is_unknown_in_all_views(tmp_path):
     found = build(root, lab.TARGET).windows
     assert found is not None and not found.realms
     runner = CliRunner()
-    for args in (("windows",), ("summary",), ("target", "show", lab.TARGET)):
+    for args in (("windows",), ("summary", "--all"), ("target", "show", lab.TARGET)):
         result = runner.invoke(app, [*args, "-w", str(root)])
         assert result.exit_code == 0, (args, result.output, result.exception)
         assert "unknown" in result.output.lower()
@@ -53,7 +53,7 @@ def test_declared_realms_keep_sources_in_summary_and_report(tmp_path):
     root = lab.populate(tmp_path / "work", runs=False)
     lab.service(root, "ldap", 389, "ldap-rootdse", [("ldapServiceName", "host@LAB.TEST")])
     runner = CliRunner()
-    result = runner.invoke(app, ["summary", "-w", str(root)])
+    result = runner.invoke(app, ["summary", "--all", "-w", str(root)])
     assert result.exit_code == 0, result.output
     assert "LAB.TEST" in result.output and "LDAP rootDSE" in result.output
     assert "realm" in report(root, lab.TARGET, language="en")

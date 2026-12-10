@@ -188,7 +188,7 @@ def test_web_intelligence_reaches_all_views_and_reports(tmp_path):
     assert any(f.name == "jQuery" and f.state == "confirmed" for f in found.content.technologies)
     assert any(f.name == "user" and f.state == "declared" for f in found.content.parameter_facts)
     assert any(f.name == "limit" and f.state == "observed" for f in found.content.parameter_facts)
-    for args in (("map",), ("summary",), ("target", "show", TARGET)):
+    for args in (("map",), ("summary", "--all"), ("target", "show", TARGET)):
         shown = invoke([*args, "-w", str(root)])
         assert shown.exit_code == 0, (args, shown.output, shown.exception)
         assert "Drupal" in shown.output and "jQuery" in shown.output

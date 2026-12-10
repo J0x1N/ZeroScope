@@ -41,7 +41,7 @@ def steps(summary):
     return {item["step"]: item for item in summary["steps"]}
 
 
-def test_default_output_is_one_calm_line_per_step(root, monkeypatch):
+def test_default_output_groups_follow_ups(root, monkeypatch):
     fake_tools(monkeypatch, nmap_xml(ALL_OPEN[:3]))
     fake_sockets(monkeypatch, SOCKETS)
     result = invoke(["scan", TARGET, "-w", str(root)])
@@ -50,14 +50,13 @@ def test_default_output_is_one_calm_line_per_step(root, monkeypatch):
     assert lines[0].startswith("ZEROSCOPE") and "running" in lines[0]
     assert any(line.startswith("Target") and TARGET in line for line in lines)
     assert any(line.startswith("Tools") and "nmap" in line for line in lines)
-    assert any("[1/3] web tcp/80" in line for line in lines)
-    assert any(
-        line.lstrip().startswith("✔ curl HEAD") and "HTTP/1.1 200 OK" in line for line in lines
-    )
+    assert "Follow-up queries selected" in result.output
+    assert "[1/3] web tcp/80" not in result.output
+    assert not any(line.lstrip().startswith("✔ curl HEAD") for line in lines)
     assert not any(text in result.output for text in CHATTER)
     # The final overview replaces the old dashboard and the list of next commands.
     assert [line for line in lines if line.startswith("ZEROSCOPE")][-1].count("completed") == 1
-    for title in ("KEY HIGHLIGHTS", "PORTS AND SERVICES", "ENUMERATION COVERAGE"):
+    for title in ("EXECUTIVE SUMMARY", "PORTS AND SERVICES", "OPERATIONS"):
         assert title in result.output
     assert "Execution summary" not in result.output
 
@@ -91,7 +90,9 @@ def test_the_plan_is_short_and_says_what_is_not_done(tmp_path, monkeypatch):
     output = invoke(["scan", TARGET, "--dry-run"]).output
     assert "one literal IP; no other address is contacted" in output
     assert "no -sV, no NSE" in output and "Then, on open ports only: web, tls" in output
-    assert "tcp-basic checks 16 ports" in output and "--profile tcp-common" in output
+    assert "tcp-full" in output and "Nmap UDP scanning is disabled" in output
+    basic = invoke(["scan", TARGET, "--dry-run", "--profile", "tcp-basic"]).output
+    assert "tcp-basic checks 16 ports" in basic and "--profile tcp-common" in basic
     assert "No --wordlist" in output
 
 
@@ -149,7 +150,7 @@ def test_a_partial_run_says_so_everywhere(root, monkeypatch):
     assert recorded["greeting tcp/22"]["status"] == "failed"
     assert recorded["dns reverse tcp/53"]["status"] == "skipped"
     assert recorded["smb tcp/445"]["status"] == "completed"
-    coverage = result.output.split("ENUMERATION COVERAGE")[1]
+    coverage = result.output.split("OPERATIONS")[1]
     assert "failed" in coverage and "skipped" in coverage and "completed" in coverage
 
 

@@ -283,8 +283,9 @@ query and the server answered in that protocol), *declared* (the server or page 
 itself), *label* (Nmap's port table; the service was not identified), *tool* (reported by an
 imported tool result) and *historical* (an older import that a newer scan no longer lists). They
 describe where a value came from; they are not ranks. Nothing is classified as a vulnerability,
-and there is no severity and no confidence number. A product and version appear in the port table
-only when they come from a banner or an imported probe, and they are shown as declared.
+and there is no severity or confidence score. The port table distinguishes protocol confirmation
+from an imported tool report. A product or version from a banner or an HTTP `Server` header
+is a declaration, linked to the import that supplied it.
 
 **Highlights.** They are an ordering of attention, not severity, and the order is fixed:
 banners (declared product and version; hidden without `--all` when the port table already says
@@ -294,7 +295,8 @@ statuses, redirects (never followed), authentication challenges (never answered)
 referenced paths without a recorded answer, response headers, TLS certificate facts, a path whose
 recorded answers differ, other protocol answers and incomplete results. Inside a kind they are
 sorted by port and a stable key, so the same workspace always yields the same list. The terminal
-shows the first ten; `summary --all` shows the rest.
+shows up to ten after removing entries already covered elsewhere in the compact view.
+`summary --all` includes the remaining highlights.
 
 **Web grouping.** Answers for the same URL and method form one row that lists every distinct
 status (`200 / 403` marks a path whose recorded answers differ) and every import behind it.
@@ -305,10 +307,10 @@ body (`HEAD`), never `0`.
 **Coverage.** Steps come from the `run-summary` audit event (below); steps of older runs are
 marked as such and do not raise warnings. Counts of closed, filtered and unexamined ports describe
 the latest run (all its blocks), or a file imported by hand after it. An open port the latest run
-did not examine is shown as `open (earlier)`. The overview opens with the open ports and, when
-something must not be assumed, an "incomplete coverage" box. Follow-up kinds without a matching
-open port are listed as not applicable, UDP as not run unless it was scanned, and a workspace without a recorded run
-says so instead of inventing one. A page title is taken only from a `GET /` answered with 2xx.
+did not examine is shown as `open (earlier)`. The executive summary opens with the limits
+of the recorded coverage. The detailed view lists follow-up kinds without a matching port as
+not applicable. Historical UDP imports remain visible. A workspace without a recorded run
+indicates this in its summary. A page title comes from a recorded `GET /` answer with 2xx.
 
 **Terminal safety.** All server-supplied text goes through one sanitizer: control characters,
 bidirectional overrides and C1 codes are shown as visible escapes (such as `\x1b`), never emitted. With
@@ -317,9 +319,9 @@ output encoding cannot represent the Unicode one. Rich's own truncation marker i
 it is not ASCII; long cells are folded.
 
 **Live output and the run summary.** `cli.session.Session` records every step with its status,
-detail and duration. With `compact=True` (the default for `scan`) each step prints one line
-through `ui.live`; `-v` restores the older stream of planned commands, evidence files and
-responses, and the single-purpose commands keep it. After the run, `cli.enumeration` appends one
+detail and duration. With `compact=True` (the default for `scan`) the console groups follow-ups
+and shows important warnings as they occur. `-v` shows planned commands, evidence files,
+responses and an expanded overview. After the run, `cli.enumeration` appends one
 `operation: "run-summary"` event to the audit log: command, target, workspace, profile, outcome
 (`completed`, `partial`, `failed`, `interrupted`), start time, duration, follow-up kinds that did
 not apply and every step (`status`, detail up to 300 characters, seconds; steps that never started

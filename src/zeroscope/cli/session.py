@@ -293,7 +293,8 @@ class Session:
                 self.records.append(Record(label, "interrupted", str(exc), seconds))
                 raise KeyboardInterrupt from exc
             if tentative:
-                say(f"{label}: no usable response; evidence retained.")
+                if not (self.compact and self.indent):
+                    say(f"{label}: no usable response; evidence retained.")
                 self.records.append(Record(label, "no response", str(exc), seconds))
             else:
                 warn(f"{label}: {exc}")
@@ -304,7 +305,7 @@ class Session:
             raise
         seconds = time.monotonic() - started
         self.records.append(Record(label, status, detail, seconds))
-        if self.compact:
+        if self.compact and (not self.indent or status != "completed"):
             live.step(
                 console,
                 status,
@@ -738,9 +739,7 @@ class Session:
             )
             return None
         answered = f"tcp/{step.port} answered as {origin.split(':', 1)[0].upper()}."
-        if self.compact:
-            live.note(console, " " * self.indent + answered)
-        else:
+        if not self.compact:
             say(answered)
         if not self.metadata_only:
             for operation in ("root", "robots", "options"):

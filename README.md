@@ -536,42 +536,21 @@ such checks manually if the rules allow them, document them, and import the supp
 
 ## Terminal output
 
-`scan` is quiet while it works and complete when it ends.
-
-```text
-ZEROSCOPE  Discover. Enumerate. Understand.                    v0.1.0 · ● running
-───────────────────────────────────────────────────────────────────────────────
-Target     192.0.2.10  one literal IP; no other address is contacted
-Profile    tcp-full · all 65,535 TCP ports (1-65535) · timeout 7200s for each of 8 blocks
-Load       nmap at most 500 probes/s and 32 waiting for an answer; one tool at a time
-Plan       Nmap TCP connect inventory, then -sV on the open ports (reviewed probes only)
-           Then, on open ports only: web, tls, greeting, starttls, smb, netbios, ldap, dns, rdp, rpc
-Running: this command is the authorization for the plan above.
-✔ ports 1-8192  2 open, 8190 closed; 8192 of 65535 examined; import #1  17.2s
-…
-✔ nmap tcp-full  Nmap status: completed; elapsed 2m 14s; imports #1, #2, …
-✔ nmap service-detection  2 of 2 services identified; import #9
-  tcp/2222  ssh OpenSSH 9.6p1
-  tcp/3000  http Node.js Express framework
-[1/2] web tcp/3000
-```
-
-The example is abbreviated and illustrative: the address is a documentation placeholder.
-The final overview has fixed sections, in the order a person reads them:
+`scan` groups related follow-ups and displays warnings as they occur. Its final overview
+uses the same layout as `summary`. The two status indicators describe the execution outcome
+and the known coverage of the target. See [before and after examples](docs/TERMINAL_UI_EXAMPLES.md).
 
 | Section | What it shows |
 | --- | --- |
-| Header, target panel | Name, slogan, version, run outcome and coverage; target, **every open port**, workspace, profile, run time, how the scope was authorized and what is still unknown or was not requested |
-| Incomplete coverage | Only when there is something not to assume: ports not examined or unreliable, open ports nobody identified, queries not run, failed or partial steps, an interrupted run |
-| Cards | Open ports (TCP and UDP counted apart), ports not open or not examined, services (confirmed or label only), distinct web paths, highlights to review, evidence |
-| Ports and services | `PORT STATE SERVICE PRODUCT VERSION SOURCE` for open ports; closed and filtered ports are only counted. The UDP line keeps `open`, `closed`, `filtered` and `open\|filtered` apart |
-| Since the previous run | With two scans of the same target: ports that appeared or disappeared, changed identifications, new web answers |
-| Key highlights | The most useful observations first, each with where it came from; what the port table already says appears with `--all` |
-| Web enumeration | Per origin: declared server, title, a table of paths, and what the stored pages mention (see below) |
-| Other protocols | Greetings, certificates, STARTTLS, SMB2, NetBIOS, RDP, RPC, LDAP, DNS values and Nmap script output, only when data exist |
-| Windows / directory services | Short form of `zeroscope windows`, only when such a service is recorded |
-| Enumeration coverage | Every step with its status and reason, and the applicable queries that did not complete |
-| Evidence and audit | Imports verified by SHA-256 (short references only), audit records and the commands to export the report and the audit |
+| Executive summary | Target, recorded run, coverage, open-port count and relevant gaps |
+| Key highlights | Observations selected from the recorded evidence, with their sources |
+| Ports and services | Open ports with product, version, identification status and sources. `inventory` lists all recorded port states |
+| Web enumeration | A short sample of recorded answers per origin. `map` holds the resource states, declared values and references |
+| Operations | Status totals and grouped exceptions, with reasons where recorded |
+| Evidence and audit | Imports verified by SHA-256, audit record count and ways to inspect originals and discrepancies |
+
+`summary --all` expands highlights and web details, restores other protocol and Windows views,
+compares runs when history exists and shows recorded coverage step by step.
 
 **Reading stored pages.** The overview analyses responses already in the workspace, including those
 brought in with `import curl --url`: titles, metadata and comments, links and script files, forms
@@ -587,18 +566,18 @@ for a referenced filename or path. A banner confirms only what the stored respon
 it does not independently verify the server, installation, or version. Static JavaScript analysis
 records literal calls, module references and parameter names without executing code. Dynamic
 expressions are not evaluated. Newly recognized relative JavaScript references are never scheduled
-for automatic requests. `map`, `summary`, `target show`, and reports include the derived inventory.
+for automatic requests. `map`, `summary --all`, `target show`, and reports show derived web observations.
 
 How to read it:
 
 - `summary`, `target show`, `services`, `dashboard`, `findings` and the report use one correlation
   of all the evidence of a port, so they name it the same way. Imported records are never changed;
   `target show --verbose` lists them as they were reported.
-- Every value says where it came from. **Confirmed** means a ZeroScope query or an imported Nmap
-  probe identified the protocol. **Declared** values are what a server says about itself (a banner,
-  a `Server` header, a certificate); they can be wrong and are never verified. A **port label** is
-  only the name Nmap's table gives a port number, shown in grey with a `?` (version detection was
-  off, failed or could not tell). Older results are marked historical.
+- The overview labels recorded protocol responses **Protocol confirmed** and imported
+  Nmap identifications **Nmap reported**. A banner, a `Server` header or a certificate can
+  carry a **declaration**, whose accuracy depends on the source. **Tentative** marks an
+  indication, **Unknown** marks insufficient evidence, and a **Port label** gives the
+  conventional service name. Older results are marked historical.
 - Highlights are an *ordering of attention*, not severity: ZeroScope does not classify an
   observation as a vulnerability and does not compute scores or confidence levels. The order is
   fixed and listed in [Architecture](docs/ARCHITECTURE.md).
@@ -615,11 +594,16 @@ Commands:
 
 | Command | Purpose |
 | --- | --- |
-| `zeroscope summary [--all] [--target IP] [-w PATH]` | Show recorded observations without a target connection; may append workspace audit events. `--all` lists every highlight |
+| `zeroscope summary [--all] [--target IP] [-w PATH]` | Show recorded observations without a target connection. The command may append workspace audit events. |
 | `zeroscope inventory [-w PATH]` | Every recorded port with its state, including closed and filtered ones |
 | `zeroscope windows [-w PATH]` | Windows and directory inventory from recorded evidence; no traffic |
 | `zeroscope scan TARGET -v` | Restores the detailed stream: every planned command, evidence file and response |
 | `zeroscope scan TARGET --dry-run` | The plan and tools found; no traffic or new workspace, but an existing workspace may receive audit events |
+
+Markdown reports open with a summary and link import IDs to an evidence manifest with their stored
+SHA-256 digests and verification status. Empty sections are omitted. Reports suppress URL queries,
+fragments and sensitive HTTP headers. Review the report before sharing. Workspace paths, hostnames,
+product strings and other recorded labels may still be sensitive.
 
 The active single-purpose commands (`web`, `tls`, `banner`, `smb`, `dns`, `ldap`) keep their own output. `udp` is disabled.
 

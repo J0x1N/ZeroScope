@@ -117,6 +117,8 @@ class WebOrigin:
     unique_paths: int = 0  # distinct paths with any recorded answer
     content: Content = field(default_factory=Content)  # read from stored responses
     map: Map = field(default_factory=Map)  # every resource with its state
+    title_import: int | None = None
+    robots_import: int | None = None
 
 
 @dataclass

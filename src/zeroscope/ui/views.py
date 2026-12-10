@@ -16,6 +16,7 @@ from zeroscope.overview import webtech, windows
 from zeroscope.overview.build import build
 from zeroscope.overview.correlate import identification, port_facts, source_description
 from zeroscope.overview.model import PortRow
+from zeroscope.reporting.reports import display_text
 from zeroscope.storage.views import ViewData, latest_ports, summary
 from zeroscope.ui.terminal import safe
 
@@ -102,7 +103,9 @@ def table(console: Console, title: str, columns: tuple[str, ...], rows: list[tup
         for row in rows:
             for label, item in zip(columns, row):
                 content = Text(label + ": ", style="cyan")
-                content.append_text(item if isinstance(item, Text) else Text(safe(item)))
+                content.append_text(
+                    item if isinstance(item, Text) else Text(safe(display_text(item)))
+                )
                 console.print(content, width=_width(console))
             console.print(width=_width(console))
         return
@@ -110,7 +113,9 @@ def table(console: Console, title: str, columns: tuple[str, ...], rows: list[tup
     for label in columns:
         result.add_column(label, overflow="fold", header_style="bold cyan")
     for row in rows:
-        result.add_row(*(item if isinstance(item, Text) else Text(safe(item)) for item in row))
+        result.add_row(
+            *(item if isinstance(item, Text) else Text(safe(display_text(item))) for item in row)
+        )
     console.print(result, width=_width(console))
 
 

@@ -355,9 +355,11 @@ def port_rows(
         ):
             product, version = None, None
         if item.web and service in ("http", "https") and not product:
-            server = server_of(item.web, data)
+            header = _server_header(item.web, data)
+            server = split_server(header["value"]) if header else None
             if server and server[0]:
                 product, version = server[0], server[1]
+                product_source = f"HTTP Server #{header['import_id']}"
         families.discard("")
         label_family = labelled(label) if is_label else None
         note = None
@@ -469,14 +471,19 @@ def diagnose(
     return rows, tuple(reasons)
 
 
-def server_of(resources: list[dict], data: Snapshot):
-    ids = {row["id"]: row for row in resources}
+def _server_header(resources: list[dict], data: Snapshot):
+    ids = {row["id"] for row in resources}
     latest = None
     for header in data["headers"]:
         if header["resource_id"] in ids and header["name"].lower() == "server":
             if latest is None or header["import_id"] >= latest["import_id"]:
                 latest = header
-    return split_server(latest["value"]) if latest else None
+    return latest
+
+
+def server_of(resources: list[dict], data: Snapshot):
+    header = _server_header(resources, data)
+    return split_server(header["value"]) if header else None
 
 
 def read_originals(root: Path, ids: set[int]) -> dict[int, bytes]:

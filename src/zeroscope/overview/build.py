@@ -283,8 +283,10 @@ def _describe_origin(
         and 200 <= (r["status"] or 0) < 300
     ]
     if roots:
-        body = bodies[max(roots, key=lambda r: (r["import_id"], r["id"]))["id"]]
+        latest = max(roots, key=lambda r: (r["import_id"], r["id"]))
+        body = bodies[latest["id"]]
         item.title = webinfo.title(body)
+        item.title_import = latest["import_id"]
         generator = webinfo.generator(body)
         if generator:
             item.technologies = (*item.technologies, f"generator: {generator}")[:7]
@@ -295,6 +297,7 @@ def _describe_origin(
         latest = max(robots, key=lambda r: (r["import_id"], r["id"]))
         if latest["status"] == 200:
             item.robots = tuple(webinfo.robots_entries(bodies[latest["id"]]))
+            item.robots_import = latest["import_id"]
     for row in rows:
         if row.method == "OPTIONS":
             allow = next((v for n, v in row.headers if n.lower() in ("allow", "public")), None)
@@ -334,7 +337,7 @@ def _web_highlights(origins: list[WebOrigin], out: list[Highlight]) -> None:
                     "header",
                     f"tcp/{port} page title: {item.title}",
                     "Taken from the page returned for GET /.",
-                    f"{where} · GET /",
+                    f"{where} · GET / · #{item.title_import}",
                     port,
                     f"{port:05d}title",
                 )
@@ -401,7 +404,7 @@ def _web_highlights(origins: list[WebOrigin], out: list[Highlight]) -> None:
                     "robots",
                     f"robots.txt on tcp/{port} lists {len(item.robots)} entries: {names}{more}",
                     "Declared by the site; see zeroscope map for which were requested.",
-                    f"{where} · GET /robots.txt",
+                    f"{where} · GET /robots.txt · #{item.robots_import}",
                     port,
                     f"{port:05d}",
                 )

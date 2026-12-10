@@ -15,10 +15,10 @@ from zeroscope.storage.database import DATABASE
 from zeroscope.ui import overview
 
 
-def render(data, width):
+def render(data, width, **options):
     stream = io.StringIO()
     console = Console(file=stream, width=width, force_terminal=False, color_system=None)
-    overview.render(console, data)
+    overview.render(console, data, **options)
     return stream.getvalue()
 
 
@@ -42,18 +42,17 @@ def test_untrusted_control_characters_remain_visible_not_executed(tmp_path):
     root = overview_data.populate(tmp_path / "work")
     data = build(root)
     data.names = ("test\x1b[2J\u202e.example",)
-    text = render(data, 80)
+    text = render(data, 80, show_all=True)
     assert "\\x1b[2J\\u202e.example" in text
     assert "\x1b" not in text and "\u202e" not in text
 
 
-def test_evidence_card_does_not_claim_unverified_imports_are_verified(tmp_path):
+def test_evidence_section_counts_only_verified_imports_and_appears_once(tmp_path):
     root = overview_data.populate(tmp_path / "work")
     data = build(root)
     data.evidence = replace(data.evidence, verified=5)
     text = render(data, 120)
-    assert "5/11 verified" in text
-    assert "5/11 imports verified by SHA-256" in text
+    assert text.count("5/11 imports verified by SHA-256") == 1
 
 
 def test_audit_shows_references_without_duplicate_or_control_sequences(monkeypatch):

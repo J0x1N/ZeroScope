@@ -21,11 +21,11 @@ from zeroscope.ui import overview as view
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 SECTIONS = (
+    "EXECUTIVE SUMMARY",
     "KEY HIGHLIGHTS",
     "PORTS AND SERVICES",
     "WEB ENUMERATION",
-    "OTHER PROTOCOLS",
-    "ENUMERATION COVERAGE",
+    "OPERATIONS",
     "EVIDENCE AND AUDIT",
 )
 
@@ -65,6 +65,10 @@ def test_every_section_fits_every_width(overview, width):
     assert max(len(line.rstrip()) for line in text.splitlines()) <= limit
     for title in SECTIONS:
         assert title in text
+    details = draw(overview, width, status="partial", show_all=True)
+    assert max(len(line.rstrip()) for line in details.splitlines()) <= limit
+    assert "OTHER PROTOCOLS" in details and "ENUMERATION COVERAGE" in details
+    assert "OTHER PROTOCOLS" not in text and "ENUMERATION COVERAGE" not in text
     assert "ZEROSCOPE" in text and "partial" in text and data.TARGET in text
 
 
@@ -108,9 +112,7 @@ def test_a_plain_console_gets_ascii_only_symbols(overview):
 def test_highlights_are_limited_and_the_rest_is_one_command_away(overview):
     assert len(overview.highlights) > view.HIGHLIGHTS_SHOWN
     short = draw(overview, 120)
-    assert (
-        f"{len(overview.highlights) - view.HIGHLIGHTS_SHOWN} more: zeroscope summary --all" in short
-    )
+    assert re.search(r"\d+ more: zeroscope summary --all", short)
     assert "more: zeroscope summary --all" not in draw(overview, 120, show_all=True)
     assert draw(overview, 120, show_all=True).count("▲") > short.count("▲")
 
@@ -123,12 +125,27 @@ def test_inventory_in_the_summary_hides_closed_ports_and_counts_them(overview):
 
 def test_confirmed_services_and_labels_look_different(overview):
     text = draw(overview, 120)
-    assert re.search(r"22/tcp\s+open\s+SSH\s+OpenSSH\s+9.6p1\s+banner", text)
-    assert re.search(r"3389/tcp\s+open\s+ms-wbt-server\?\s+-\s+-\s+port label", text)
+    assert re.search(r"22/tcp\s+open\s+SSH\s+OpenSSH\s+9\.6p1\s+Protocol confirmed", text)
+    assert "declared by banner #2" in " ".join(text.split())
+    assert re.search(r"3389/tcp\s+open\s+ms-wbt-server\?\s+-\s+-\s+Port label", text)
+
+
+def test_tentative_and_tool_reported_services_keep_distinct_statuses(overview):
+    observed = overview_copy(overview)
+    ssh = next(row for row in observed.ports if row.number == 22)
+    ssh.source = "Nmap probe + TLS"
+    ssh.product_source = None
+    tentative = next(row for row in observed.ports if row.number == 3389)
+    tentative.service = None
+    tentative.tentative = "rdp"
+    text = " ".join(draw(observed, 50).split())
+    assert "Nmap reported | Nmap probe + TLS" in text
+    assert "rdp? (tentative)" in text and "Tentative" in text
+    assert "Protocol confirmed | Nmap probe + TLS" not in text
 
 
 def test_web_section_shows_codes_redirects_sizes_and_sources(overview):
-    text = draw(overview, 120)
+    text = draw(overview, 120, show_all=True)
     assert re.search(r"/admin\s+301\s+GET\s+169\s+http://192.0.2.10/admin/\s+gobuster #11", text)
     assert re.search(r"/\s+200\s+HEAD\s+-\s+-\s+curl #6", text)
     assert "8 paths answered HTTP 200 with 4242 bytes each; grouped as one answer" in text
@@ -137,8 +154,9 @@ def test_web_section_shows_codes_redirects_sizes_and_sources(overview):
 def test_evidence_section_shows_short_references_and_the_follow_up_commands(overview):
     text = draw(overview, 160)
     assert "11/11 imports verified by SHA-256" in text and "2 audit records" in text
-    assert "zeroscope report export" in text and "zeroscope audit export --private" in text
+    assert "import-info" in text and "audit check" in text
     assert not re.search(r"\b[0-9a-f]{64}\b", text.split("EVIDENCE AND AUDIT")[1])
+    assert "#11 gobuster" in draw(overview, 160, show_all=True).split("EVIDENCE AND AUDIT")[1]
 
 
 def test_hostile_text_cannot_drive_the_terminal(overview):

@@ -90,7 +90,7 @@ def test_fictional_workspace_presents_recorded_inventory_in_all_requested_views(
     found = build(root, lab.TARGET).windows
     assert found.naming_contexts and found.smb_facts and found.conflicts
     runner = CliRunner()
-    for args in (("windows",), ("summary",), ("target", "show", lab.TARGET)):
+    for args in (("windows",), ("summary", "--all"), ("target", "show", lab.TARGET)):
         result = runner.invoke(app, [*args, "-w", str(root)])
         assert result.exit_code == 0, (args, result.output, result.exception)
         assert "OTHER.TEST" in result.output and "declared" in result.output.lower()

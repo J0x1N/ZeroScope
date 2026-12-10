@@ -450,13 +450,19 @@ def _finish(
             _show_steps(session)
         return
     analyze_findings(session.root)
-    console.print(
-        f"Analysis updated; {len(session.imports)} additional imports saved."
-        if report_count
-        else "Analysis updated."
-    )
+    if not (overview and session.compact):
+        console.print(
+            f"Analysis updated; {len(session.imports)} additional imports saved."
+            if report_count
+            else "Analysis updated."
+        )
     if overview:
-        overview_ui.render(console, build_overview(session.root, session.target), status=outcome)
+        overview_ui.render(
+            console,
+            build_overview(session.root, session.target),
+            status=outcome,
+            show_all=not session.compact,
+        )
     else:
         show_dashboard(console, read_view(session.root, session.target))
 
@@ -542,8 +548,6 @@ def _follow_ups(
         "Follow-up queries selected from the open ports (closed catalogue)"
         + (f": {len(steps)} steps" if session.compact else ":")
     )
-    if session.compact:
-        live.note(console, " · ".join(label_of(step.kind, step.port) for step in steps))
     with_tls = {step.port for step in steps if step.kind == "tls"}
     with_tls |= {port for kind, port in covered if kind == "tls"}
 
@@ -572,7 +576,8 @@ def _follow_ups(
         for index, step in enumerate(steps, 1):
             if session.pause and index > 1:
                 time.sleep(session.pause)
-            live.counter(console, index, len(steps), label_of(step.kind, step.port))
+            if not session.compact:
+                live.counter(console, index, len(steps), label_of(step.kind, step.port))
             before = len(session.records)
             if session.follow_up(
                 step,

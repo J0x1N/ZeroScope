@@ -103,6 +103,7 @@ class Form:
     method: str
     action: str
     fields: tuple[tuple[str, str], ...]  # (name, type)
+    import_id: int | None = None
 
     @property
     def asks_password(self) -> bool:
@@ -127,6 +128,7 @@ class Content:
     js_calls: list[tuple[str, str, str]] = field(default_factory=list)  # page, method, literal
     dependencies: list[tuple[str, str]] = field(default_factory=list)  # page, module specifier
     cookies: list[tuple[str, str]] = field(default_factory=list)  # name, attributes
+    cookie_imports: dict[str, int | None] = field(default_factory=dict)
     links: list[Reference] = field(default_factory=list)
     scripts: list[Reference] = field(default_factory=list)
     api: list[Reference] = field(default_factory=list)
@@ -391,7 +393,7 @@ class _Collector:
         for name, value in response.headers:
             lowered = name.lower()
             if lowered == "set-cookie":
-                self.cookie(value)
+                self.cookie(value, response.import_id)
             elif lowered in ("location", "content-location"):
                 kind = "redirect" if lowered == "location" else "header"
                 self.reference("links", value, response.url, page, kind)
@@ -405,7 +407,7 @@ class _Collector:
                     if host.lower() != self.target:
                         self.add("hostnames", host.lower(), (host.lower(), f"CSP on {page}"))
 
-    def cookie(self, header: str) -> None:
+    def cookie(self, header: str, import_id: int | None) -> None:
         first, *rest = header.split(";")
         name = first.split("=", 1)[0].strip()[:80]
         if not name:
@@ -424,6 +426,7 @@ class _Collector:
             if flags.get(label.lower())
         ]
         self.add("cookies", name, (name, "; ".join(described)))
+        self.content.cookie_imports.setdefault(name, import_id)
         for marker, technology in COOKIE_HINTS:
             if name.lower().startswith(marker):
                 self.indicate(technology, f"cookie name {name}")
@@ -486,7 +489,7 @@ class _Collector:
         for technology, evidence in parsed.markers:
             self.indicate(technology, evidence)
         for method, action, fields in parsed.forms:
-            self.form(method, action, tuple(dict.fromkeys(fields)), base, page)
+            self.form(method, action, tuple(dict.fromkeys(fields)), base, page, response.import_id)
 
     def robots(self, data: bytes, base: str, page: str) -> None:
         """Paths a robots.txt names; they are listed by the site, not verified."""
@@ -525,7 +528,9 @@ class _Collector:
                         self.parameter(label, page)
         return True
 
-    def form(self, method: str, action: str, fields: tuple, base: str, page: str) -> None:
+    def form(
+        self, method: str, action: str, fields: tuple, base: str, page: str, import_id: int | None
+    ) -> None:
         try:
             url = urljoin(base, action.strip())
             parts = urlsplit(url)
@@ -537,7 +542,7 @@ class _Collector:
             self.host(url, f"form action on {page}")
         if key:
             self.add("relations", (page, "form", shown), (page, "form", shown))
-        item = Form(page, method, shown, fields)
+        item = Form(page, method, shown, fields, import_id)
         self.add("forms", (method, shown, fields), item)
         for name, _ in fields:
             self.parameter(name, page)

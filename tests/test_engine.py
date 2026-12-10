@@ -298,7 +298,7 @@ def test_history_shows_what_changed_between_two_runs(root, monkeypatch):
     assert invoke("scan", TARGET, "-w", str(root)).exit_code == 0
     differences = build(root).changes
     assert any(line.startswith("tcp/8000 is open") for line in differences)
-    assert "SINCE THE PREVIOUS RUN" in invoke("summary", "-w", str(root)).output
+    assert "SINCE THE PREVIOUS RUN" in invoke("summary", "--all", "-w", str(root)).output
 
 
 def test_unidentified_open_ports_make_the_enumeration_incomplete(root, monkeypatch):
@@ -371,7 +371,7 @@ def test_imported_responses_are_analysed_locally(root, tmp_path):
     data = build(root)
     assert data.web[0].content.forms
     assert any(item.kind == "form" for item in data.highlights)
-    assert "referenced, unverified" in invoke("summary", "-w", str(root)).output
+    assert "referenced, unverified" in invoke("summary", "--all", "-w", str(root)).output
 
 
 # --- Windows and directory view ---------------------------------------------------------------

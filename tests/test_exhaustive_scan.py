@@ -304,7 +304,8 @@ def test_a_failed_block_stays_listed_as_not_examined(root, monkeypatch, answerin
     data = build(root)
     assert data.stats.not_examined == 8192 and data.stats.closed == 57341
     assert any("16385-24576" in text for text in data.warnings)
-    assert "INCOMPLETE COVERAGE" in result.output
+    assert "coverage incomplete" in result.output
+    assert "TCP ranges not examined: 16385-24576" in result.output
 
 
 def test_two_failed_blocks_in_a_row_stop_the_scan(root, monkeypatch, answering):
@@ -725,7 +726,7 @@ def test_the_title_comes_from_a_served_page_only(root, monkeypatch, answering):
     origin = build(root).web[0]
     assert origin.title == "Real page"
     assert origin.unique_paths == 2  # "/" (HEAD, GET, OPTIONS) and "/robots.txt"
-    assert "2 paths" in result.output
+    assert "2 recorded paths" in result.output
 
 
 def test_open_ports_from_earlier_runs_are_told_apart(root, monkeypatch, answering):
@@ -767,14 +768,15 @@ def test_tcp_evidence_is_not_applied_to_a_udp_port(root, monkeypatch, answering)
     assert not any(row.step == "UDP ports" for row in data.coverage)
 
 
-def test_the_overview_puts_open_ports_and_gaps_first(root, monkeypatch, answering):
+def test_overview_puts_gaps_and_highlights_before_services(root, monkeypatch, answering):
     lab(monkeypatch, scanner(OPEN, SERVICES, block=timing_out(16385)))
     invoke("scan", TARGET, "-w", str(root))
     result = invoke("summary", "-w", str(root))
     text = result.output
     assert result.exit_code == 0, (result.output, result.exception)
-    first = text.split("PORTS AND SERVICES")[0]
-    assert "2222 SSH" in first and "3000 http" in first and "INCOMPLETE COVERAGE" in first
-    assert text.index("PORTS AND SERVICES") < text.index("KEY HIGHLIGHTS")
+    first, ports = text.split("PORTS AND SERVICES")
+    assert "coverage incomplete" in first and "16385-24576" in first
+    assert first.index("EXECUTIVE SUMMARY") < first.index("KEY HIGHLIGHTS")
+    assert "2222/tcp" in ports and "3000/tcp" in ports
     assert f"zeroscope udp {TARGET}" not in text
     assert overview_ui.HIGHLIGHTS_SHOWN == 10

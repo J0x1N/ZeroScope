@@ -13,6 +13,7 @@ from zeroscope.execution import nmapdata
 from zeroscope.overview import identify
 from zeroscope.overview.build import build
 from zeroscope.reporting.audit import read_events
+from zeroscope.reporting.reports import report
 from zeroscope.storage.views import read_view, summary
 
 # As written by Nmap 7.991 for a server whose answers match no signature (shortened).
@@ -84,6 +85,10 @@ def test_a_tentative_name_is_never_counted_as_identified(tmp_path):
     assert summary(read_view(root, TARGET))["Identified services"] == 0
     shown = " ".join(invoke(["summary", "-w", str(root)]).output.split())
     assert "http? (tentative)" in shown and "Not identified (1 open)" in shown
+    rendered = report(root, TARGET, language="en")
+    (service,) = [line for line in rendered.splitlines() if "| 4000/tcp |" in line]
+    assert "| Tentative |" in service and "| Protocol confirmed |" not in service
+    assert "[#1](#evidence-1)" in service
 
 
 def detect(root, monkeypatch, log, xml=None, report=None):
