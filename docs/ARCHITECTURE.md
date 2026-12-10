@@ -199,7 +199,9 @@ executions recorded by ZeroScope; imported XML's command text is not guaranteed 
 `import-info ID` displays the private, XML-reported version and command after verifying the stored
 evidence hash. It may expose sensitive command text in the terminal and private audit trail. The
 original evidence remains authoritative; component-level probe and NSE-script provenance is not
-recoverable from the XML alone. No version-detection profile has been enabled.
+recoverable from the XML alone. The sentence in earlier versions of this section stating that
+version detection was not enabled referred to the historical import-only phase; controlled TCP
+service detection is now available as described above.
 
 ### Interface for future execution modules
 
@@ -329,12 +331,12 @@ as lines, never with live-updating widgets.
 
 | Module | Role |
 | --- | --- |
-| `execution.nmapdata` | Verifies the installed Nmap against the reviewed builds and builds the complete private data directory: empty script database, probe file reduced to reviewed names |
+| `execution.nmapdata` | Verifies listed Nmap files against reviewed builds and prepares a private data directory with an empty script database and reduced probe file; it does not prove that every possible Nmap data source is covered |
 | `execution.nmapreleases` | SHA-256 of the programs and data files of each reviewed Nmap build |
 | `execution.sensitive` | One list of ports and answering services that get no probe and no query |
 | `execution.metadata` | Fixed pre-authentication exchanges (mail upgrade, RDP, RPC, NetBIOS) and their bounded parsers |
 | `execution.selection` | Chooses queries by what answered, else by port number; the extension point for a new protocol family |
-| `execution.budget` | One load budget from which Nmap and Gobuster take their ceilings, in `scan` and in the standalone `web` and `udp` commands |
+| `execution.budget` | One load budget from which Nmap and Gobuster take their ceilings, in `scan` and standalone `web`; Nmap UDP scanning is disabled |
 
 A new protocol family needs a fixed operation (no free arguments), a parser with bounds, a
 selection rule, a side-effect entry in the compliance matrix and a test against a stand-in and,

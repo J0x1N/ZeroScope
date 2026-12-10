@@ -208,8 +208,8 @@ step "Ctrl+C during a full scan keeps the finished blocks and says what is missi
     expect 130 "Their state is unknown, not closed" \
     timeout --preserve-status --signal=INT 40 \
     zeroscope scan "$TARGET" --ports-only -w "$LAB/interrupted"
-step "--resume examines only what was missing" \
-    expect 0 "65535 of 65535 ports examined" \
+step "--ports-only rejects --resume before continuing" \
+    expect 1 "--ports-only cannot be combined" \
     zeroscope scan "$TARGET" --ports-only --resume -w "$LAB/interrupted"
 
 printf '\nResults (private, review before sharing): %s\n' "$LAB"

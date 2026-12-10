@@ -20,6 +20,10 @@ ZeroScope is licensed under the [MIT License](LICENSE).
 > **Do not use ZeroScope during the exam:** no separately isolated local-only variant has been
 > verified. See [the final review](docs/OSCP_FINAL_REVIEW.md).
 
+For the proposed laboratory candidate, platform-specific setup, validation evidence and release
+blockers, see [laboratory release readiness](docs/LAB_RELEASE_READINESS.md). No stable release has
+yet been published.
+
 ## Quick start
 
 ```sh
@@ -203,6 +207,8 @@ identifies only what was not identified and repeats only the queries that did no
 port blocks are noted as they end, so a killed process does not lose them. Operations already
 completed are not repeated with new settings, and ZeroScope says so when `--skip`, `--load`, the
 wordlist or other settings differ, or when Nmap changed version in between.
+`--resume` cannot be combined with `--ports-only`; resuming without that restriction may run
+additional follow-ups. Review the effective plan before use in an authorized lab.
 
 **Finished is not the same as complete.** The exit code and the run outcome say how the execution
 ended. The overview, `target show` and the report also give the *reconnaissance coverage*:
@@ -600,7 +606,7 @@ Commands:
 
 | Command | Purpose |
 | --- | --- |
-| `zeroscope summary [--all] [--target IP] [-w PATH]` | Show the same overview from what is already recorded. Reads only; opens no connection. `--all` lists every highlight |
+| `zeroscope summary [--all] [--target IP] [-w PATH]` | Show recorded observations without a target connection; may append workspace audit events. `--all` lists every highlight |
 | `zeroscope inventory [-w PATH]` | Every recorded port with its state, including closed and filtered ones |
 | `zeroscope windows [-w PATH]` | Windows and directory inventory from recorded evidence; no traffic |
 | `zeroscope scan TARGET -v` | Restores the detailed stream: every planned command, evidence file and response |
@@ -669,7 +675,8 @@ It starts fictional services on `127.0.0.1` only and takes several minutes, beca
 full scans. It checks that dry-run creates nothing; that services on usual and unusual ports are
 found; Gobuster, a greeting read, the report and the private audit export with its hashes; the
 mail upgrade, RDP negotiation, page analysis and Windows view; awkward services (nonsense, reset,
-late greeting, slow, rate limiting, silent); a Ctrl+C in the middle of a scan and `--resume`.
+late greeting, slow, rate limiting, silent); a Ctrl+C in the middle of a scan and rejection of
+`--ports-only --resume`. The updated lab script has not yet been rerun end to end.
 `scripts/lab/measure.py` compares each workspace with the known inventory (ports found, protocols
 identified rightly or wrongly, web paths, incomplete queries, duration, evidence integrity and the
 load the services received). It asks no questions; read the printed plans. It needs `nmap`, `curl`,
@@ -824,6 +831,8 @@ The supplied `.gitignore` is a safeguard, not a guarantee: review all changes be
 
 ## Development and design
 
+- [Laboratory release readiness](docs/LAB_RELEASE_READINESS.md)
+- [Changelog](CHANGELOG.md)
 - [Architecture](docs/ARCHITECTURE.md)
 - [Roadmap](docs/ROADMAP.md)
 - [OSCP+ compliance](docs/OSCP_COMPLIANCE.md)

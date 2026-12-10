@@ -1,5 +1,9 @@
 # Roadmap
 
+> This is a history of project phases, not the current feature or validation matrix. Earlier
+> phases describe behavior and test counts as they were then. For current NFS/UDP blocks and
+> platform validation, see [laboratory release readiness](LAB_RELEASE_READINESS.md).
+
 ## Phases 0 and 1: foundation
 
 - Project packaging, local development tooling, CI, and documentation.

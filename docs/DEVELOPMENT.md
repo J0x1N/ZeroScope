@@ -22,8 +22,9 @@ its owner before removing it.
 
 The test suite blocks common Python socket connection and DNS entry points and process creation
 while exercising the CLI. Execution tests explicitly replace process creation with test doubles.
-This is a regression check, not a proof about arbitrary native libraries or future code. CI runs
-these checks on Linux, Windows, and macOS.
+This is a regression check, not a proof about arbitrary native libraries or future code. CI is
+configured to run these checks on Linux, Windows, and macOS; configuration alone does not establish
+that a particular commit passed. See [laboratory release readiness](LAB_RELEASE_READINESS.md).
 
 `tests/test_security_audit.py` (phase 8) covers the audit reader and writer under hostile input,
 the output limits, binary vetting, environment cleaning, permissions, archive output, redaction
@@ -31,8 +32,8 @@ and sanitization. Its runner tests use the `real_processes` fixture from `tests/
 which restores the real `subprocess.Popen` so that actual child processes (the Python
 interpreter acting as a noisy or slow tool) exercise the timeout, overflow and exit-code paths.
 Fake tools in other tests must have absolute paths (`fake_binary`), because relative tool paths
-are refused. Three tests check POSIX file modes and are skipped on Windows; run them on Kali or
-Linux. CI also runs Python 3.14.
+are refused. POSIX-specific file-mode tests are skipped on Windows; run them on Kali or Linux.
+CI is also configured for Python 3.14.
 
 The suite simulates external tools and sockets. `tests/test_wordlist.py` covers the entry rules
 with Kali-style (`dirb/common.txt` with `@` on line 28) and SecLists-style lists, traversal
@@ -40,6 +41,8 @@ variants, origin changes, large and streamed lists; `tests/test_web_enumeration.
 base-path groups, Gobuster 3.8.2 `HEAD`/`GET` output, 403 and wildcard responses and the absence
 of interactive prompts. To check the real tools, run the loopback lab test
 on Kali (see the [README](../README.md#lab-test)): `bash scripts/lab/run-lab-test.sh`.
+The script has been updated to expect rejection of `--ports-only --resume`; its complete execution
+after that edit has not been validated. It no longer tests successful resume in that step.
 `scripts/lab/services.py` starts only the fictional services, and
 `scripts/lab/verify_audit.py AUDIT.zip [TOOL ...]` checks a private audit archive.
 
@@ -68,12 +71,13 @@ probes, 32 instead of 8 follow-ups per kind, and a TLS handshake after HTTPS ans
 port. `tests/conftest.py` keeps tests independent of wordlists installed on the machine, of the
 user's lock directory and of the health-check pause.
 
-The advanced reconnaissance engine added `tests/test_engine.py` (reduced probe file and
+Historically, the advanced reconnaissance engine added `tests/test_engine.py` (reduced probe file and
 preflight, sensitive services, UDP states and privileges, protocol parsers, ledger, budget, resume,
 history, page analysis and the Windows view). `tests/conftest.py` supplies a fictional
 `nmap-service-probes`, so no test depends on an installed Nmap. Three expectations of earlier tests
-changed with the behaviour: the NetBIOS query joins SMB follow-ups, four new kinds are listed as
-not applicable, and the UDP hint now names `zeroscope udp`.
+changed with the behaviour at the time. Nmap UDP and NFS export enumeration are now disabled;
+the UDP hint was removed and historical references to those operations do not describe the current
+execution path.
 
 The lab has these parts: `scripts/lab/services.py` (fictional services and the expected
 inventories), `scripts/lab/real-services.sh` and `scripts/lab/real-services-extra.sh` (the

@@ -1,8 +1,36 @@
 # Advanced reconnaissance lab: execution status and known inventory
 
+## Kali run and later reevaluation reported by the user
+
+On 9 December 2026 the user ran the synthetic lab in an isolated local Kali environment. The
+original scan used repository commit `368a53f`; its existing evidence was reevaluated with commit
+`dd8d8e0` without repeating the scan. The user reports the following results from the revised
+evaluation:
+
+| Measure | Reported result |
+| --- | --- |
+| TCP ports examined | 65,535 |
+| Expected open ports found | 10/10 |
+| Correct confirmed protocol identifications | 5 |
+| Compatible tentative indications | 1 |
+| Unknown due to insufficient evidence | 4 |
+| Incorrect identifications | 0 |
+| Correct versions | 5 of the applicable versions |
+| Imports verified with SHA-256 | 27/27 |
+| Audit records | 69 |
+| Duration | 705.6 seconds |
+
+The results, statistics, console output and workspace are reported at
+`/home/kali/zeroscope-advanced-lab-20261209-194157/` on the user's Kali VM. The listed artifacts
+are `workspace/`, `scan-console.txt`, `load.json`, `results.json`, `results.md`, `results-v2.json`
+and `results-v2.md`. They were not available for independent inspection on this Mac. Individual
+load measurements and environment details cannot be reconstructed from the aggregate figures.
+The test demonstrates behavior of those earlier commits under those lab conditions; it is **not**
+a scan or performance validation of candidate commit `f2be382` or a claim of OffSec approval.
+
 ## Status on this machine
 
-**No ZeroScope scan has been run.** On 9 December 2026 this workspace was on macOS ARM64;
+**No ZeroScope scan was run on this Mac in the original implementation session.** On 9 December 2026 this workspace was on macOS ARM64;
 `nmap` was absent from PATH and no local executable was found under the checked installation
 locations. Docker's daemon was also unavailable. ZeroScope's controlled service detection requires
 an explicitly reviewed Nmap build, and the reviewed builds listed by the project are for Windows
@@ -23,7 +51,7 @@ on 19001, the malformed response on 19002, no bytes on 19003, the delayed SSH gr
 EOF on 19005 and the partial HTTP response on 19006. Each listener counted one accepted
 connection and a peak of one active handler during this preflight; these are not scan-load figures.
 
-| TCP | Ground truth and synthetic version | Difficult condition | ZeroScope result |
+| TCP | Ground truth and synthetic version | Difficult condition | Result in Mac preflight |
 | --- | --- | --- | --- |
 | 2525 | HTTP, AsterHTTP 9.3 | HTTP on SMTP-alternative port | Not run |
 | 8443 | SMTP, QuillMail 4.2 | SMTP on HTTPS-alternative port | Not run |
@@ -36,10 +64,10 @@ connection and a peak of one active handler during this preflight; these are not
 | 19005 | No identifiable protocol | Immediate close; reset where supported | Not run |
 | 19006 | Partial HTTP, no reliable version | Truncated response | Not run |
 
-**Ports omitted, false positives, incorrect identifications, unrecognized services, scan duration,
-and scan load: not measured.** The expected inventory alone is not evidence that a scanner found
-or missed any service. No presentation or interpretation defect in actual ZeroScope evidence has
-been established in this scenario, because such evidence has not yet been collected.
+**In this Mac preflight**, ports omitted, false positives, incorrect identifications, unrecognized
+services, scan duration and scan load were not measured. The expected inventory alone is not
+evidence that a scanner found or missed any service. The user's separate Kali run and its later
+reevaluation are reported above.
 
 ## Run once in an isolated environment
 
