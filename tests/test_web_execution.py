@@ -383,7 +383,11 @@ def test_unified_scan_includes_tls_and_web(tmp_path, monkeypatch):
     assert ("connect", ("192.0.2.10", 443)) in tls_calls
     assert calls and original_evidence(root, 1) == NMAP and original_evidence(root, 2) == HEAD
     assert original_evidence(root, 3) == b"fictional-public-certificate"
-    assert "2 additional imports saved" in result.output
+    # The compact scan view no longer prints "N additional imports saved"; each step names its
+    # import and the evidence block reports their verification.
+    assert "import #1" in result.output and "import #2" in result.output
+    assert "import #3" in result.output
+    assert "3/3 imports verified by SHA-256" in result.output
 
 
 def test_tls_failure_keeps_prior_scan_and_web_results(tmp_path, monkeypatch):

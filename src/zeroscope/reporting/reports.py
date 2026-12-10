@@ -7,6 +7,7 @@ import re
 import unicodedata
 from collections import Counter
 from collections.abc import Iterable
+from dataclasses import replace
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
@@ -14,7 +15,7 @@ from zeroscope.core.observations import ImportDataError
 from zeroscope.core.privacy import open_existing, open_private, private_directory, reject_symlinks
 from zeroscope.core.provenance import service_provenance
 from zeroscope.overview.build import build
-from zeroscope.overview.correlate import authority, identification, source_description
+from zeroscope.overview.correlate import authority, identification
 from zeroscope.overview.model import HIGHLIGHT_ORDER
 from zeroscope.overview.presentation import (
     operation_summary,
@@ -25,6 +26,8 @@ from zeroscope.overview.presentation import (
 )
 from zeroscope.overview.webtech import describe as describe_technology
 from zeroscope.overview.windows import describe_ad_service
+from zeroscope.reporting import labels
+from zeroscope.reporting.vault import claim, exclusive, primary_target, workspace_identity
 from zeroscope.storage.database import evidence_state
 from zeroscope.storage.views import read_view
 
@@ -150,13 +153,27 @@ def _reference_source(value: str) -> str:
     return safe_reference_path(value)
 
 
+def _empty(value: object) -> bool:
+    if isinstance(value, EvidenceRef):
+        return not value.ids
+    return value is None or value == "" or value == "—"
+
+
 def _table(headers: list[str], rows: list[list[object]]) -> str:
-    lines = ["| " + " | ".join(headers) + " |", "| " + " | ".join("---" for _ in headers) + " |"]
+    """A Markdown table without rows or columns that say nothing."""
+    rows = [row for row in rows if not all(_empty(value) for value in row)]
+    columns = [n for n in range(len(headers)) if any(not _empty(row[n]) for row in rows)]
+    if not rows or not columns:
+        return ""
+    lines = [
+        "| " + " | ".join(headers[n] for n in columns) + " |",
+        "| " + " | ".join("---" for _ in columns) + " |",
+    ]
     lines.extend(
         "| "
         + " | ".join(
-            value.markdown() if isinstance(value, EvidenceRef) else _presentation_md(value)
-            for value in row
+            row[n].markdown() if isinstance(row[n], EvidenceRef) else _presentation_md(row[n])
+            for n in columns
         )
         + " |"
         for row in rows
@@ -165,14 +182,24 @@ def _table(headers: list[str], rows: list[list[object]]) -> str:
 
 
 class EvidenceRef:
-    """Only numeric workspace IDs can create Markdown links or anchors."""
+    """Only numeric workspace IDs can create Markdown links or anchors.
+
+    ``href`` is the note that holds the anchors (the evidence manifest) when it is not the
+    document itself. It is a fixed relative path chosen by the exporter, never evidence text.
+    """
 
     def __init__(
-        self, ids: Iterable[int], *, available: frozenset[int] = frozenset(), anchor: bool = False
+        self,
+        ids: Iterable[int],
+        *,
+        available: frozenset[int] = frozenset(),
+        anchor: bool = False,
+        href: str = "",
     ):
         self.ids = tuple(dict.fromkeys(n for n in ids if type(n) is int and n > 0))
         self.available = available
         self.anchor = anchor
+        self.href = href
 
     def markdown(self) -> str:
         items = []
@@ -180,7 +207,7 @@ class EvidenceRef:
             if self.anchor:
                 items.append(f'<a id="evidence-{number}"></a>#{number}')
             elif number in self.available:
-                items.append(f"[#{number}](#evidence-{number})")
+                items.append(f"[#{number}]({self.href}#evidence-{number})")
             else:
                 items.append(f"#{number}")
         return ", ".join(items) or "—"
@@ -204,6 +231,43 @@ def _reference_ids(source: str) -> Iterable[int]:
 
 
 _INDICATORS = {"success": "🟢", "warning": "🟡", "neutral": "⚪", "danger": "🔴", "info": "🔵"}
+SOURCES = {
+    "port label": ("etiqueta de puerto", "port label"),
+    "Nmap probe": ("sonda de Nmap", "Nmap probe"),
+    "Nmap probe + TLS": ("sonda de Nmap + TLS", "Nmap probe + TLS"),
+    "Nmap probe + portmapper list": (
+        "sonda de Nmap + lista del portmapper",
+        "Nmap probe + portmapper list",
+    ),
+}
+# Where the service name comes from an imported tool result, the way that tool says it got it.
+IMPORTED_SOURCES = frozenset(
+    {
+        "port label",
+        "Nmap probe",
+        "Nmap probe + TLS",
+        "Nmap probe + portmapper list",
+        "reported",
+        "-",
+    }
+)
+WEB_ORDER = ("verified", "inaccessible", "ambiguous", "pending", "skipped", "absent")
+# Observation kinds that the web chapter or the service tables already present from structured
+# data, so the highlights chapter does not repeat them.
+COVERED_ELSEWHERE = frozenset(
+    {
+        "web-found",
+        "web-status",
+        "redirect",
+        "incomplete",
+        "protocol",
+        "form",
+        "header",
+        "robots",
+        "reference",
+        "variant",
+    }
+)
 
 
 def _callout(kind: str, title: str, *paragraphs: str) -> str:
@@ -213,29 +277,70 @@ def _callout(kind: str, title: str, *paragraphs: str) -> str:
     return f"> [!{kind}] {title}\n{lines}"
 
 
+def _bullets(items: Iterable[str]) -> str:
+    return "\n".join(f"- {item}" for item in items)
+
+
+def _import_rows(root: Path, imports: list[dict]) -> tuple[list[dict], bool]:
+    """Stored imports with the result of checking each original against its SHA-256."""
+    rows = []
+    omitted = False
+    for item in imports:
+        try:
+            _, evidence = evidence_state(root, item["id"])
+            integrity = "OK" if evidence["state"] == "verified" else "omitted (not verifiable)"
+            omitted |= evidence["state"] == "omitted"
+        except ImportDataError:
+            integrity = "ERROR"
+        rows.append(
+            {
+                "id": item["id"],
+                "kind": item["kind"],
+                "time": item["imported_at"],
+                "sha256": item["sha256"],
+                "integrity": integrity,
+            }
+        )
+    return rows, omitted
+
+
+def _origin_and_path(url: object) -> tuple[str, str]:
+    shown = safe_url(url)
+    parts = urlsplit(shown)
+    if parts.scheme and parts.netloc:
+        return f"{parts.scheme}://{parts.netloc}", parts.path or "/"
+    return shown, ""
+
+
 def report(
-    root: Path, target: str | None = None, language: str = "es", *, obsidian: bool = False
+    root: Path,
+    target: str | None = None,
+    language: str = "es",
+    *,
+    obsidian: bool = False,
+    evidence_href: str | None = None,
 ) -> str:
+    """Describe the recorded evidence.
+
+    With ``evidence_href`` the report does not repeat the SHA-256 table: references link to that
+    manifest note instead. Without it the document is self-contained.
+    """
     if language not in ("es", "en"):
         raise ImportDataError("Language must be es or en.")
     view = read_view(root, target)
     if target is not None and view.target not in view.known_targets:
         raise ImportDataError("Target not found in workspace.")
     es = language == "es"
-    scope = target if target else root.name
+    addresses = [view.target] if view.target else sorted(view.known_targets)
+    multi = len(addresses) > 1
+    scope = view.target or (addresses[0] if addresses else root.name)
     title = "Informe descriptivo" if es else "Descriptive report"
-    available = frozenset(item["id"] for item in view.imports)
+    listed = view if evidence_href is None or target is None else read_view(root)
+    available = frozenset(item["id"] for item in listed.imports)
+    href = evidence_href or ""
 
     def refs(*ids: int) -> EvidenceRef:
-        return EvidenceRef(ids, available=available)
-
-    addresses = [view.target] if view.target else sorted(view.known_targets)
-    overviews = {address: build(root, address) for address in addresses}
-    facts = {
-        (address, row.protocol, row.number): row
-        for address, overview in overviews.items()
-        for row in overview.ports
-    }
+        return EvidenceRef(ids, available=available, href=href)
 
     def label(spanish: str, english: str) -> str:
         return spanish if es else english
@@ -243,24 +348,71 @@ def report(
     def indicator(value: str, tone: str) -> str:
         return f"{_INDICATORS[tone]} {value}" if obsidian else value
 
-    services = [
-        [
-            address,
-            f"{number}/{protocol}",
-            label("abierto (anterior)", "open (earlier)")
-            if fact.earlier or fact.stale_by
-            else fact.state,
-            identification(fact, language),
-            indicator(service_status(fact, language), service_tone(fact)),
-            source_description(fact, language),
-            refs(*fact.imports),
-        ]
-        for (address, protocol, number), fact in sorted(facts.items())
+    def word(value: object) -> str:
+        return labels.state(value, es)
+
+    def where(address: str) -> str | None:
+        return address if multi else None
+
+    overviews = {address: build(root, address) for address in addresses}
+    facts = {
+        (address, row.protocol, row.number): row
+        for address, overview in overviews.items()
+        for row in overview.ports
+    }
+    shown_facts = {
+        key: fact
+        for key, fact in sorted(facts.items())
         if fact.state == "open" or fact.confirmed or fact.reported or fact.tentative
-    ]
+    }
+
+    # --- ports and services -----------------------------------------------------------------
+    latest_row: dict[tuple, dict] = {}
+    for row in view.data["ports"]:
+        key = (row["target"], row["protocol"], row["number"])
+        if key not in latest_row or row["import_id"] >= latest_row[key]["import_id"]:
+            latest_row[key] = row
+    services = []
+    products = []
+    for key, fact in shown_facts.items():
+        address, protocol, number = key
+        port = f"{number}/{protocol}"
+        source = SOURCES.get(fact.source, (fact.source, fact.source))[0 if es else 1]
+        if fact.source in IMPORTED_SOURCES and key in latest_row:
+            source = service_provenance(latest_row[key], language)
+        services.append(
+            [
+                where(address),
+                port,
+                label("abierto (anterior)", "open (earlier)")
+                if fact.earlier or fact.stale_by
+                else word(fact.state),
+                identification(replace(fact, product=None, version=None), language),
+                indicator(service_status(fact, language), service_tone(fact)),
+                source,
+                refs(*fact.imports),
+            ]
+        )
+        if fact.product or fact.version:
+            declared = (
+                f"{label('producto/versión declarados', 'product/version declared')}: "
+                f"{fact.product_source}"
+                if fact.product_source
+                else source
+            )
+            products.append(
+                [
+                    where(address),
+                    port,
+                    fact.product,
+                    fact.version,
+                    declared,
+                    refs(*(tuple(_reference_ids(fact.product_source or "")) or fact.imports)),
+                ]
+            )
     # Keep raw source claims where they differ from the consolidated observation. Routine
     # closed/filtered records and repeated rows remain available in the original import.
-    ports = []
+    claims = []
     seen = set()
     for row in view.data["ports"]:
         key = (row["target"], row["protocol"], row["number"])
@@ -273,7 +425,8 @@ def report(
         ):
             continue
         claim = (
-            *key,
+            row["target"],
+            f"{row['number']}/{row['protocol']}",
             row["service"],
             row["product"],
             row["version"],
@@ -281,47 +434,264 @@ def report(
         )
         entry = (*claim, row["import_id"])
         if entry not in seen:
-            ports.append([*claim, refs(row["import_id"])])
+            claims.append([where(claim[0]), *claim[1:], refs(row["import_id"])])
             seen.add(entry)
+    tls = [
+        [
+            where(r["target"]),
+            r["port"],
+            r["protocol"],
+            r["cipher"],
+            _short_hash(r["certificate_sha256"]) if evidence_href else r["certificate_sha256"],
+            refs(r["import_id"]),
+        ]
+        for r in view.data["tls"]
+    ]
+    # One row per query: its attributes are listed together instead of one row each.
+    answered: dict[tuple, list[str]] = {}
+    for r in view.data["responses"]:
+        if r["probe"] in {"greeting", "smb2-negotiate"} or r["name"].casefold() in {
+            "authorization",
+            "cookie",
+            "set-cookie",
+            "proxy-authorization",
+            "greeting",
+        }:
+            continue
+        # The import is part of the key: answers of different imports are different records.
+        key = (r["target"], r["port"], r["probe"], r["import_id"])
+        answered.setdefault(key, []).append(f"{r['name']}: {r['value']}")
+    responses = [
+        [where(key[0]), key[1], key[2], "; ".join(values), refs(key[3])]
+        for key, values in answered.items()
+    ]
 
-    # Group only visibly identical rows. Distinct resource states and provenance stay explicit.
+    # --- web enumeration --------------------------------------------------------------------
     resource_states = {
         (origin.origin, item.path): item.state
         for overview in overviews.values()
         for origin in overview.web
         for item in origin.map.resources
     }
-    resources = {}
+    # A group is a set of records with the same visible outcome *and* the same sources. Paths are
+    # kept once per record (a repeated display path is counted, never dropped), so two distinct
+    # records are never presented as one.
+    groups: dict[tuple, list[str]] = {}
     for row in view.data["resources"]:
-        origin = authority(row["url"])
+        origin_name, path = _origin_and_path(row["url"])
+        found = authority(row["url"])
         state = None
-        if origin:
+        if found:
             parts = urlsplit(row["url"])
-            path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
-            state = resource_states.get((origin[0], path))
+            state = resource_states.get(
+                (found[0], (parts.path or "/") + (f"?{parts.query}" if parts.query else ""))
+            )
         key = (
-            safe_url(row["url"]),
+            origin_name,
             row.get("request_method"),
             row["status"],
             row["size"],
             safe_reference_path(row["redirect"]) if row["redirect"] else None,
             state,
+            (row["import_id"],) if type(row["import_id"]) is int else (),
         )
-        resources.setdefault(key, set()).add(row["import_id"])
+        groups.setdefault(key, []).append(path)
+    for overview in overviews.values():
+        for origin in overview.web:
+            for item in origin.map.resources:
+                if item.state not in {"pending", "skipped"}:
+                    continue
+                ids = {
+                    n
+                    for n in (
+                        *item.imports,
+                        *(n for source in item.sources for n in _reference_ids(source)),
+                    )
+                    if type(n) is int
+                }
+                key = (
+                    safe_url(origin.origin),
+                    None,
+                    None,
+                    None,
+                    item.reason or None,
+                    item.state,
+                    tuple(sorted(ids)),
+                )
+                groups.setdefault(key, []).append(safe_reference_path(item.path))
+    origins = {key[0] for key in groups}
+
+    def outcome(key: tuple) -> str:
+        _, method, status, size, redirect, state, _ids = key
+        if state in {"pending", "skipped"}:
+            text = (
+                label("Referenciado, sin consultar", "Referenced, not requested")
+                if state == "pending"
+                else label("Omitido a propósito", "Left alone on purpose")
+            )
+            return text + (f" ({labels.reason(redirect, es)})" if redirect else "")
+        text = (f"{method} " if method else "") + (
+            f"HTTP {status}" if status else label("sin código", "no code")
+        )
+        if size not in (None, ""):
+            text += f" · {size} bytes"
+        return text + (f" → {redirect}" if redirect else "")
+
+    web_rows = [
+        [
+            key[0] if len(origins) > 1 else None,
+            outcome(key),
+            _paths(chunk, es),
+            word(key[5]) if key[5] else None,
+            refs(*key[6]),
+        ]
+        for key, paths in sorted(
+            groups.items(),
+            key=lambda item: (
+                item[0][0],
+                WEB_ORDER.index(item[0][5]) if item[0][5] in WEB_ORDER else len(WEB_ORDER),
+                item[1][0],
+                item[0][6],
+            ),
+        )
+        for chunk in _chunks(_counted(paths))
+    ]
+    declared: dict[tuple[str, str, tuple[int, ...]], list[str]] = {}
+
+    def web_fact(origin: str, kind: str, value: str, ids: Iterable[int] = ()) -> None:
+        # Facts that come from different imports stay in different rows.
+        key = (origin, kind, tuple(sorted({n for n in ids if type(n) is int})))
+        if value not in declared.setdefault(key, []):
+            declared[key].append(value)
+
+    windows_inventory: list[list[object]] = []
+    for address, overview in overviews.items():
+        found = overview.windows
+        if found:
+            windows_inventory.extend(_windows_rows(address, found, es, refs, where))
+        for origin in overview.web:
+            content = origin.content
+            web_origin = safe_url(origin.origin)
+            fact = facts.get((address, "tcp", origin.port))
+            server_in_service = bool(fact and (fact.product_source or "").startswith("HTTP Server"))
+            if origin.title:
+                web_fact(
+                    web_origin,
+                    label("título (declarado)", "title (declared)"),
+                    origin.title,
+                    (origin.title_import,) if origin.title_import else (),
+                )
+            for name, value in origin.robots or ():
+                web_fact(
+                    web_origin,
+                    "robots.txt",
+                    f"{name} {safe_reference_path(value)}",
+                    (origin.robots_import,) if origin.robots_import else (),
+                )
+            for f in content.technologies:
+                if f.name != "Server" or not server_in_service:
+                    web_fact(
+                        web_origin,
+                        label("tecnología", "technology"),
+                        describe_technology(f),
+                        _reference_ids(f.source),
+                    )
+            for f in content.forms:
+                web_fact(
+                    web_origin,
+                    label("formulario (declarado)", "form (declared)"),
+                    f"{safe_reference_path(f.page)} → {f.method} {safe_reference_path(f.action)}"
+                    + (" (" + ", ".join(n for n, _ in f.fields) + ")" if f.fields else ""),
+                    (f.import_id,) if f.import_id else (),
+                )
+            for f in content.parameter_facts:
+                web_fact(
+                    web_origin,
+                    f"{label('parámetro', 'parameter')} ({word(f.state)})",
+                    f"{f.name}: {_reference_source(f.source)}",
+                    _reference_ids(f.source),
+                )
+            for name, flags in content.cookies:
+                web_fact(
+                    web_origin,
+                    label("cookie (nombre y atributos)", "cookie name and attributes"),
+                    f"{name} ({flags})",
+                    (source,) if (source := content.cookie_imports.get(name)) else (),
+                )
+            for page, method, value in content.js_calls:
+                web_fact(
+                    web_origin,
+                    label("llamada JS (declarada)", "JS call (declared)"),
+                    f"{_reference_source(page)}: {method} {safe_reference_path(value)}",
+                    _reference_ids(page),
+                )
+            for page, value in content.dependencies:
+                web_fact(
+                    web_origin,
+                    label("dependencia JS", "JS dependency"),
+                    f"{_reference_source(page)}: {safe_reference_path(value)}",
+                    _reference_ids(page),
+                )
+    web_facts = [
+        [
+            origin if len({k[0] for k in declared}) > 1 else None,
+            kind,
+            ", ".join(chunk),
+            refs(*ids),
+        ]
+        for (origin, kind, ids), values in declared.items()
+        for chunk in _chunks(values)
+    ]
     # Show selected values only. Authentication challenges, cookies and arbitrary headers
     # may contain opaque secrets, which a name-based redactor cannot reliably locate.
-    headers = {}
+    header_paths: dict[tuple, list[str]] = {}
     for row in view.data["headers"]:
-        header = row["name"].casefold()
-        if header in {"content-type", "allow"}:
-            parts = (safe_url(row["url"]), header, row["value"])
-            headers.setdefault(parts, set()).add(row["import_id"])
+        name = row["name"].casefold()
+        if name in {"content-type", "allow"}:
+            origin_name, path = _origin_and_path(row["url"])
+            key = (origin_name, name, row["value"], row["import_id"])
+            header_paths.setdefault(key, []).append(path)
+    header_rows = [
+        [
+            key[0] if len({k[0] for k in header_paths}) > 1 else None,
+            key[1],
+            key[2],
+            _paths(chunk, es),
+            refs(key[3]),
+        ]
+        for key, paths in header_paths.items()
+        for chunk in _chunks(_counted(paths))
+    ]
+
+    # --- highlights and review --------------------------------------------------------------
+    signals = []
+    for address, overview in overviews.items():
+        for item in overview.highlights:
+            if item.in_port_table or item.kind in COVERED_ELSEWHERE:
+                continue
+            title_text = labels.title(item.title, es)
+            if item.kind == "auth":
+                title_text = labels.title(
+                    item.title.split(" asks for authentication:", 1)[0], es
+                ) + label(" (autenticación HTTP)", " (HTTP auth)")
+            signals.append(
+                (
+                    HIGHLIGHT_ORDER.index(item.kind),
+                    address,
+                    [
+                        where(address),
+                        title_text,
+                        labels.context(item.why, es),
+                        refs(*_reference_ids(item.source)),
+                    ],
+                )
+            )
     findings = [
         [
-            r["target"],
+            where(r["target"]),
             r["title"],
             r["category"],
-            r["review_state"],
+            word(r["review_state"]),
             r["id"],
             refs(*_finding_imports(r)),
         ]
@@ -329,32 +699,25 @@ def report(
             view.findings, key=lambda row: (row["target"] or "", row["title"], row["id"])
         )
     ]
-    imports = []
-    omitted_originals = False
-    for item in view.imports:
-        try:
-            _, evidence = evidence_state(root, item["id"])
-            integrity = "OK" if evidence["state"] == "verified" else "omitted (not verifiable)"
-            omitted_originals |= evidence["state"] == "omitted"
-        except ImportDataError:
-            integrity = "ERROR"
-        imports.append(
-            [
-                EvidenceRef((item["id"],), anchor=True),
-                item["kind"],
-                item["imported_at"],
-                item["sha256"],
-                integrity,
-            ]
-        )
 
+    # --- evidence ---------------------------------------------------------------------------
+    imports, omitted_originals = _import_rows(root, view.imports)
+    damaged = sum(item["integrity"] == "ERROR" for item in imports)
+    verified = sum(item["integrity"] == "OK" for item in imports)
+
+    # --- coverage and operations ------------------------------------------------------------
     coverage = []
-    operations = []
-    signals = []
-    failed = False
+    unknowns: list[tuple[str, str]] = []
+    outside: list[tuple[str, str]] = []
+    incomplete = []
+    completed_total = 0
+    completed_names: Counter[str] = Counter()
+    failed = 0  # operations that ended in error
+    unfinished = 0  # operations that did not complete without an error
+    run_failed = False
     for address, overview in overviews.items():
         discovery = overview.run.discovery or {}
-        unknown = list(overview.gaps.unfinished)
+        unknown = [labels.gap(gap, es) for gap in overview.gaps.unfinished]
         if discovery.get("not_examined_ports"):
             unknown.append(
                 label("Intervalos TCP sin examinar", "TCP ranges not examined")
@@ -365,410 +728,421 @@ def report(
                 label("Resultados TCP poco fiables", "Unreliable TCP results")
                 + f" ({discovery['unreliable_ports']})"
             )
+        unknowns.extend((address, text) for text in unknown)
+        outside.extend((address, labels.gap(gap, es)) for gap in overview.gaps.not_requested)
+        verdict = overview.gaps.verdict
         coverage.append(
             [
-                address,
+                where(address),
+                labels.scope(overview.run.scope, es),
                 overview.run.profile
                 or overview.stats.profile
                 or ("Importaciones" if es else "Imports"),
-                indicator(overview.run.outcome, operation_tone(overview.run.outcome))
-                if obsidian and overview.run.outcome
-                else overview.run.outcome,
-                (
-                    indicator(overview.gaps.verdict, "warning")
-                    if overview.gaps.verdict in {"incomplete", "limited"}
-                    else overview.gaps.verdict
-                ),
+                indicator(
+                    labels.operation(overview.run.outcome, es), operation_tone(overview.run.outcome)
+                )
+                if overview.run.outcome
+                else None,
+                indicator(word(verdict), "warning")
+                if verdict in {"incomplete", "limited"}
+                else word(verdict),
                 overview.stats.scanned,
-                ". ".join(unknown) or None,
-                ". ".join(overview.gaps.not_requested) or None,
             ]
         )
         counts, exceptions = operation_summary(overview)
-        failed |= any(operation_tone(status) == "danger" for status, _ in exceptions)
-        failed |= operation_tone(overview.run.outcome or "") == "danger"
-        if counts.get("completed"):
-            completed = Counter(
-                row.step.partition(" ")[0]
-                for row in recorded_steps(overview)
-                if not row.earlier and row.status == "completed"
-            )
-            totals = ", ".join(f"{name} ({count})" for name, count in completed.items())
-            operations.append(
-                [address, indicator(label("Completadas", "Completed"), "success"), totals, None]
-            )
-        operations.extend(
-            [address, indicator(status, operation_tone(status)), ", ".join(labels), reason or None]
-            for (status, reason), labels in exceptions.items()
+        completed_total += counts.get("completed", 0)
+        for (status, _), names in exceptions.items():
+            if operation_tone(status) == "danger":
+                failed += len(names)
+            else:
+                unfinished += len(names)
+        run_failed |= operation_tone(overview.run.outcome or "") == "danger"
+        completed_names.update(
+            row.step.partition(" ")[0]
+            for row in recorded_steps(overview)
+            if not row.earlier and row.status == "completed"
         )
-        for item in overview.highlights:
-            # HTTP answers and structured web/directory fields have their own sections below.
-            if item.in_port_table or item.kind in {
-                "web-found",
-                "web-status",
-                "redirect",
-                "incomplete",
-                "protocol",
-                "form",
-                "header",
-            }:
-                continue
-            title_text = item.title
-            if item.kind == "auth":
-                title_text = item.title.split(" asks for authentication:", 1)[0] + " (HTTP auth)"
-            signals.append(
-                (
-                    HIGHLIGHT_ORDER.index(item.kind),
-                    address,
-                    [
-                        address,
-                        title_text,
-                        item.why,
-                        item.source,
-                        refs(*_reference_ids(item.source)),
-                    ],
-                )
-            )
-    web_intelligence = []
-    windows_inventory = []
-    for address, overview in overviews.items():
-        found = overview.windows
-        if found:
-            windows_inventory.append(
-                [address, "controller", found.controller_status, found.statement, refs()]
-            )
-            windows_inventory.extend(
-                [address, "evidence limit", note, "Nmap report", refs(*_reference_ids(note))]
-                for note in found.evidence_limits
-            )
-            if not found.realms:
-                windows_inventory.append(
-                    [address, "realm", "unknown", "no LDAP realm recorded", refs()]
-                )
-            for field, recorded in (
-                ("domain", found.domains),
-                ("forest", found.forests),
-                ("realm", found.realms),
-                ("computer", found.computers),
-                ("NetBIOS domain or workgroup", found.netbios_domains),
-                ("naming context", found.naming_contexts),
-                ("SMB negotiation", found.smb_facts),
-            ):
-                windows_inventory.extend(
-                    [
-                        address,
-                        field + " (declared)",
-                        fact.value,
-                        fact.source,
-                        refs(*_reference_ids(fact.source)),
-                    ]
-                    for fact in recorded
-                )
-            windows_inventory.extend(
-                [
-                    address,
-                    "difference",
-                    conflict,
-                    "recorded evidence",
-                    refs(*_reference_ids(conflict)),
-                ]
-                for conflict in found.conflicts
-            )
-            windows_inventory.extend(
-                [
-                    address,
-                    "DNS SRV (tentative)",
-                    item.hostname,
-                    describe_ad_service(item),
-                    refs(*_reference_ids(item.source)),
-                ]
-                for item in found.ad_services
-            )
-        for origin in overview.web:
-            content = origin.content
-            web_origin = safe_url(origin.origin)
-            fact = facts.get((address, "tcp", origin.port))
-            server_in_service = bool(fact and (fact.product_source or "").startswith("HTTP Server"))
+        incomplete.extend(
+            [
+                where(address),
+                indicator(labels.operation(status, es), operation_tone(status)),
+                ", ".join(names),
+                labels.reason(reason, es) or None,
+            ]
+            for (status, reason), names in exceptions.items()
+        )
 
-            def web_fact(kind: str, value: str, ids: Iterable[int] = ()) -> list[object]:
-                return [web_origin, kind, value, refs(*ids)]
-
-            if origin.title:
-                ids = (origin.title_import,) if origin.title_import else ()
-                web_intelligence.append(web_fact("title (declared)", origin.title, ids))
-            web_intelligence.extend(
-                web_fact("technology", describe_technology(f), _reference_ids(f.source))
-                for f in content.technologies
-                if f.name != "Server" or not server_in_service
-            )
-            web_intelligence.extend(
-                web_fact(
-                    "form (declared)",
-                    f"{safe_reference_path(f.page)} → {f.method} {safe_reference_path(f.action)}"
-                    + (" (" + ", ".join(n for n, _ in f.fields) + ")" if f.fields else ""),
-                    (f.import_id,) if f.import_id else (),
-                )
-                for f in content.forms
-            )
-            web_intelligence.extend(
-                web_fact(
-                    f"parameter ({f.state})",
-                    f"{f.name}: {_reference_source(f.source)}",
-                    _reference_ids(f.source),
-                )
-                for f in content.parameter_facts
-            )
-            web_intelligence.extend(
-                web_fact(
-                    "cookie name and attributes",
-                    f"{name} ({flags})",
-                    (source,) if (source := content.cookie_imports.get(name)) else (),
-                )
-                for name, flags in content.cookies
-            )
-            web_intelligence.extend(
-                web_fact(
-                    "JS call (declared)",
-                    f"{_reference_source(page)}: {method} {safe_reference_path(value)}",
-                    _reference_ids(page),
-                )
-                for page, method, value in content.js_calls
-            )
-            web_intelligence.extend(
-                web_fact(
-                    "JS dependency",
-                    f"{_reference_source(page)}: {safe_reference_path(value)}",
-                    _reference_ids(page),
-                )
-                for page, value in content.dependencies
-            )
-            web_intelligence.extend(
-                web_fact(
-                    f"resource ({r.state})",
-                    safe_reference_path(r.path),
-                    (*r.imports, *(n for source in r.sources for n in _reference_ids(source))),
-                )
-                for r in origin.map.resources
-                if r.state in {"pending", "skipped"}
-            )
-    sections: list[tuple[str, str]] = []
-
-    def section(
-        heading: str, columns: list[str], rows: list[list[object]], *, callout: str = ""
-    ) -> None:
-        if rows:
-            table = _table(columns, rows)
-            sections.append((heading, f"{callout}\n\n{table}" if callout else table))
-
-    limited = any(overview.gaps.verdict != "no known gaps" for overview in overviews.values())
-    tentative = any(row.tentative for row in facts.values())
+    # --- summary ----------------------------------------------------------------------------
+    open_count = sum(row.state == "open" for row in facts.values())
     confirmed = sum(service_tone(row) == "success" for row in facts.values())
+    tentative = sum(bool(row.tentative) for row in facts.values())
+    limited = any(overview.gaps.verdict != "no known gaps" for overview in overviews.values())
     conflicts = any(
         priority == HIGHLIGHT_ORDER.index("contradiction") for priority, _, _ in signals
     )
-    damaged = sum(item[-1] == "ERROR" for item in imports)
-    coverage_notes = []
-    if limited:
-        coverage_notes.append(
+    verdicts = ", ".join(dict.fromkeys(word(item.gaps.verdict) for item in overviews.values()))
+    introduction = label(
+        "Análisis descriptivo de registros históricos para un laboratorio autorizado. "
+        "No use ZeroScope durante el examen OSCP+. OffSec no ha aprobado el proyecto.",
+        "Descriptive analysis of historical records from an authorized lab. "
+        "Do not use ZeroScope during the OSCP+ exam. OffSec has not approved the project.",
+    )
+    scope_line = label(
+        "**Alcance registrado.** 1 objetivo."
+        if len(addresses) == 1
+        else f"**Alcance registrado.** {len(addresses)} objetivos.",
+        "**Recorded scope.** 1 target."
+        if len(addresses) == 1
+        else f"**Recorded scope.** {len(addresses)} targets.",
+    )
+
+    def n(number: int, es_one: str, es_many: str, en_one: str, en_many: str) -> str:
+        """A count with its noun in the right number: ``1 operación``, ``2 operaciones``."""
+        return f"{number} " + (
+            (es_one if number == 1 else es_many) if es else (en_one if number == 1 else en_many)
+        )
+
+    confirmed_facts = []
+    if confirmed:
+        ports_word = n(open_count, "puerto abierto", "puertos abiertos", "open port", "open ports")
+        confirmed_facts.append(
             label(
-                "Revise las incógnitas y el alcance registrado.",
-                "Check the recorded scope and remaining unknowns.",
+                f"{confirmed} de {ports_word} con protocolo confirmado por la respuesta del "
+                "servidor.",
+                f"{confirmed} of {ports_word} with a protocol confirmed by the server's answer.",
+            )
+        )
+    if verified:
+        word_imports = n(len(imports), "importación", "importaciones", "import", "imports")
+        confirmed_facts.append(
+            label(
+                f"{verified}/{word_imports} verificadas por SHA-256."
+                if len(imports) != 1
+                else f"{verified}/{word_imports} verificada por SHA-256.",
+                f"{verified}/{word_imports} verified by SHA-256.",
+            )
+        )
+    if completed_total:
+        names = ", ".join(f"{name} ({count})" for name, count in completed_names.items())
+        suffix = f": {names}." if names else "."
+        confirmed_facts.append(
+            n(
+                completed_total,
+                "operación completada",
+                "operaciones completadas",
+                "operation completed",
+                "operations completed",
+            )
+            + suffix
+        )
+    open_facts = []
+    if limited:
+        open_facts.append(
+            label(
+                f"Cobertura {verdicts}; el detalle está en «Alcance y cobertura».",
+                f"Coverage {verdicts}; see “Scope and coverage” for the detail.",
             )
         )
     if tentative:
-        coverage_notes.append(
+        open_facts.append(
+            n(
+                tentative,
+                "indicio tentativo que requiere más evidencia.",
+                "indicios tentativos que requieren más evidencia.",
+                "tentative indication that needs more evidence.",
+                "tentative indications that need more evidence.",
+            )
+        )
+    if unfinished:
+        open_facts.append(
+            n(
+                unfinished,
+                "operación sin completar.",
+                "operaciones sin completar.",
+                "operation not completed.",
+                "operations not completed.",
+            )
+        )
+    if view.freshness not in {"Up to date", "No imports"}:
+        open_facts.append(
             label(
-                "Los indicios tentativos requieren más evidencia.",
-                "Tentative results require more evidence.",
+                f"Análisis de observaciones: {labels.state(view.freshness, es)}.",
+                f"Findings analysis: {view.freshness}.",
+            )
+        )
+    problems = []
+    if damaged:
+        problems.append(
+            n(
+                damaged,
+                "importación con error de integridad.",
+                "importaciones con error de integridad.",
+                "import with an integrity error.",
+                "imports with an integrity error.",
+            )
+        )
+    if failed:
+        problems.append(
+            n(
+                failed,
+                "operación fallida.",
+                "operaciones fallidas.",
+                "failed operation.",
+                "failed operations.",
+            )
+        )
+    if run_failed:
+        problems.append(label("La ejecución registrada falló.", "The recorded run failed."))
+    summary_blocks = [
+        (_callout("info", label("Contexto", "Context"), introduction, scope_line))
+        if obsidian
+        else "\n\n".join((introduction, scope_line)),
+    ]
+    for kind, heading, items in (
+        ("success", label("Confirmado", "Confirmed"), confirmed_facts),
+        ("warning", label("Incompleto o tentativo", "Incomplete or tentative"), open_facts),
+        ("danger", label("Errores e incidencias", "Errors and incidents"), problems),
+    ):
+        if items:
+            summary_blocks.append(
+                _callout(kind, heading, _bullets(items))
+                if obsidian
+                else f"**{heading}**\n\n{_bullets(items)}"
+            )
+
+    # --- chapters, in reading order ---------------------------------------------------------
+    chapters: list[tuple[str, str]] = []
+
+    def chapter(heading: str, *blocks: tuple[str | None, str]) -> None:
+        present = [(name, content) for name, content in blocks if content]
+        if not present:
+            return
+        chapters.append(
+            (
+                heading,
+                "\n\n".join(
+                    f"### {name}\n\n{content}" if name else content for name, content in present
+                ),
             )
         )
 
-    section(
-        label("Alcance y objetivo", "Scope and objective"),
-        [label("Objetivo", "Target"), label("Alcance registrado", "Scope recorded")],
-        [[address, overview.run.scope] for address, overview in overviews.items()],
-    )
-    section(
-        label("Ejecución y cobertura", "Execution and coverage"),
-        label(
-            "Objetivo|Perfil|Resultado|Cobertura|TCP examinados|Incógnitas|Fuera de alcance",
-            "Target|Profile|Run outcome|Coverage|TCP examined|Still unknown|Not requested",
-        ).split("|"),
-        coverage,
-        callout=_callout(
-            "warning",
-            label("Cobertura e indicios", "Coverage and indications"),
-            " ".join(coverage_notes),
-        )
-        if obsidian and coverage_notes
-        else "",
-    )
-    section(
-        label("Servicios según todas las evidencias", "Services from all the evidence"),
-        label(
-            "Objetivo|Puerto|Estado|Servicio / producto / versión|Identificación|Fuente|Evidencia",
-            "Target|Port|State|Service / product / version|Identification|Source|Evidence",
-        ).split("|"),
-        services,
-        callout=_callout(
-            "success",
-            label("Protocolos confirmados", "Confirmed protocols"),
-            label(
-                f"Confirmaciones de protocolo registradas: **{confirmed}**. La procedencia de "
-                "productos y versiones se indica en la tabla.",
-                f"Recorded protocol confirmations: **{confirmed}**. See the table for product "
-                "and version provenance.",
-            ),
-        )
-        if obsidian and confirmed
-        else "",
-    )
-    section(
-        label("Otras declaraciones de la fuente", "Additional source claims"),
-        label(
-            "Objetivo|Protocolo|Puerto|Servicio|Producto|Versión|Método|Evidencia",
-            "Target|Protocol|Port|Service|Product|Version|Method|Evidence",
-        ).split("|"),
-        ports,
-    )
-    section(
-        label("Hallazgos e indicios", "Highlights and indications"),
-        label(
-            "Objetivo|Observación|Contexto|Fuente|Evidencia",
-            "Target|Observation|Context|Source|Evidence",
-        ).split("|"),
-        [row for _, _, row in sorted(signals, key=lambda signal: signal[:2])],
-        callout=_callout(
-            "warning",
-            label("Diferencias entre fuentes", "Differences between sources"),
-            label(
-                "Compare las referencias de las observaciones que discrepan.",
-                "Compare the references for observations that disagree.",
-            ),
-        )
-        if obsidian and conflicts
-        else "",
-    )
-    section(
-        label("Recursos web", "Web resources"),
-        label(
-            "URL|Método|Código|Bytes|Redirección|Estado|Evidencia",
-            "URL|Method|Code|Bytes|Redirect|State|Evidence",
-        ).split("|"),
-        [[*key, refs(*sorted(ids))] for key, ids in resources.items()],
-    )
-    section(
-        label("Inteligencia web (evidencia almacenada)", "Web intelligence (stored evidence)"),
-        label("Origen|Tipo|Observación|Evidencia", "Origin|Type|Observation|Evidence").split("|"),
-        web_intelligence,
-    )
-    section(
-        label("Cabeceras HTTP seleccionadas", "Selected HTTP headers"),
-        label("URL|Cabecera|Valor|Evidencia", "URL|Header|Value|Evidence").split("|"),
-        [[*key, refs(*sorted(ids))] for key, ids in headers.items()],
-    )
-    section(
-        label("Inventario Windows y directorio", "Windows and directory inventory"),
-        label("Objetivo|Campo|Valor|Fuente|Evidencia", "Target|Field|Value|Source|Evidence").split(
-            "|"
-        ),
-        windows_inventory,
-    )
-    section(
-        label("TLS (certificado no verificado)", "TLS (certificate trust not verified)"),
-        label(
-            "Objetivo|Puerto|Protocolo|Cifrado|SHA-256 del certificado|Evidencia",
-            "Target|Port|Protocol|Cipher|Certificate SHA-256|Evidence",
-        ).split("|"),
-        [
-            [
-                r["target"],
-                r["port"],
-                r["protocol"],
-                r["cipher"],
-                r["certificate_sha256"],
-                refs(r["import_id"]),
-            ]
-            for r in view.data["tls"]
-        ],
-    )
-    section(
-        label("Respuestas de consultas (sin verificar)", "Service query responses (not verified)"),
-        label(
-            "Objetivo|Puerto|Consulta|Atributo|Valor|Evidencia",
-            "Target|Port|Query|Attribute|Value|Evidence",
-        ).split("|"),
-        [
-            [r["target"], r["port"], r["probe"], r["name"], r["value"], refs(r["import_id"])]
-            for r in view.data["responses"]
-            if r["probe"] not in {"greeting", "smb2-negotiate"}
-            and r["name"].casefold()
-            not in {
-                "authorization",
-                "cookie",
-                "set-cookie",
-                "proxy-authorization",
-                "greeting",
-            }
-        ],
-    )
-    section(
-        label("Observaciones para revisión", "Observations for review"),
-        label(
-            "Objetivo|Título|Categoría|Revisión|ID|Evidencia",
-            "Target|Title|Category|Review|ID|Evidence",
-        ).split("|"),
-        findings,
-    )
-    section(
-        label("Historial y evidencias", "History and evidence"),
-        label("Importación|Tipo|UTC|SHA-256|Integridad", "Import|Type|UTC|SHA-256|Integrity").split(
-            "|"
-        ),
-        [
-            [
-                *item[:-1],
-                indicator(item[-1], {"OK": "success", "ERROR": "danger"}.get(item[-1], "neutral")),
-            ]
-            for item in imports
-        ],
-        callout=_callout(
-            "danger",
-            label("Error de integridad", "Integrity error"),
-            label(
-                f"Importaciones con error: **{damaged}**. Revise sus referencias en el manifiesto.",
-                f"Imports with an error: **{damaged}**. Review their references in the manifest.",
-            ),
-        )
-        if obsidian and damaged
-        else "",
-    )
-    if imports:
-        name, body = sections[-1]
-        body += "\n\n" + label(
-            "Consulte la procedencia con `zeroscope import-info ID` y los argumentos registrados "
-            "con `zeroscope audit`. Recupere un original conservado con "
-            "`zeroscope evidence ID --output ARCHIVO`.",
-            "Inspect provenance with `zeroscope import-info ID` and recorded arguments with "
-            "`zeroscope audit`. Restore a retained original with "
-            "`zeroscope evidence ID --output FILE`.",
-        )
-        if omitted_originals:
-            body += "\n\n" + label(
-                "El original indicado como omitido no se almacenó aquí. Su hash SHA-256 "
-                "no puede verificarse desde este workspace.",
-                "The original marked omitted was not stored here. Its SHA-256 hash is not "
-                "verifiable from this workspace.",
+    def coverage_notes() -> str:
+        """What the run left unknown and what it was not asked to examine, as one callout."""
+
+        def items(rows: list[tuple[str, str]]) -> str:
+            return _bullets(
+                f"{_presentation_md(a)}: {_presentation_md(t)}"
+                if multi
+                else _presentation_md(t[:1].upper() + t[1:])
+                for a, t in rows
             )
-        sections[-1] = (name, body)
-    section(
-        label("Operaciones registradas", "Recorded operations"),
-        label(
-            "Objetivo|Estado|Operaciones o pasos|Motivo",
-            "Target|Status|Operations / steps|Reason",
-        ).split("|"),
-        operations,
-        callout=_callout(
+
+        parts = []
+        if unknowns:
+            parts.append(f"**{label('Sin determinar', 'Still unknown')}**\n{items(unknowns)}")
+        if outside:
+            parts.append(
+                f"**{label('Fuera de lo solicitado', 'Not requested')}**\n{items(outside)}"
+            )
+        if not parts:
+            return ""
+        if not obsidian:
+            return "\n\n".join(parts)
+        heading = (
+            label("Cobertura incompleta", "Incomplete coverage")
+            if unknowns
+            else label("Cobertura limitada", "Limited coverage")
+        )
+        return _callout("warning", heading, *parts)
+
+    chapter(
+        label("Alcance y cobertura", "Scope and coverage"),
+        (
+            None,
+            _table(
+                label(
+                    "Objetivo|Alcance registrado|Perfil|Ejecución|Cobertura|TCP examinados",
+                    "Target|Recorded scope|Profile|Run|Coverage|TCP examined",
+                ).split("|"),
+                coverage,
+            ),
+        ),
+        (None, coverage_notes()),
+    )
+    tentative_ports = [
+        f"{number}/{protocol}"
+        for (_, protocol, number), fact in shown_facts.items()
+        if fact.tentative
+    ]
+    tentative_note = ""
+    if tentative_ports:
+        text = label(
+            "Los indicios tentativos requieren más evidencia: ",
+            "Tentative indications need more evidence: ",
+        ) + ", ".join(tentative_ports)
+        tentative_note = (
+            _callout("warning", label("Indicios tentativos", "Tentative indications"), text)
+            if obsidian
+            else text
+        )
+    chapter(
+        label("Puertos y servicios", "Ports and services"),
+        (
+            None,
+            _table(
+                label(
+                    "Objetivo|Puerto|Estado|Servicio|Identificación|Fuente|Evidencia",
+                    "Target|Port|State|Service|Identification|Source|Evidence",
+                ).split("|"),
+                services,
+            ),
+        ),
+        (None, tentative_note),
+        (
+            label("TLS (certificado no verificado)", "TLS (certificate trust not verified)"),
+            _table(
+                label(
+                    "Objetivo|Puerto|Protocolo|Cifrado|SHA-256 del certificado|Evidencia",
+                    "Target|Port|Protocol|Cipher|Certificate SHA-256|Evidence",
+                ).split("|"),
+                tls,
+            ),
+        ),
+        (
+            label(
+                "Respuestas de consultas (sin verificar)", "Service query responses (not verified)"
+            ),
+            _table(
+                label(
+                    "Objetivo|Puerto|Consulta|Atributos|Evidencia",
+                    "Target|Port|Query|Attributes|Evidence",
+                ).split("|"),
+                responses,
+            ),
+        ),
+    )
+    chapter(
+        label("Productos y versiones", "Products and versions"),
+        (
+            None,
+            _table(
+                label(
+                    "Objetivo|Puerto|Producto|Versión|Procedencia|Evidencia",
+                    "Target|Port|Product|Version|Provenance|Evidence",
+                ).split("|"),
+                products,
+            ),
+        ),
+        (
+            label("Otras declaraciones de la fuente", "Additional source claims"),
+            _table(
+                label(
+                    "Objetivo|Puerto|Servicio|Producto|Versión|Procedencia|Evidencia",
+                    "Target|Port|Service|Product|Version|Provenance|Evidence",
+                ).split("|"),
+                claims,
+            ),
+        ),
+    )
+    difference = ""
+    if conflicts:
+        text = label(
+            "Compare las referencias de las observaciones que discrepan.",
+            "Compare the references for observations that disagree.",
+        )
+        difference = (
+            _callout(
+                "warning", label("Diferencias entre fuentes", "Differences between sources"), text
+            )
+            if obsidian
+            else text
+        )
+    chapter(
+        label("Hallazgos importantes", "Key findings"),
+        (None, difference),
+        (
+            None,
+            _table(
+                label(
+                    "Objetivo|Observación|Contexto|Evidencia",
+                    "Target|Observation|Context|Evidence",
+                ).split("|"),
+                [row for _, _, row in sorted(signals, key=lambda signal: signal[:2])],
+            ),
+        ),
+        (
+            label("Observaciones para revisión", "Observations for review"),
+            _table(
+                label(
+                    "Objetivo|Título|Categoría|Revisión|ID|Evidencia",
+                    "Target|Title|Category|Review|ID|Evidence",
+                ).split("|"),
+                findings,
+            ),
+        ),
+        (
+            label("Inventario Windows y directorio", "Windows and directory inventory"),
+            _table(
+                label(
+                    "Objetivo|Campo|Valor|Fuente|Evidencia",
+                    "Target|Field|Value|Source|Evidence",
+                ).split("|"),
+                windows_inventory,
+            ),
+        ),
+    )
+    chapter(
+        label("Enumeración web", "Web enumeration"),
+        (
+            label("Recursos agrupados por respuesta", "Resources grouped by answer"),
+            _table(
+                label(
+                    "Origen|Resultado|Rutas|Estado|Evidencia",
+                    "Origin|Result|Paths|State|Evidence",
+                ).split("|"),
+                web_rows,
+            ),
+        ),
+        (
+            label("Información declarada por el sitio", "Information the site declares"),
+            _table(
+                label(
+                    "Origen|Tipo|Observación|Evidencia", "Origin|Type|Observation|Evidence"
+                ).split("|"),
+                web_facts,
+            ),
+        ),
+        (
+            label("Cabeceras HTTP seleccionadas", "Selected HTTP headers"),
+            _table(
+                label(
+                    "Origen|Cabecera|Valor|Rutas|Evidencia",
+                    "Origin|Header|Value|Paths|Evidence",
+                ).split("|"),
+                header_rows,
+            ),
+        ),
+    )
+    chapter(
+        label("Evidencias y referencias", "Evidence and references"),
+        (
+            None,
+            _evidence_block(
+                imports,
+                evidence_href,
+                obsidian,
+                es,
+                refs,
+                indicator,
+                word,
+                damaged,
+                omitted_originals,
+            ),
+        ),
+    )
+    operations_note = ""
+    if (failed or run_failed) and obsidian:
+        operations_note = _callout(
             "danger",
             label("Operaciones con errores", "Operations with errors"),
             label(
@@ -776,56 +1150,20 @@ def report(
                 "See the recorded states and reasons.",
             ),
         )
-        if obsidian and failed
-        else "",
-    )
-
-    introduction = label(
-        "Análisis descriptivo de registros históricos para un laboratorio autorizado. "
-        "No use ZeroScope durante el examen OSCP+. OffSec no ha aprobado el proyecto.",
-        "Descriptive analysis of historical records from an authorized lab. "
-        "Do not use ZeroScope during the OSCP+ exam. OffSec has not approved the project.",
-    )
-    executive = [
-        label("Resumen ejecutivo", "Executive summary"),
-        introduction,
-        label(
-            "**Alcance registrado.** 1 objetivo."
-            if len(addresses) == 1
-            else f"**Alcance registrado.** {len(addresses)} objetivos.",
-            "**Recorded scope.** 1 target."
-            if len(addresses) == 1
-            else f"**Recorded scope.** {len(addresses)} targets.",
+    chapter(
+        label("Operaciones incompletas", "Incomplete operations"),
+        (None, operations_note),
+        (
+            None,
+            _table(
+                label(
+                    "Objetivo|Estado|Operaciones o pasos|Motivo",
+                    "Target|Status|Operations / steps|Reason",
+                ).split("|"),
+                incomplete,
+            ),
         ),
-        label(
-            f"**Análisis del workspace.** {_presentation_md(view.freshness)}.",
-            f"**Workspace analysis.** {_presentation_md(view.freshness)}.",
-        ),
-    ]
-    if coverage:
-        verdicts = ", ".join(dict.fromkeys(item.gaps.verdict for item in overviews.values()))
-        executive.append(
-            label("**Cobertura registrada.** ", "**Recorded coverage.** ")
-            + _presentation_md(verdicts)
-        )
-    open_count = sum(row.state == "open" for row in facts.values())
-    if open_count:
-        executive.append(
-            label(
-                f"**Puertos con registro de apertura.** {open_count}.",
-                f"**Ports recorded as open.** {open_count}.",
-            )
-        )
-    if imports:
-        verified = sum(item[-1] == "OK" for item in imports)
-        executive.append(
-            label(
-                f"**Evidencias.** {verified}/{len(imports)} importaciones verificadas por SHA-256."
-                + (f" Fallos de integridad: {damaged}." if damaged else ""),
-                f"**Evidence.** {verified}/{len(imports)} imports verified by SHA-256."
-                + (f" Integrity failures: {damaged}." if damaged else ""),
-            )
-        )
+    )
     limits = label(
         "Los datos ausentes y las operaciones no ejecutadas dejan incógnitas sobre el objetivo. "
         "Las respuestas acreditan el protocolo observado. Los productos y versiones declarados "
@@ -841,13 +1179,8 @@ def report(
         "The audit trail may lack original output.",
     )
     sections = [
-        (
-            executive[0],
-            _callout("info", label("Estado general", "At a glance"), *executive[1:])
-            if obsidian
-            else "\n\n".join(executive[1:]),
-        ),
-        *sections,
+        (label("Resumen ejecutivo", "Executive summary"), "\n\n".join(summary_blocks)),
+        *chapters,
         (
             label("Limitaciones", "Limitations"),
             _callout("note", label("Lectura del informe", "Reading this report"), limits)
@@ -857,6 +1190,214 @@ def report(
     ]
     body = "\n\n".join(f"## {heading}\n\n{content}" for heading, content in sections)
     return f"# {title}: {_presentation_md(scope)}\n\n{body}\n"
+
+
+def _short_hash(value: object) -> str:
+    text = str(value or "")
+    return f"{text[:12]}…{text[-6:]}" if len(text) > 24 else text
+
+
+ROW_ITEMS = 8
+
+
+def _counted(paths: list[str]) -> list[str]:
+    """Each path once, with ``×N`` when several records show the same path.
+
+    Queries and fragments are never shown, so ``/a?x=1`` and ``/a?x=2`` both display as ``/a``;
+    the count keeps them from looking like one record.
+    """
+    seen: dict[str, int] = {}
+    for path in paths:
+        seen[path] = seen.get(path, 0) + 1
+    return [f"{path} ×{count}" if count > 1 else path for path, count in seen.items()]
+
+
+def _chunks(items: list[str]) -> list[list[str]]:
+    """Rows of at most ROW_ITEMS values: a long group becomes several rows, none is dropped."""
+    return [items[i : i + ROW_ITEMS] for i in range(0, len(items), ROW_ITEMS)] or [[]]
+
+
+def _paths(paths: list[str], es: bool) -> str:
+    """The paths of one row, with how many there are when it is more than one."""
+    shown = ", ".join(paths)
+    if len(paths) > 1:
+        return f"{len(paths)} {'rutas' if es else 'paths'}: {shown}"
+    return shown
+
+
+def _windows_rows(address, found, es, refs, where) -> list[list[object]]:
+    def label(spanish: str, english: str) -> str:
+        return spanish if es else english
+
+    rows: list[list[object]] = []
+    if found.controller_status != "unknown":
+        rows.append(
+            [
+                where(address),
+                label("controlador", "controller"),
+                labels.state(found.controller_status, es),
+                found.statement,
+                refs(),
+            ]
+        )
+    rows.extend(
+        [
+            where(address),
+            label("límite de la evidencia", "evidence limit"),
+            note,
+            "Nmap",
+            refs(*_reference_ids(note)),
+        ]
+        for note in found.evidence_limits
+    )
+    if not found.realms:
+        rows.append(
+            [
+                where(address),
+                "realm",
+                labels.state("unknown", es),
+                label("sin realm LDAP registrado", "no LDAP realm recorded"),
+                refs(),
+            ]
+        )
+    declared = label(" (declarado)", " (declared)")
+    for field, recorded in (
+        (label("dominio", "domain"), found.domains),
+        (label("bosque", "forest"), found.forests),
+        ("realm", found.realms),
+        (label("equipo", "computer"), found.computers),
+        (
+            label("dominio NetBIOS o grupo de trabajo", "NetBIOS domain or workgroup"),
+            found.netbios_domains,
+        ),
+        (label("contexto de nomenclatura", "naming context"), found.naming_contexts),
+        (label("negociación SMB", "SMB negotiation"), found.smb_facts),
+    ):
+        rows.extend(
+            [
+                where(address),
+                field + declared,
+                fact.value,
+                fact.source,
+                refs(*_reference_ids(fact.source)),
+            ]
+            for fact in recorded
+        )
+    rows.extend(
+        [
+            where(address),
+            label("diferencia", "difference"),
+            conflict,
+            label("evidencia registrada", "recorded evidence"),
+            refs(*_reference_ids(conflict)),
+        ]
+        for conflict in found.conflicts
+    )
+    rows.extend(
+        [
+            where(address),
+            label("DNS SRV (tentativo)", "DNS SRV (tentative)"),
+            item.hostname,
+            describe_ad_service(item),
+            refs(*_reference_ids(item.source)),
+        ]
+        for item in found.ad_services
+    )
+    return rows
+
+
+def _evidence_block(imports, href, obsidian, es, refs, indicator, word, damaged, omitted) -> str:
+    """Evidence chapter: the full hash table when self-contained, a grouped summary otherwise."""
+
+    def label(spanish: str, english: str) -> str:
+        return spanish if es else english
+
+    if not imports:
+        return ""
+    commands = label(
+        "Consulte la procedencia con `zeroscope import-info ID` y los argumentos registrados "
+        "con `zeroscope audit`. Recupere un original conservado con "
+        "`zeroscope evidence ID --output ARCHIVO`.",
+        "Inspect provenance with `zeroscope import-info ID` and recorded arguments with "
+        "`zeroscope audit`. Restore a retained original with "
+        "`zeroscope evidence ID --output FILE`.",
+    )
+    tone = {"OK": "success", "ERROR": "danger"}
+    parts = []
+    if href is None:
+        parts.append(
+            _table(
+                label(
+                    "Importación|Tipo|UTC|SHA-256|Integridad",
+                    "Import|Type|UTC|SHA-256|Integrity",
+                ).split("|"),
+                [
+                    [
+                        EvidenceRef((item["id"],), anchor=True),
+                        item["kind"],
+                        item["time"],
+                        item["sha256"],
+                        indicator(word(item["integrity"]), tone.get(item["integrity"], "neutral")),
+                    ]
+                    for item in imports
+                ],
+            )
+        )
+        parts.append(commands)
+    else:
+        grouped: dict[tuple[str, str], list[int]] = {}
+        for item in imports:
+            grouped.setdefault((item["kind"], item["integrity"]), []).append(item["id"])
+        parts.append(
+            _table(
+                label("Tipo|Importaciones|Integridad", "Type|Imports|Integrity").split("|"),
+                [
+                    [
+                        kind,
+                        EvidenceRef(ids, available=frozenset(ids), href=href),
+                        indicator(word(integrity), tone.get(integrity, "neutral")),
+                    ]
+                    for (kind, integrity), ids in grouped.items()
+                ],
+            )
+        )
+        pointer = label(
+            f"Los hashes SHA-256 completos, las fechas y cada referencia están en el "
+            f"[manifiesto de evidencias]({href}).",
+            f"The full SHA-256 hashes, dates and every reference are in the "
+            f"[evidence manifest]({href}).",
+        )
+        parts.append(
+            _callout("info", label("Referencias", "References"), pointer, commands)
+            if obsidian
+            else f"{pointer}\n\n{commands}"
+        )
+    if damaged and obsidian:
+        parts.append(
+            _callout(
+                "danger",
+                label("Error de integridad", "Integrity error"),
+                label(
+                    f"Importaciones con error: **{damaged}**. "
+                    "Revise sus referencias en el manifiesto.",
+                    f"Imports with an error: **{damaged}**. "
+                    "Review their references in the manifest.",
+                ),
+            )
+        )
+    if omitted:
+        note = label(
+            "El original indicado como omitido no se almacenó aquí. Su hash SHA-256 "
+            "no puede verificarse desde este workspace.",
+            "The original marked omitted was not stored here. Its SHA-256 hash is not "
+            "verifiable from this workspace.",
+        )
+        parts.append(
+            _callout("warning", label("Original omitido", "Original omitted"), note)
+            if obsidian
+            else note
+        )
+    return "\n\n".join(part for part in parts if part)
 
 
 def write_managed(path: Path, content: str) -> None:
@@ -887,7 +1428,22 @@ def write_managed(path: Path, content: str) -> None:
         raise ImportDataError(f"Cannot write report: {exc}") from exc
 
 
-def export_obsidian(root: Path, vault: Path, target: str | None, language: str) -> Path:
+def export_obsidian(
+    root: Path,
+    vault: Path,
+    target: str | None,
+    language: str,
+    *,
+    migrate_legacy: bool = False,
+) -> Path:
+    """Write the notes of one workspace into its own folder of the vault.
+
+    The folder is named after the workspace's only target (``192.0.2.10``, ``192.0.2.10 (2)`` for
+    another distinct workspace with the same name) or ``multi-target`` when it has several.
+    Exporting the same workspace again updates its own folder. A folder created by an older
+    version, named after the internal identifier, keeps being used unless ``migrate_legacy``
+    renames it, which can be undone by renaming it back.
+    """
     try:
         reject_symlinks(vault.expanduser().absolute())
     except OSError as exc:
@@ -895,36 +1451,59 @@ def export_obsidian(root: Path, vault: Path, target: str | None, language: str) 
     vault = vault.expanduser().resolve(strict=True)
     if not vault.is_dir():
         raise ImportDataError("Vault must be an existing directory.")
-    identity = hashlib.sha256(str(root).encode()).hexdigest()[:12]
-    base = vault / "ZeroScope" / "Workspaces" / identity
     view = read_view(root)
     if target is not None and read_view(root, target).target not in view.known_targets:
         raise ImportDataError("Target not found in workspace.")
+    es = language == "es"
+
+    def label(spanish: str, english: str) -> str:
+        return spanish if es else english
 
     def filename(value: str) -> str:
         return hashlib.sha256(value.encode("utf-8")).hexdigest() + ".md"
 
+    identity = workspace_identity(root)
     targets = sorted(view.known_targets)
     findings = sorted(view.findings, key=lambda row: row["id"])
     available = {row["id"] for row in view.imports}
-    documents = {}
-    overview = report(root, language=language, obsidian=True)
-    if targets:
-        overview += "\n## Targets\n\n" + "".join(
+    manifest_link = "Evidence/manifest.md"
+    # Paths are relative to the workspace folder, which is only chosen once everything renders.
+    documents: dict[Path, str] = {}
+    overview = report(root, language=language, obsidian=True, evidence_href=manifest_link)
+    if len(targets) > 1:
+        overview += f"\n## {label('Objetivos', 'Targets')}\n\n" + "".join(
             f"- [{_presentation_md(item)}](Targets/{filename(item)})\n" for item in targets
         )
-    overview += "\n[Evidence](Evidence/manifest.md)\n"
-    documents[base / "Overview.md"] = overview
+    overview += f"\n[{label('Evidencias', 'Evidence')}]({manifest_link})\n"
+    documents[Path("Overview.md")] = overview
     for item in targets:
         scoped = read_view(root, item)
         links = "".join(
             f"- [{_presentation_md(row['title'])}](../Findings/{filename(row['id'])})\n"
             for row in sorted(scoped.findings, key=lambda row: row["id"])
         )
-        documents[base / "Targets" / filename(item)] = (
-            report(root, item, language, obsidian=True) + "\n[Overview](../Overview.md) · "
-            "[Evidence](../Evidence/manifest.md)\n"
-            + ("\n## Observations\n\n" + links if links else "")
+        navigation = (
+            f"[{label('Resumen', 'Overview')}](../Overview.md) · "
+            f"[{label('Evidencias', 'Evidence')}](../{manifest_link})\n"
+        )
+        if len(targets) == 1:
+            # The overview already describes the only target; this note would repeat it.
+            text = (
+                f"# {_presentation_md(item)}\n\n"
+                + label(
+                    "Todo el contenido de este objetivo está en el resumen del workspace.",
+                    "Everything recorded for this target is in the workspace overview.",
+                )
+                + "\n\n"
+                + navigation
+            )
+        else:
+            text = (
+                report(root, item, language, obsidian=True, evidence_href=f"../{manifest_link}")
+                + f"\n{navigation}"
+            )
+        documents[Path("Targets") / filename(item)] = text + (
+            f"\n## {label('Observaciones', 'Observations')}\n\n{links}" if links else ""
         )
     for row in findings:
         try:
@@ -933,61 +1512,120 @@ def export_obsidian(root: Path, vault: Path, target: str | None, language: str) 
         except (ValueError, TypeError, IndexError, json.JSONDecodeError) as exc:
             raise ImportDataError("Invalid finding sources.") from exc
         text = f"# {_presentation_md(row['title'])}\n\nID: {_presentation_md(row['id'])}\n\n"
-        text += f"{_presentation_md(row['description'])}\n\n[Evidence](../Evidence/manifest.md)"
+        kind = label("Importación", "Import")
+        text += (
+            f"{_presentation_md(row['description'])}\n\n"
+            f"[{label('Evidencias', 'Evidence')}](../{manifest_link})"
+        )
         if ids:
             text += (
                 "\n\n"
                 + ", ".join(
-                    f"[Import #{number}](../Evidence/manifest.md#evidence-{number})"
+                    f"[{kind} #{number}](../{manifest_link}#evidence-{number})"
                     if number in available
-                    else f"Import #{number}"
+                    else f"{kind} #{number}"
                     for number in ids
                 )
                 + "\n"
             )
         if row["target"] and row["target"].casefold() in view.known_targets:
-            text += f"\n[Target](../Targets/{filename(row['target'].casefold())})\n"
-        documents[base / "Findings" / filename(row["id"])] = text
-    evidence = "# Evidence\n\n[Overview](../Overview.md)\n\n"
-    if view.imports:
+            owner = filename(row["target"].casefold())
+            text += f"\n[{label('Objetivo', 'Target')}](../Targets/{owner})\n"
+        documents[Path("Findings") / filename(row["id"])] = text
+    imports, omitted = _import_rows(root, view.imports)
+    tone = {"OK": "🟢", "ERROR": "🔴"}
+    evidence = (
+        f"# {label('Evidencias', 'Evidence')}\n\n"
+        f"[{label('Resumen', 'Overview')}](../Overview.md)\n\n"
+        f"{label('Identificador interno del workspace', 'Internal workspace identifier')}: "
+        f"`{identity}`\n\n"
+    )
+    if imports:
         evidence += _table(
-            ["Import", "Type", "UTC", "SHA-256"],
+            label(
+                "Importación|Tipo|UTC|SHA-256|Integridad", "Import|Type|UTC|SHA-256|Integrity"
+            ).split("|"),
             [
-                [EvidenceRef((r["id"],), anchor=True), r["kind"], r["imported_at"], r["sha256"]]
-                for r in view.imports
+                [
+                    EvidenceRef((item["id"],), anchor=True),
+                    item["kind"],
+                    item["time"],
+                    item["sha256"],
+                    f"{tone.get(item['integrity'], '⚪')} {labels.state(item['integrity'], es)}",
+                ]
+                for item in imports
             ],
         )
+        certificates = _table(
+            label(
+                "Objetivo|Puerto|SHA-256 del certificado|Evidencia",
+                "Target|Port|Certificate SHA-256|Evidence",
+            ).split("|"),
+            [
+                [
+                    row["target"] if len(targets) > 1 else None,
+                    row["port"],
+                    row["certificate_sha256"],
+                    EvidenceRef((row["import_id"],), available=frozenset(available)),
+                ]
+                for row in view.data["tls"]
+            ],
+        )
+        if certificates:
+            evidence += f"\n\n## {label('Certificados TLS', 'TLS certificates')}\n\n{certificates}"
+        evidence += "\n\n" + label(
+            "Consulte la procedencia con `zeroscope import-info ID` y recupere un original "
+            "conservado con `zeroscope evidence ID --output ARCHIVO`.",
+            "Inspect provenance with `zeroscope import-info ID` and restore a retained original "
+            "with `zeroscope evidence ID --output FILE`.",
+        )
+        if omitted:
+            evidence += "\n\n" + label(
+                "Un original omitido no se almacenó en este workspace; su SHA-256 no puede "
+                "verificarse desde aquí.",
+                "An omitted original was not stored in this workspace; its SHA-256 cannot be "
+                "verified from here.",
+            )
     if findings:
-        evidence += "\n\n## Observations\n\n" + "".join(
+        evidence += f"\n\n## {label('Observaciones', 'Observations')}\n\n" + "".join(
             f"- [{_presentation_md(row['title'])}](../Findings/{filename(row['id'])})\n"
             for row in findings
         )
     if targets:
-        evidence += "\n## Targets\n\n" + "".join(
+        evidence += f"\n\n## {label('Objetivos', 'Targets')}\n\n" + "".join(
             f"- [{_presentation_md(item)}](../Targets/{filename(item)})\n" for item in targets
         )
-    evidence += "\n\nOriginal evidence remains in the workspace database.\n"
-    documents[base / "Evidence" / "manifest.md"] = evidence
-    # Preflight all destinations before touching any existing note.
-    for path in documents:
-        try:
-            reject_symlinks(path)
-        except OSError as exc:
-            raise ImportDataError(f"Unsafe export path: {exc}") from exc
-        if not path.resolve().is_relative_to(vault) or path.is_symlink():
-            raise ImportDataError("Export path leaves the vault or is a symbolic link.")
-        if path.exists():
-            existing = path.read_text(encoding="utf-8")
-            if (
-                existing.count(BEGIN) != 1
-                or existing.count(END) != 1
-                or existing.index(BEGIN) > existing.index(END)
-            ):
-                raise ImportDataError(f"Refusing to overwrite an unmanaged file: {path}")
-    for path, content in documents.items():
-        write_managed(path, content)
+    evidence += "\n\n" + label(
+        "Las evidencias originales permanecen en la base de datos del workspace.",
+        "Original evidence remains in the workspace database.",
+    )
+    documents[Path("Evidence") / "manifest.md"] = evidence + "\n"
+    workspaces = vault / "ZeroScope" / "Workspaces"
+    # One export at a time per vault: choosing the folder, checking it and writing are one step.
+    with exclusive(workspaces):
+        label = primary_target(view.known_targets)
+        base = claim(workspaces, identity, label, migrate_legacy=migrate_legacy)
+        placed = {base / relative: content for relative, content in documents.items()}
+        # Preflight all destinations before touching any existing note.
+        for path in placed:
+            try:
+                reject_symlinks(path)
+            except OSError as exc:
+                raise ImportDataError(f"Unsafe export path: {exc}") from exc
+            if not path.resolve().is_relative_to(vault) or path.is_symlink():
+                raise ImportDataError("Export path leaves the vault or is a symbolic link.")
+            if path.exists():
+                existing = path.read_text(encoding="utf-8")
+                if (
+                    existing.count(BEGIN) != 1
+                    or existing.count(END) != 1
+                    or existing.index(BEGIN) > existing.index(END)
+                ):
+                    raise ImportDataError(f"Refusing to overwrite an unmanaged file: {path}")
+        for path, content in placed.items():
+            write_managed(path, content)
     return base / (
-        "Targets" / Path(filename(read_view(root, target).target))
+        Path("Targets") / filename(read_view(root, target).target)
         if target
         else Path("Overview.md")
     )

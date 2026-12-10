@@ -10,6 +10,7 @@ from typer.testing import CliRunner
 from zeroscope.cli.main import app
 from zeroscope.core.observations import ImportDataError
 from zeroscope.core.workspace import init_workspace
+from zeroscope.parsers import gobuster
 from zeroscope.reporting.audit import read_events, record_event
 from zeroscope.reporting.reports import BEGIN, END, export_obsidian, md, report, write_managed
 from zeroscope.storage.database import DATABASE
@@ -21,8 +22,8 @@ def test_report_legacy_import_and_integrity(tmp_path):
     result = CliRunner().invoke(app, ["import", "nmap", str(source), "-w", str(root)])
     assert result.exit_code == 0, result.output
     output = report(root)
-    assert "Historial y evidencias" in output
-    assert "| OK |" in output
+    assert "Evidencias y referencias" in output
+    assert "| verificada |" in output
     assert "históricos" in output
     with sqlite3.connect(root / ".zeroscope" / "zeroscope.sqlite3") as connection:
         connection.execute("UPDATE imports SET original = ?", (b"altered",))
@@ -38,11 +39,16 @@ def test_report_starts_with_incidents_and_links_evidence_without_rewriting_it(tm
         document = report(root, synthetic.TARGET, language="en")
         assert tuple(connection.iterdump()) == before
     assert read_events(root) == events
-    assert re.findall(r"^## (.+)$", document, re.M)[:4] == [
+    assert re.findall(r"^## (.+)$", document, re.M) == [
         "Executive summary",
-        "Scope and objective",
-        "Execution and coverage",
-        "Services from all the evidence",
+        "Scope and coverage",
+        "Ports and services",
+        "Products and versions",
+        "Key findings",
+        "Web enumeration",
+        "Evidence and references",
+        "Incomplete operations",
+        "Limitations",
     ]
     assert "HTTP Server \\#7" in document and "product/version declared" in document
     assert "3 failed requests" in document and "coverage" in document
@@ -93,23 +99,33 @@ def test_obsidian_uses_semantic_callouts_and_preserves_ordinary_markdown(tmp_pat
     vault = tmp_path / "vault"
     vault.mkdir()
     overview = export_obsidian(root, vault, None, "en")
+    assert overview.parent.name == synthetic.TARGET
     decorated = overview.read_text(encoding="utf-8")
-    assert "> [!info] At a glance" in decorated
-    assert "> [!success] Confirmed protocols" in decorated
-    assert "> [!warning] Coverage and indications" in decorated
+    assert "> [!info] Context" in decorated
+    assert "> [!success] Confirmed" in decorated
+    assert "> [!warning] Incomplete or tentative" in decorated
+    assert "> [!warning] Incomplete coverage" in decorated
+    assert "> [!info] References" in decorated
     assert "> [!note] Reading this report" in decorated
     assert "> [!danger]" not in decorated
-    assert "| 🟢 Protocol confirmed | banner" in decorated
-    assert "| ⚪ Port label |" in decorated
-    assert "| 🟢 OK |" in decorated
-    assert "[#2](#evidence-2)" in decorated and "11/11 imports verified by SHA-256" in decorated
+    assert "| 🟢 Protocol confirmed |" in decorated and "| ⚪ Port label |" in decorated
     assert "\x1b" not in decorated and "<style" not in decorated
 
+    # Hashes and per-import rows live in the manifest; the body links to them.
+    manifest = (overview.parent / "Evidence" / "manifest.md").read_text(encoding="utf-8")
+    hashes = re.findall(r"\b[0-9a-f]{64}\b", decorated)
+    assert not hashes and len(re.findall(r"\b[0-9a-f]{64}\b", manifest)) >= 11
+    assert "[#2](Evidence/manifest.md#evidence-2)" in decorated
+    assert '<a id="evidence-2"></a>#2' in manifest
+    assert "11/11 imports verified by SHA-256" in decorated
+
     plain = report(root, language="en")
-    assert "[!" not in plain and "| Protocol confirmed | banner" in plain and "| OK |" in plain
+    assert "[!" not in plain and "| Protocol confirmed |" in plain and "| OK |" in plain
+    assert re.findall(r"\b[0-9a-f]{64}\b", plain)
     with closing(sqlite3.connect(root / DATABASE)) as connection, connection:
         connection.execute("UPDATE imports SET original = ? WHERE id = 4", (b"altered",))
-    changed = report(root, language="en", obsidian=True)
+    changed = report(root, language="en", obsidian=True, evidence_href="Evidence/manifest.md")
+    assert "> [!danger] Errors and incidents" in changed
     assert "> [!danger] Integrity error" in changed and "| 🔴 ERROR |" in changed
 
     record_event(
@@ -159,3 +175,192 @@ def test_cli_report_export(tmp_path):
     result = CliRunner().invoke(app, ["report", "export", "--output", str(output), "-w", str(root)])
     assert result.exit_code == 0, result.output
     assert "Informe descriptivo" in output.read_text(encoding="utf-8")
+
+
+def table_cells(document: str) -> list[list[list[str]]]:
+    """Every table of a Markdown document as rows of cells, without the header separator."""
+    tables, current = [], []
+    for line in document.splitlines() + [""]:
+        if line.startswith("|"):
+            cells = [cell.strip() for cell in line.strip().strip("|").split(" | ")]
+            if not all(set(cell) <= {"-", " "} for cell in cells):
+                current.append(cells)
+        elif current:
+            tables.append(current)
+            current = []
+    return tables
+
+
+def test_repetitive_http_answers_share_one_row_and_pending_references_are_listed(tmp_path):
+    root = synthetic.populate(tmp_path / "work")
+    document = report(root, language="en")
+    web = document.split("## Web enumeration", 1)[1].split("\n## ", 1)[0]
+    same = [line for line in web.splitlines() if "4242 bytes" in line]
+    assert len(same) == 1 and "8 paths: /page00, /page01" in same[0] and "/page07" in same[0]
+    assert "ambiguous" in same[0]
+    assert len([line for line in web.splitlines() if "/page0" in line]) == 1
+    forbidden = [line for line in web.splitlines() if "| 403 " in line]
+    assert not forbidden
+    assert any("2 paths: /backup, /\\.htaccess" in line for line in web.splitlines())
+    assert any(
+        "Referenced, not requested" in line and "/sitemap" in line for line in web.splitlines()
+    )
+    assert "robots\\.txt | Disallow /admin/" in web and "text/html" in web
+
+
+def test_spanish_report_translates_states_and_keeps_technical_names(tmp_path):
+    root = synthetic.populate(tmp_path / "work")
+    document = report(root)
+    for spanish in ("verificado", "ambiguo", "inaccesible", "pendiente", "parcial", "incompleta"):
+        assert spanish in document
+    assert "abierto" in document and "Protocolo confirmado" in document
+    cells = {cell for table in table_cells(document) for row in table for cell in row}
+    for english in ("open", "verified", "partial", "incomplete", "skipped", "pending", "OK"):
+        assert english not in cells, english
+    for technical in (r"tcp\-basic", "nginx", "HTTP Server", "vsFTPd", r"content\-type", "SMB2"):
+        assert any(technical in cell for cell in cells) or technical in document
+    english = report(root, language="en")
+    english_cells = {cell for table in table_cells(english) for row in table for cell in row}
+    assert {"open", "Protocol confirmed", "partial"} & english_cells
+
+
+def test_tables_never_have_empty_rows_or_columns_and_empty_chapters_are_omitted(tmp_path):
+    root = synthetic.populate(tmp_path / "work")
+    for language in ("es", "en"):
+        for document in (
+            report(root, language=language),
+            report(root, language=language, obsidian=True, evidence_href="Evidence/manifest.md"),
+        ):
+            for table in table_cells(document):
+                header, *rows = table
+                assert rows
+                for column in range(len(header)):
+                    assert any(row[column] not in {"—", ""} for row in rows), (table[0], column)
+                assert not any(all(cell in {"—", ""} for cell in row) for row in rows)
+            headings = re.findall(r"^## (.+)$", document, re.M)
+            for heading in headings:
+                body = document.split(f"## {heading}\n", 1)[1].split("\n## ", 1)[0].strip()
+                assert body, heading
+    empty = report(init_workspace(tmp_path / "empty"), language="en")
+    assert re.findall(r"^## (.+)$", empty, re.M) == ["Executive summary", "Limitations"]
+
+
+def test_summary_separates_confirmed_incomplete_and_failed_without_repeating_tables(tmp_path):
+    root = synthetic.populate(tmp_path / "work")
+    document = report(root, language="en", obsidian=True)
+    summary = document.split("## Executive summary", 1)[1].split("\n## ", 1)[0]
+    assert "[!success] Confirmed" in summary and "[!warning] Incomplete or tentative" in summary
+    assert "[!danger]" not in summary
+    assert "5 of 6 open ports with a protocol confirmed" in summary
+    assert not re.search(r"\b\d+/tcp\b", summary) and "|" not in summary
+    record_event(
+        root,
+        {
+            "operation": "run-summary",
+            "target": synthetic.TARGET,
+            "outcome": "failed",
+            "steps": [{"step": "Synthetic operation", "status": "failed", "detail": "Test error"}],
+        },
+    )
+    failed = report(root, language="en", obsidian=True)
+    summary = failed.split("## Executive summary", 1)[1].split("\n## ", 1)[0]
+    assert "[!danger] Errors and incidents" in summary and "1 failed operation." in summary
+
+
+def test_label_translation_is_exact_and_never_invents_a_statement():
+    from zeroscope.reporting import labels
+
+    assert (
+        labels.state("partial", True) == "parcial" and labels.state("partial", False) == "partial"
+    )
+    assert labels.state("something new", True) == "something new"
+    assert (
+        labels.operation("skipped", True) == "omitida"
+        and labels.state("skipped", True) == "omitido"
+    )
+    assert labels.operation("partial", True) == "parcial"
+    assert labels.gap("2 open ports without an identified service", True) == (
+        "2 puertos abiertos sin servicio identificado"
+    )
+    assert labels.gap("1 step did not finish", True) == "1 paso sin terminar"
+    assert labels.gap("TCP: 16 of 65535 ports", True) == "TCP: 16 de 65535 puertos"
+    assert labels.gap("an unexpected sentence", True) == "an unexpected sentence"
+    assert labels.gap("UDP not scanned", False) == "UDP not scanned"
+    assert labels.reason("gobuster; 3 failed requests", True) == "gobuster; 3 solicitudes fallidas"
+    assert labels.reason("not selected", True) == "no seleccionada"
+    assert labels.reason(None, True) is None
+    title = "TLS certificate on tcp/443: CN lab.test; subject equals issuer"
+    assert labels.title(title, True) == (
+        "Certificado TLS en tcp/443: CN lab.test; el sujeto coincide con el emisor"
+    )
+    assert labels.title(title, False) == title and labels.title("free text", True) == "free text"
+
+
+def _web_rows(document: str) -> list[str]:
+    web = document.split("## Web enumeration", 1)[1].split("\n## ", 1)[0]
+    return [line for line in web.splitlines() if line.startswith("|")]
+
+
+def test_a_long_group_is_split_into_rows_and_no_path_or_reference_is_dropped(tmp_path):
+    root = synthetic.populate(tmp_path / "work")
+    origin = f"http://{synthetic.TARGET}:80"
+    many = "".join(f"long{n:02d}      (Status: 200) [Size: 77]\n" for n in range(21)).encode()
+    import_id = synthetic.store(
+        root, "gobuster", many, origin + "#many", gobuster.parse(many, origin)
+    )
+    document = report(root, language="en")
+    rows = [row for row in _web_rows(document) if "/long" in row]
+    assert len(rows) == 3  # 8 + 8 + 5 paths: split, never truncated
+    for n in range(21):
+        assert sum(f"/long{n:02d}" in row for row in rows) == 1
+    assert "more)" not in document and "más)" not in document
+    # Every row of the group keeps the import it came from.
+    assert all(f"#{import_id}" in row for row in rows)
+
+
+def test_records_from_different_imports_never_share_a_row(tmp_path):
+    root = synthetic.populate(tmp_path / "work")
+    origin = f"http://{synthetic.TARGET}:80"
+    ids = []
+    for label_, name in (("first", "sharedaa"), ("second", "sharedbb")):
+        data = f"{name}      (Status: 200) [Size: 9]\n".encode()
+        ids.append(
+            synthetic.store(
+                root, "gobuster", data, f"{origin}#{label_}", gobuster.parse(data, origin)
+            )
+        )
+    rows = _web_rows(report(root, language="en"))
+    one = [row for row in rows if "/sharedaa" in row]
+    two = [row for row in rows if "/sharedbb" in row]
+    assert len(one) == 1 and len(two) == 1 and one != two
+    assert f"#{ids[0]}" in one[0] and f"#{ids[1]}" not in one[0]
+    assert f"#{ids[1]}" in two[0] and f"#{ids[0]}" not in two[0]
+
+
+def test_paths_that_differ_only_in_an_omitted_query_stay_counted(tmp_path):
+    root = synthetic.populate(tmp_path / "work")
+    origin = f"http://{synthetic.TARGET}:80"
+    data = b"item?id=1      (Status: 200) [Size: 5]\nitem?id=2      (Status: 200) [Size: 5]\n"
+    synthetic.store(root, "gobuster", data, origin + "#query", gobuster.parse(data, origin))
+    rows = [
+        row
+        for row in _web_rows(report(root, language="en"))
+        if "/item" in row and "HTTP 200" in row
+    ]
+    assert len(rows) == 1
+    assert "?id" not in rows[0] and "/item ×2" in rows[0]  # two records, query still omitted
+
+
+def test_the_same_path_with_a_different_outcome_is_not_merged(tmp_path):
+    root = synthetic.populate(tmp_path / "work")
+    origin = f"http://{synthetic.TARGET}:80"
+    data = (
+        b"twin      (Status: 200) [Size: 10]\n"
+        b"twin      (Status: 403) [Size: 10]\n"
+        b"twin2      (Status: 200) [Size: 11]\n"
+    )
+    synthetic.store(root, "gobuster", data, origin + "#twin", gobuster.parse(data, origin))
+    rows = [row for row in _web_rows(report(root, language="en")) if "/twin" in row]
+    assert len(rows) == 3
+    assert any("HTTP 403" in row for row in rows) and any("10 bytes" in row for row in rows)
+    assert any("11 bytes" in row for row in rows)

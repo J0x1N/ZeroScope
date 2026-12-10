@@ -324,21 +324,25 @@ class AuditedGroup(TyperGroup):
         # still validates its value and placement, and the audit retains the original arguments.
         index = 0
         mode = ColorMode.AUTO
+        tee = None
         while index < len(args):
             option, separator, value = args[index].partition("=")
-            if option != "--color":
+            if option not in ("--color", "--tee"):
                 break
             index += 1
             if not separator and index < len(args):
                 value = args[index]
                 index += 1
+            if option == "--tee":
+                tee = Path(value) if value else None
+                continue
             try:
                 mode = ColorMode(value)
             except ValueError:
                 break
         if args[index : index + 1] == ["--"]:
             index += 1
-        with command_color(mode):
+        with command_color(mode, tee):
             return self._audited_main(args, args[index:], **kwargs)
 
     def _audited_main(self, args: list[str], command_args: list[str], **kwargs):

@@ -171,3 +171,13 @@ HTTP, scripts y mapas fuente. Describir la automatización y herramientas extern
 una respuesta general como aprobación individual. Confirmar qué archivos, evidencias y código
 pueden retenerse y cómo documentar salidas truncadas o omitidas. Hasta recibir una aclaración
 aplicable, mantener las exclusiones propuestas.
+
+## Limitación registrada para la auditoría definitiva
+
+El 10 de diciembre de 2026, una nueva consulta automática a la guía oficial devolvió HTTP 403 (la
+anterior ya lo había hecho). La guía no se consultó y esta fase no se apoya en su texto vigente:
+debe comprobarse manualmente antes de la auditoría definitiva. La fase de espacio de trabajo y
+presentación no amplía capacidades ni operaciones de red; se mantienen todos los bloqueos,
+incluidos UDP por Nmap y la enumeración de exportaciones NFS, y la recomendación de no utilizar
+ZeroScope durante el examen. Superficie nueva para revisar, sin red: `--tee FILE` y
+`report export --migrate-legacy` (opcional y reversible).

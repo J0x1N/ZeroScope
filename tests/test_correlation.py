@@ -109,7 +109,7 @@ def test_a_finished_run_is_not_a_complete_reconnaissance(tmp_path):
     assert "no path enumeration on 2 web origins" in gaps.not_requested
     assert "coverage limited" in flat("summary", "-w", str(root))
     assert "Not requested" in flat("target", "show", TARGET, "-w", str(root))
-    assert "Execution and coverage" in flat("report", "--language", "en", "-w", str(root))
+    assert "Scope and coverage" in flat("report", "--language", "en", "-w", str(root))
 
     silent = DISCOVERY.replace(
         b"</ports>", b'<port protocol="tcp" portid="9999"><state state="open"/></port></ports>'
@@ -159,7 +159,7 @@ def test_failed_run_without_step_records_is_shown_in_views_and_report(tmp_path):
     terminal = flat("summary", "-w", str(root))
     assert "Run failed" in terminal and "coverage incomplete" in terminal
     for command in (("target", "show", TARGET), ("report", "--language", "en")):
-        assert "the run failed" in flat(*command, "-w", str(root))
+        assert "the run failed" in flat(*command, "-w", str(root)).casefold()
 
 
 # As Nmap 7.991 reported real Dovecot, NFS-Ganesha and rpcbind (no NSE scripts).

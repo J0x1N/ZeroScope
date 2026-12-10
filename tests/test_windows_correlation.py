@@ -144,7 +144,8 @@ def test_recorded_lab_evidence_reaches_all_views(tmp_path):
     assert "LDAP rootDSE tcp/636" in found.computers[0].source
     assert "DNS reverse" in found.computers[0].source
     runner = CliRunner()
-    for args in (("windows",), ("summary",), ("target", "show", lab.TARGET), ("map",)):
+    # The default summary is the compact dashboard; the full detail is `summary --all`.
+    for args in (("windows",), ("summary", "--all"), ("target", "show", lab.TARGET), ("map",)):
         result = runner.invoke(app, [*args, "-w", str(root)])
         assert result.exit_code == 0, (args, result.output, result.exception)
         assert "declared" in result.output and "dc.lab.test" in result.output

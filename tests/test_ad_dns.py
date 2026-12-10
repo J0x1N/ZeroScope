@@ -218,7 +218,8 @@ def test_dns_ad_srv_end_to_end_preserves_evidence_and_never_contacts_returned_ho
     assert len(found.ad_services) == 3 and found.controller_status == "unknown"
     assert all("#" in item.source for item in found.ad_services)
     assert read_view(root).known_targets == {TARGET}
-    for command in (("windows",), ("summary",), ("target", "show", TARGET)):
+    # The default summary is the compact dashboard; the full detail is `summary --all`.
+    for command in (("windows",), ("summary", "--all"), ("target", "show", TARGET)):
         shown = invoke([*command, "-w", str(root)])
         assert shown.exit_code == 0, (command, shown.output, shown.exception)
         assert "tentative" in shown.output.lower() and "dc1.lab.test" in shown.output

@@ -6,6 +6,27 @@ First planned release for authorized laboratories and development. The package m
 current CLI identify themselves as `0.1.0`. This entry is prepared for publication; no tag or
 release has been created as part of this review. OSCP+ approval is not claimed.
 
+- Obsidian exports are organized by address: `ZeroScope/Workspaces/192.0.2.10/`, then
+  `192.0.2.10 (2)` for another *distinct* workspace of the same address (the number belongs to
+  the workspace, not to each export: exporting the same workspace again updates its own folder
+  and keeps the user's notes). A workspace with exactly one recorded target is named after it,
+  with a Windows-safe alphabet (IPv6 `::1` becomes `__1`); a workspace with several targets uses
+  the neutral name `multi-target` (`multi-target (2)`, …), never a "main" address picked by
+  port counts. The folder is claimed atomically under a vault lock and carries a hidden marker
+  with the unchanged internal workspace identifier. Folders from earlier versions are kept as
+  they are; `report export --migrate-legacy` is strictly opt-in and renames one reversibly.
+  SQLite, audit and evidence hashes are not touched.
+- Reports follow one order (scope and coverage, ports and services, products and versions with
+  provenance, key findings, web enumeration, evidence, incomplete operations, limitations), group
+  repeated HTTP answers, omit empty rows, columns and chapters, and translate presentation states
+  to Spanish while keeping technical names. In Obsidian the body links to `Evidence/manifest.md`
+  instead of listing SHA-256 digests; a single `warning` callout covers incomplete coverage.
+  Grouped rows never hide anything: a group holds records with the same outcome *and* the same
+  source imports, long groups are split into rows of eight values instead of being cut, and
+  paths that differ only in an omitted query are counted (`/item ×2`).
+- Adds `--tee FILE`, which copies console text without color codes to a file while the screen keeps
+  its color. `zeroscope report` now prints the exact Markdown instead of wrapping table rows to
+  the terminal width.
 - Organizes imported evidence in SQLite with hashes, local reports, provenance, private and
   redacted exports, audit reconciliation, and integrity checks. Hashes alone do not authenticate
   records or prove that all original output was captured.

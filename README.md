@@ -124,6 +124,7 @@ zeroscope report -w /path/to/workspace
 zeroscope report --target 192.0.2.10 --language en -w /path/to/workspace
 zeroscope report export --format markdown --output ./report.md -w /path/to/workspace
 zeroscope report export --format obsidian --vault /path/to/vault -w /path/to/workspace
+zeroscope report export --format obsidian --vault /path/to/vault --migrate-legacy -w /path/to/workspace
 zeroscope audit -w /path/to/workspace
 zeroscope audit export --output ./audit-redacted.zip -w /path/to/workspace
 zeroscope audit export --private --output ./audit-private.zip -w /path/to/workspace
@@ -600,16 +601,24 @@ Commands:
 | `zeroscope scan TARGET -v` | Restores the detailed stream: every planned command, evidence file and response |
 | `zeroscope scan TARGET --dry-run` | The plan and tools found; no traffic or new workspace, but an existing workspace may receive audit events |
 
-Markdown reports open with a summary and link import IDs to an evidence manifest with their stored
-SHA-256 digests and verification status. Empty sections are omitted. Reports suppress URL queries,
+Reports open with an executive summary and follow one order: scope and coverage, ports and
+services, products and versions with their provenance, key findings, web enumeration, evidence and
+references, incomplete operations and limitations. Empty chapters, rows and columns are omitted,
+and repeated HTTP answers share one row. A Markdown file links import IDs to its own import table;
+an Obsidian export links them to `Evidence/manifest.md`, which keeps the full SHA-256 digests and
+the verification status, so the note body carries no digests. Reports suppress URL queries,
 fragments and sensitive HTTP headers. Review the report before sharing. Workspace paths, hostnames,
 product strings and other recorded labels may still be sensitive.
 
 Terminal color is automatic. Set `--color always` or `--color never` before the subcommand to
-choose explicitly. A non-empty `NO_COLOR` or `TERM=dumb` disables color in all modes. The CLI
-audit captures plain text. See the [terminal examples](docs/TERMINAL_UI_EXAMPLES.md#color-de-terminal)
-for a colored preview with a clean `tee` log. Obsidian exports use native callouts and text-labeled
-status indicators. Standard Markdown exports keep their conventional layout.
+choose explicitly. A non-empty `NO_COLOR` or `TERM=dumb` disables color in all modes, including
+`always`. Colors never carry a state alone: every state also has a word or a symbol.
+`--tee FILE` (also before the subcommand) appends a copy of the console text without color codes to
+`FILE` while the screen keeps its color; a plain shell `| tee` stores whatever it receives. The CLI
+audit and `zeroscope report` stdout are always plain text. See the
+[terminal examples](docs/TERMINAL_UI_EXAMPLES.md#color-de-terminal) for the details. Obsidian exports
+use native callouts (`success`, `warning`, `danger`, `info`, `note`) and text-labeled status
+indicators, without custom CSS or plugins. Standard Markdown exports keep their conventional layout.
 
 The active single-purpose commands (`web`, `tls`, `banner`, `smb`, `dns`, `ldap`) keep their own output. `udp` is disabled.
 
@@ -773,8 +782,17 @@ with `evidence`. Displayed terminal control characters from imported data are es
 
 Reports list historical records,
 analysis freshness and evidence hash verification, and default to Spanish (`--language en` for
-English). Obsidian exports use `ZeroScope/Workspaces/<workspace-id>/Overview.md`, with linked
-`Targets/`, `Findings/` and `Evidence/` documents. Regeneration replaces only a
+English). Obsidian exports use `ZeroScope/Workspaces/<address>/Overview.md`, with linked
+`Targets/`, `Findings/` and `Evidence/` documents. `<address>` is the workspace's only target
+(`192.0.2.10`; `2001:db8::7` becomes `2001_db8__7`); a workspace with several targets is named
+`multi-target`, because no target is more "main" than another. **Numbering is per distinct
+workspace:** a different workspace of the same name gets `192.0.2.10 (2)`, `(3)` and so on,
+chosen atomically under a lock, while exporting the *same* workspace again updates its own folder,
+preserves your notes outside the managed block and never creates another folder. A hidden `.zeroscope-workspace.json` in each
+folder records which workspace owns it, together with the unchanged internal identifier, so the
+folder can be renamed freely. A folder without a valid marker is never adopted or overwritten.
+Folders made by earlier versions (named after a hash) keep working; `--migrate-legacy` renames one
+atomically and reversibly. Regeneration replaces only a
 marked block and preserves notes outside it; existing files without markers are refused.
 URL credentials, queries and fragments are omitted, and only selected HTTP headers are included.
 Best-effort redaction handles common credential patterns, but unknown formats and arbitrary

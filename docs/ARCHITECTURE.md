@@ -82,7 +82,11 @@ non-exhaustive. No findings logic infers CVEs, severity, exploits or recommendat
 
 The reporting module renders workspace snapshots as escaped, best-effort redacted Markdown and
 verifies original evidence hashes. Managed Obsidian exports delimit generated text, preserve
-outside notes and link target, finding and evidence documents. The CLI records workspace command
+outside notes and link target, finding and evidence documents with relative links. Each workspace
+owns one vault folder (`reporting/vault.py`), named after its only target or `multi-target` when
+it has several (no target is ranked above another): the name is rebuilt from a safe alphabet, claimed atomically under a vault lock, and tied to the workspace by a hidden
+marker that holds the internal identifier. Reports translate presentation states in
+`reporting/labels.py`; the stored evidence and its identifiers are never rewritten. The CLI records workspace command
 events and captured package sources in `.zeroscope/audit`; audit export is excluded from recording.
 Private ZIPs include recorded source and evidence; redacted ZIPs omit both. ZIP entries use fixed
 timestamps and sorted paths. SHA-256 manifests permit integrity verification, not authentication.

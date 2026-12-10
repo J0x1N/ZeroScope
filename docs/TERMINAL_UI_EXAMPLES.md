@@ -80,16 +80,24 @@ importación eran texto. Fragmento de esa tabla.
 | 192\.0\.2\.10 | 22 | greeting | bytes | 42 | 2 |
 ```
 
-Después, el informe dedica la primera sección al alcance, la cobertura y la integridad.
-La fila de servicio distingue la confirmación del protocolo y la declaración de versión.
-Los enlaces numéricos llevan al manifiesto del informe. Los originales conservados
-siguen disponibles en el workspace mediante `evidence`.
+Después, el servicio y el producto se separan: la fila de servicio dice cómo se confirmó el
+protocolo y la de producto dice quién declara la versión. Los enlaces numéricos llevan a las
+anclas del manifiesto de evidencias (en un archivo Markdown suelto, a la tabla de importaciones
+del propio informe). Los originales conservados siguen disponibles mediante `evidence`.
+Extracto del informe actual sobre el mismo workspace sintético:
 
 ```markdown
-| Target | Port | State | Service / product / version | Identification | Source | Evidence |
-| --- | --- | --- | --- | --- | --- | --- |
-| 192\.0\.2\.10 | 22/tcp | open | SSH OpenSSH 9\.6p1 | Protocol confirmed | banner; product/version declared: banner \#2 | [#1](#evidence-1), [#2](#evidence-2) |
+| Puerto | Estado | Servicio | Identificación | Fuente | Evidencia |
+| --- | --- | --- | --- | --- | --- |
+| 22/tcp | abierto | SSH | Protocolo confirmado | banner | [#1](#evidence-1), [#2](#evidence-2) |
+
+| Puerto | Producto | Versión | Procedencia | Evidencia |
+| --- | --- | --- | --- | --- |
+| 22/tcp | OpenSSH | 9\.6p1 | producto/versión declarados: banner \#2 | [#2](#evidence-2) |
 ```
+
+El orden de capítulos actual y las diferencias con el informe de Obsidian están en
+[Informes de Obsidian](#informes-de-obsidian).
 
 ## Color de terminal
 
@@ -110,18 +118,53 @@ Partial (1)  gobuster http://192.0.2.10:80 (3 failed requests)
 Skipped (1)  greeting tcp/3389 (not selected)
 ```
 
-`--color` va antes del subcomando. `auto` detecta la terminal y es el valor predeterminado.
-`never` produce salida plana. `always` emite color incluso si stdout pasa por una tubería.
-Un `NO_COLOR` con valor o `TERM=dumb` desactiva el color en los tres modos. Cada terminal
-determina los tonos concretos.
+`--color` y `--tee` van antes del subcomando. `auto` detecta la terminal y es el valor
+predeterminado. `never` produce salida plana. `always` emite color incluso si stdout pasa por
+una tubería. Un `NO_COLOR` con valor o `TERM=dumb` desactiva el color en los tres modos,
+incluido `always`. Si `TERM` no está definido, como ocurre en PowerShell, `auto` decide por
+la terminal. Cada terminal determina los tonos concretos. El color nunca es el único
+indicador: cada estado conserva su palabra o su símbolo.
 
 ```bash
-zeroscope --color auto summary -w "$WORKSPACE" | tee resumen.txt
-zeroscope --color never summary -w "$WORKSPACE"
+zeroscope --color auto summary -w "$WORKSPACE"
+zeroscope --color never summary -w "$WORKSPACE" > resumen.txt
+NO_COLOR=1 zeroscope --color always summary -w "$WORKSPACE"      # sin color
 ```
 
-Para ver colores y guardar un archivo limpio en Bash o Zsh, este filtro muestra la salida
-original por stderr y entrega a `tee` el texto sin formato de Rich.
+### Pantalla con color y copia limpia: `--tee`
+
+Una tubería de shell (`| tee`) solo ve lo que recibe: con `--color auto` stdout deja de ser
+una terminal y la pantalla pierde el color, y con `--color always` la copia guarda los códigos
+ANSI. Para tener las dos cosas, `--tee ARCHIVO` copia lo que se escribe en la consola, stdout
+y stderr en su orden, sin códigos ANSI, mientras la pantalla conserva el color que permita el
+modo. El archivo se abre en modo anexar, se crea privado (0600) y se rechaza si es un enlace
+simbólico o no es un archivo regular.
+
+```bash
+zeroscope --tee resumen.txt summary -w "$WORKSPACE"
+zeroscope --color always --tee sesion.log scan 192.0.2.10 -w "$WORKSPACE"
+```
+
+Comprobado con el binario real en un pseudo-terminal: la pantalla recibe color, el archivo no
+contiene ningún `ESC`, y su contenido es idéntico al de la pantalla sin los códigos. `NO_COLOR`
+y `TERM=dumb` siguen prevaleciendo, y entonces pantalla y archivo coinciden.
+
+| Caso | Pantalla | Archivo de `--tee` |
+| --- | --- | --- |
+| Terminal compatible, `auto` | color | texto plano |
+| Terminal compatible, `NO_COLOR=1` o `TERM=dumb` | texto plano | texto plano |
+| Tubería, `--color always` | color | texto plano |
+| Tubería, `auto` | texto plano | texto plano |
+
+Los campos `stdout` y `stderr` de la auditoría de la CLI se guardan en texto plano con o sin
+`--tee`, y también en el modo forzado. `zeroscope report` imprime el Markdown exacto, sin
+códigos ANSI ni saltos de línea añadidos por el ancho de la terminal, de modo que
+`zeroscope report > informe.md` produce un archivo válido. Las salidas originales de
+herramientas externas siguen conservándose según la política de evidencias del workspace.
+
+Si prefiere el `tee` de su shell, `--color always` guarda los códigos tal como los recibe.
+En Bash o Zsh este filtro los separa; muestra la salida original por stderr y entrega a `tee`
+el texto sin formato.
 
 ```bash
 zeroscope --color always summary -w "$WORKSPACE" |
@@ -133,41 +176,218 @@ for line in sys.stdin.buffer:
 ' | tee resumen.txt >/dev/null
 ```
 
-Un `tee resumen.txt` aplicado directamente a `--color always` guarda las secuencias ANSI
-que recibe. Los campos `stdout` y `stderr` de la auditoría de la CLI se guardan en texto
-plano también en el modo forzado. Las salidas originales de herramientas externas siguen
-conservándose según la política de evidencias del workspace.
+En Windows PowerShell y en la terminal integrada de VS Code, `--tee` evita el filtro:
+`zeroscope --tee resumen.txt summary -w $workspace`. `Tee-Object` guarda los códigos si se
+fuerza el color, y con `--color never` guarda texto plano sin color en pantalla. La
+detección de PowerShell, Kali y VS Code usa la de Rich; en este repositorio solo se ha
+validado con pseudo-terminales POSIX y las pruebas sintéticas, no en un Windows real.
 
-En Windows PowerShell, `zeroscope --color never summary -w $workspace | Tee-Object -FilePath resumen.txt`
-es la variante de archivo plano. En una terminal interactiva compatible, pruebe `auto`
-directamente, también en la terminal integrada de VS Code.
+### Terminales estrechas
+
+Con 24, 32 y 40 columnas ninguna línea de `summary`, `target show` o `map` supera el ancho,
+con y sin color. Con 24 columnas el resumen ocupa 190 líneas. Las tablas pasan a filas apiladas.
 
 ## Informes de Obsidian
 
-`report export --format obsidian` genera notas con callouts nativos. Los informes Markdown
-convencionales conservan el formato habitual. Fuera de Obsidian los callouts se leen como
-citas Markdown con su etiqueta de tipo. [Sintaxis de callouts de Obsidian](https://obsidian.md/help/callouts)
+`report export --format obsidian --vault RUTA` genera notas con callouts nativos. Los informes
+Markdown convencionales conservan el formato habitual. Fuera de Obsidian los callouts se leen
+como citas Markdown con su etiqueta de tipo, y las tablas siguen siendo tablas.
+[Sintaxis de callouts de Obsidian](https://obsidian.md/help/callouts)
 
-> [!info] Estado general
-> **Cobertura registrada.** incomplete
+### Estructura de carpetas
 
-> [!warning] Cobertura e indicios
-> Revise las incógnitas y el alcance registrado.
+Cada workspace tiene su carpeta, con el nombre de su único objetivo. Tres workspaces
+sintéticos del mismo objetivo, exportados en este orden, dan:
 
-> [!success] Protocolos confirmados
-> Confirmaciones de protocolo registradas: **5**. La procedencia de productos y versiones
-> se indica en la tabla.
+```text
+ZeroScope/
+└── Workspaces/
+    ├── 192.0.2.10/
+    │   ├── Evidence/manifest.md
+    │   ├── Findings/
+    │   ├── Targets/
+    │   └── Overview.md
+    ├── 192.0.2.10 (2)/
+    │   └── …
+    └── 192.0.2.10 (3)/
+        └── …
+```
 
-> [!danger] Error de integridad
-> Importaciones con error: **1**. Revise sus referencias en el manifiesto.
+- **Cómo se nombra.** Se deduce de lo registrado, no de los argumentos del comando. Un workspace
+  con **un solo objetivo** lleva su nombre. Con **varios objetivos** no hay uno «principal»: se
+  usa el nombre neutral y determinista `multi-target` (`multi-target (2)`, …), sin comparar
+  puertos abiertos ni ningún otro dato. Sin objetivos se usa el identificador interno. Si un
+  workspace gana un objetivo después, conserva su carpeta (se reconoce por el marcador); no se
+  renombra sola.
+- **Numeración por workspace, no por exportación (diferencia importante).**
+  - Un workspace *distinto* con el mismo nombre toma el siguiente número libre
+    (`192.0.2.10 (2)`, `(3)`…). Dos escaneos distintos no se mezclan nunca.
+  - *Reexportar el mismo* workspace actualiza **su propia carpeta** y conserva las notas del
+    usuario fuera del bloque gestionado; no crea carpetas nuevas ni numera.
+  - Por tanto, un número en el nombre indica «otro workspace con este objetivo», no «otra
+    ejecución del mismo».
+- **Identificador interno.** No cambia: sigue siendo los 12 primeros hex del SHA-256 de la ruta
+  del workspace. Está en `Evidence/manifest.md` y en el marcador oculto
+  `.zeroscope-workspace.json` de cada carpeta, que dice a qué workspace pertenece. SQLite, la
+  auditoría y los hashes no se tocan; la exportación solo lee.
+- **Renombrar es seguro.** El marcador viaja con la carpeta: si la renombra a «Laboratorio
+  principal», la siguiente exportación la reconoce y no crea otra. Una carpeta sin marcador
+  válido nunca se adopta ni se sobrescribe; si su nombre estaba libre para nosotros, se salta.
+- **Simultaneidad.** Las exportaciones a una misma bóveda se serializan con un bloqueo del
+  sistema operativo (`.zeroscope-folders.lock`, oculto), y además la carpeta se reserva con
+  `mkdir`, que es atómico. Seis exportaciones simultáneas de workspaces distintos del mismo
+  objetivo reciben `192.0.2.10` y `192.0.2.10 (2)` … `(6)`; cinco del mismo workspace usan una
+  sola carpeta.
+- **Nombres válidos en cualquier sistema.** El nombre se reconstruye con `A-Z a-z 0-9 . _ -`.
+  `::1` se convierte en `__1`; `2001:db8::7`, en `2001_db8__7`; la zona `%eth0` se descarta
+  y `../../x` pierde sus separadores. Se evitan los nombres reservados de Windows (`con`,
+  `nul`, `lpt1`…), los puntos o espacios finales y el punto inicial que oculta la carpeta en
+  Obsidian. Si no queda nada utilizable se usa el identificador.
+- **Enlaces.** Todos los enlaces entre `Overview.md`, `Targets/`, `Findings/` y `Evidence/`
+  son relativos dentro de la carpeta, así que no dependen de su nombre. Las pruebas recorren
+  todos los enlaces y anclas de cada nota.
 
-> [!note] Lectura del informe
-> Revise posibles datos sensibles antes de compartirlo.
+### Workspaces con carpeta antigua (nombre hash)
 
-El ejemplo de integridad corresponde a una copia sintética con un original alterado para
-probar la detección. La tabla distingue 🟢 protocolo confirmado, 🟡 tentativo, ⚪ desconocido
-o etiqueta de puerto y 🔵 reportado por una fuente. 🔴 identifica errores en los estados de
-operaciones e integridad.
+Las versiones anteriores creaban `Workspaces/632d988f126c/`. La migración se ha diseñado para
+no perder nada:
+
+1. **Por defecto no se toca.** Si existe la carpeta antigua de ese workspace y aún no tiene
+   marcador, se sigue usando tal cual y la exportación solo actualiza sus bloques marcados. La
+   CLI avisa de que puede migrarla.
+2. **`--migrate-legacy` es opt-in y reversible.** Renombra la carpeta (una única operación
+   atómica `rename`, sin copiar ni borrar) al nombre legible o, si está ocupado, al siguiente
+   libre. Escribe el marcador con `previous_folder`, y antes de renombrar comprueba que el
+   destino no existe. Si el marcador no puede escribirse, devuelve el nombre antiguo. Las
+   notas propias fuera de los bloques marcados, los identificadores y los enlaces internos
+   no cambian.
+3. **Deshacer.** Vuelva a renombrar la carpeta a su `previous_folder` y borre el marcador.
+4. **Limitación.** Un enlace que *otra nota suya* apunte a `ZeroScope/Workspaces/632d988f126c/…`
+   se rompe al renombrar por fuera de Obsidian. Si tiene enlaces así, renombre la carpeta desde
+   Obsidian (que actualiza los enlaces) en lugar de usar `--migrate-legacy`; el marcador no es
+   necesario para que siga funcionando.
+
+```bash
+zeroscope report export --format obsidian --vault ~/Vault -w "$WORKSPACE"                  # carpeta antigua: se conserva
+zeroscope report export --format obsidian --vault ~/Vault -w "$WORKSPACE" --migrate-legacy # renombra, reversible
+```
+
+### Estructura del informe
+
+El mismo orden en el informe Markdown y en el de Obsidian; los capítulos sin contenido se
+omiten, igual que las filas y columnas vacías.
+
+| N.º | Capítulo | Contenido |
+| ---: | --- | --- |
+| 1 | Resumen ejecutivo | callouts de confirmado, incompleto y errores; solo cifras |
+| 2 | Alcance y cobertura | alcance, perfil, ejecución y lo sin determinar |
+| 3 | Puertos y servicios | estado, servicio, identificación y fuente; TLS y consultas |
+| 4 | Productos y versiones | producto y versión con su procedencia |
+| 5 | Hallazgos importantes | observaciones, diferencias entre fuentes, Windows y directorio |
+| 6 | Enumeración web | respuestas agrupadas, información declarada, cabeceras |
+| 7 | Evidencias y referencias | resumen por tipo y enlace al manifiesto |
+| 8 | Operaciones incompletas | solo las que no terminaron bien |
+| 9 | Limitaciones | lectura del informe |
+
+Los callouts siguen un único criterio, sin CSS ni plugins:
+
+| Callout | Uso |
+| --- | --- |
+| `success` | resultados confirmados |
+| `warning` | indicios, cobertura incompleta, original omitido |
+| `danger` | errores de integridad y operaciones fallidas |
+| `info` | contexto, metodología y referencias técnicas |
+| `note` | limitaciones |
+
+Extracto del resumen ejecutivo generado desde el workspace sintético:
+
+```markdown
+> [!success] Confirmado
+> - 5 de 6 puertos abiertos con protocolo confirmado por la respuesta del servidor.
+> - 11/11 importaciones verificadas por SHA-256.
+> - 3 operaciones completadas: nmap (1), greeting (1), TLS (1).
+
+> [!warning] Incompleto o tentativo
+> - Cobertura incompleta; el detalle está en «Alcance y cobertura».
+> - 2 operaciones sin completar.
+> - Análisis de observaciones: sin analizar.
+```
+
+El mismo resumen con un original alterado y un paso fallido (copia sintética para probar la
+detección). Los dos rojos llevan además su palabra:
+
+```markdown
+> [!danger] Errores e incidencias
+> - 1 importación con error de integridad.
+> - 1 operación fallida.
+```
+
+La enumeración web agrupa las respuestas idénticas. Antes, cada página repetida era una fila:
+
+```markdown
+| http://192\.0\.2\.10:80/page00 | — | 200 | 4242 | — | ambiguous | [#11](#evidence-11) |
+| http://192\.0\.2\.10:80/page01 | — | 200 | 4242 | — | ambiguous | [#11](#evidence-11) |
+…  (8 filas)
+```
+
+Ahora es una, con el estado traducido y la evidencia enlazada al manifiesto:
+
+```markdown
+| Resultado | Rutas | Estado | Evidencia |
+| --- | --- | --- | --- |
+| HTTP 403 · 277 bytes | 2 rutas: /backup, /\.htaccess | inaccesible | [#11](Evidence/manifest.md#evidence-11) |
+| HTTP 200 · 4242 bytes | 8 rutas: /page00, /page01, /page02, /page03, /page04, /page05, /page06, /page07 | ambiguo | [#11](Evidence/manifest.md#evidence-11) |
+| Referenciado, sin consultar | 2 rutas: /admin/, /sitemap\.xml | pendiente | — |
+```
+
+Qué agrupa y qué nunca hace (verificado con pruebas en `tests/test_reporting.py`):
+
+- Solo se agrupan registros con el **mismo resultado visible y las mismas importaciones de
+  origen**. Dos importaciones distintas nunca comparten fila, así que cada ruta se enlaza con la
+  importación que la aportó (no con la unión de varias).
+- Método, código, tamaño, redirección y estado forman parte de la clave: la misma ruta con otro
+  resultado va en otra fila.
+- Nada se oculta. Con más de ocho valores, el grupo se parte en varias filas de ocho con las
+  mismas referencias; ya no hay «… (y N más)».
+- Las consultas y fragmentos de URL no se muestran (pueden contener secretos). Si varios
+  registros se ven igual por eso, se cuentan: `/item ×2`, en lugar de parecer uno solo.
+- Lo mismo se aplica a cabeceras, respuestas a consultas y hechos web declarados
+  (tecnologías, formularios, cookies, `robots.txt`…).
+
+El cuerpo ya no incluye los
+SHA-256 de las importaciones; solo una tabla por tipo con enlaces. Los hashes completos, las
+fechas y la integridad de cada importación, y los hashes de certificados, están en el
+manifiesto:
+
+```markdown
+| Tipo | Importaciones | Integridad |
+| --- | --- | --- |
+| nmap | [#1](Evidence/manifest.md#evidence-1) | 🟢 verificada |
+| greeting | [#2](Evidence/manifest.md#evidence-2), [#3](Evidence/manifest.md#evidence-3) | 🟢 verificada |
+| tls | [#4](Evidence/manifest.md#evidence-4) | 🔴 ERROR |
+```
+
+La integridad se muestra con 🟢/🔴 y con la palabra. Los estados de presentación están en
+español (`abierto`, `verificado`, `ambiguo`, `pendiente`, `parcial`, `incompleta`) y los nombres
+técnicos (`tcp-basic`, `HTTP`, `content-type`, productos) no se traducen.
+
+Medido con el mismo workspace sintético, `Overview.md` de Obsidian, antes y después:
+
+| Medida | Antes | Después |
+| --- | ---: | ---: |
+| Tamaño | 10 628 bytes | 8 673 bytes |
+| Filas de tabla | 81 | 65 |
+| SHA-256 completos en el cuerpo | 13 | 0 |
+| Capítulos (`##`) | 14 | 9 |
+| Callouts | 4 | 6 |
+
+El número de líneas apenas baja (151 → 144) porque los callouts añaden líneas; la reducción
+está en filas repetidas, hashes y capítulos.
+
+Quedan en inglés las frases de observaciones generadas por el modelo de correlación que no
+tienen traducción fija (por ejemplo, el texto de «Hallazgos importantes» para un banner
+concreto); se traducen los títulos y contextos conocidos y, si una frase no se reconoce,
+se muestra el original en lugar de adivinar.
 
 ## Ejemplos anteriores de seguridad de presentación
 

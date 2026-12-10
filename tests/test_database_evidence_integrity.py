@@ -38,6 +38,13 @@ def test_port_table_product_and_version_remain_unidentified(tmp_path, service):
     assert original_evidence(root, identifier) == xml
 
 
+def consolidated(rendered: str) -> str:
+    """Ports, services, products and versions, without the raw claims kept for comparison."""
+    start = rendered.split("## Ports and services", 1)[1]
+    chapter = start.split("### Additional source claims", 1)[0]
+    return chapter.split("\n## Key findings", 1)[0].split("\n## Evidence and references", 1)[0]
+
+
 def test_port_label_does_not_promote_fields_into_views_or_findings(tmp_path):
     root = init_workspace(tmp_path / "work")
     xml = document("mysql")
@@ -96,7 +103,7 @@ def test_unrelated_http_response_does_not_inherit_the_nmap_product(tmp_path):
     values = json.loads(finding["values_json"])
     assert all(value.get("product") != "UnverifiedDB" for value in values)
     rendered = report(root, lab.TARGET, language="en")
-    services = rendered.split("## Services from all the evidence", 1)[1].split("\n## ", 1)[0]
+    services = consolidated(rendered)
     assert "ExampleWeb" in services and "UnverifiedDB" not in services
 
 
@@ -138,7 +145,7 @@ def test_conflicting_product_markers_do_not_assign_a_product_in_views(tmp_path):
     values = json.loads(finding["values_json"])
     assert all(value.get("product") is None and value.get("version") is None for value in values)
     rendered = report(root, lab.TARGET, language="en")
-    services = rendered.split("## Services from all the evidence", 1)[1].split("\n## ", 1)[0]
+    services = consolidated(rendered)
     assert "UnverifiedDB" not in services and "MariaDB" not in services
 
 

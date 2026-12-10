@@ -27,6 +27,7 @@ from zeroscope.reporting.package import export_package
 from zeroscope.reporting.reconciliation import inspect as inspect_audit
 from zeroscope.reporting.reconciliation import reconcile as reconcile_audit
 from zeroscope.reporting.reports import export_obsidian, report, write_managed
+from zeroscope.reporting.vault import workspace_identity
 from zeroscope.storage.database import (
     body_inventory,
     evidence_state,
@@ -96,6 +97,15 @@ def main(
         ColorMode,
         typer.Option("--color", help="Terminal color. NO_COLOR and TERM=dumb take precedence."),
     ] = ColorMode.AUTO,
+    _tee: Annotated[
+        Path | None,
+        typer.Option(
+            "--tee",
+            help="Also append the console text, without color codes, to this file. The screen "
+            "keeps its color.",
+            dir_okay=False,
+        ),
+    ] = None,
     _version: Annotated[
         bool,
         typer.Option(
@@ -283,7 +293,8 @@ def report_command(
         text = report(workspace_root(workspace), target, language)
     except (WorkspaceError, ImportDataError, OSError) as exc:
         _show_error(exc)
-    console.print(Text(text))
+    # Exact Markdown: wrapping to the terminal width would cut table rows in a redirected file.
+    console.print(Text(text), soft_wrap=True)
 
 
 @report_app.command("export")
@@ -293,21 +304,43 @@ def report_export(
     output: Annotated[Path | None, typer.Option("--output")] = None,
     vault: Annotated[Path | None, typer.Option("--vault")] = None,
     language: Annotated[str, typer.Option("--language", "-l")] = "es",
+    migrate_legacy: Annotated[
+        bool,
+        typer.Option(
+            "--migrate-legacy",
+            help="Rename a folder created by an older version (named after a hash) to the "
+            "readable name. Notes and relative links are unchanged; renaming it back undoes it.",
+        ),
+    ] = False,
     workspace: WorkspaceOption = Path("."),
 ) -> None:
     """Export Markdown or a managed document in an Obsidian vault."""
+    legacy = False
     try:
         root = workspace_root(workspace)
         if format == "markdown" and output is not None and vault is None:
             write_managed(output, report(root, target, language))
             destination = output
         elif format == "obsidian" and vault is not None and output is None:
-            destination = export_obsidian(root, vault, target, language)
+            destination = export_obsidian(
+                root, vault, target, language, migrate_legacy=migrate_legacy
+            )
+            legacy = destination.relative_to(vault.expanduser().resolve()).parts[2:3] == (
+                workspace_identity(root),
+            )
         else:
             raise ImportDataError("Choose markdown with --output or obsidian with --vault.")
     except (WorkspaceError, ImportDataError, OSError, UnicodeError) as exc:
         _show_error(exc)
     console.print(Text.assemble(("Report written: ", "green"), safe(destination)))
+    if legacy:
+        console.print(
+            Text(
+                "This workspace still uses the folder name from an older version. "
+                "Add --migrate-legacy to rename it after its address; links are unchanged.",
+                style="dim",
+            )
+        )
 
 
 def _import_file(

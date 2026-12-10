@@ -37,6 +37,16 @@ A later automated retrieval the same day, for the
 [Nmap integrity review](#nmap-integrity-and-reproducibility-review), returned HTTP 403: that review
 did not re-read the guide and relies on the restrictions summarised here.
 
+**Limitation recorded for the definitive audit (10 December 2026):** while preparing the final
+workspace and visual phase, another automated retrieval of the official guide also returned
+HTTP 403. The guide was not consulted and nothing in this phase is based on its current text;
+the restrictions above are those summarised earlier. Check the guide manually before the final
+audit. This phase added no capability and no network operation: the existing blocks (including
+Nmap UDP scanning and NFS export enumeration) are unchanged, and ZeroScope must still not be used
+during the exam. Two local-only options were added for the later review: `--tee FILE` (writes a
+plain-text copy of console output to a file you choose) and `report export --migrate-legacy`
+(renames a local vault folder; opt-in, reversible). Neither contacts a network or a target.
+
 The guide prohibits using AI chatbots and LLMs during the exam, as well as spoofing, automatic
 exploitation and mass vulnerability scanners. The official FAQ also prohibits chatbots during the
 exam reporting phase. The guide permits Nmap and its scripting engine (NSE), subject to the other

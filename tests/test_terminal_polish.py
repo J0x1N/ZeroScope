@@ -1,6 +1,7 @@
 """Synthetic, local-only checks for terminal layout and evidence presentation."""
 
 import io
+import os
 import re
 import sqlite3
 import sys
@@ -154,3 +155,117 @@ def test_audit_shows_references_without_duplicate_or_control_sequences(monkeypat
     assert text.count("path:") == 1
     assert "\\x1b[2J" in text and "\x1b" not in text
     assert "cannot guarantee" in text
+
+
+def lines_without_style(text: str) -> list[str]:
+    return ANSI.sub("", text).splitlines()
+
+
+@pytest.mark.usefixtures("compatible_term")
+def test_tee_shows_color_on_screen_and_saves_a_plain_copy(tmp_path):
+    root = overview_data.populate(tmp_path / "work")
+    log = tmp_path / "console.txt"
+    runner = CliRunner()
+    args = ["--color", "always", "--tee", str(log), "summary", "-w", str(root)]
+    result = runner.invoke(main.app, args)
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert ANSI.search(result.stdout) and "[33m" in result.stdout
+    saved = log.read_text(encoding="utf-8")
+    assert "\x1b" not in saved and saved == ANSI.sub("", result.stdout)
+    assert "OSCP+" in saved and "coverage incomplete" in saved
+    if os.name == "posix":
+        assert log.stat().st_mode & 0o777 == 0o600
+    event = read_events(root)[-1]
+    assert event["arguments"] == args and event["stdout"] == saved and "\x1b" not in event["stdout"]
+
+
+@pytest.mark.usefixtures("compatible_term")
+def test_tee_copies_errors_in_order_and_appends_to_an_existing_file(tmp_path):
+    root = overview_data.populate(tmp_path / "work")
+    log = tmp_path / "console.txt"
+    log.write_text("earlier session\n", encoding="utf-8")
+    runner = CliRunner()
+    shown = runner.invoke(main.app, ["--color=always", f"--tee={log}", "summary", "-w", str(root)])
+    failed = runner.invoke(
+        main.app,
+        ["--color=always", "--tee", str(log), "target", "show", "192.0.2.99", "-w", str(root)],
+    )
+    assert shown.exit_code == 0 and failed.exit_code != 0 and ANSI.search(failed.stderr)
+    saved = log.read_text(encoding="utf-8")
+    assert saved.startswith("earlier session\n") and "\x1b" not in saved
+    assert saved.index("ZEROSCOPE") < saved.index(ANSI.sub("", failed.stderr).strip()[:20])
+
+
+@pytest.mark.parametrize(("variable", "value"), [("NO_COLOR", "1"), ("TERM", "dumb")])
+@pytest.mark.usefixtures("compatible_term")
+def test_tee_does_not_override_the_opt_out_of_color(tmp_path, monkeypatch, variable, value):
+    monkeypatch.setenv(variable, value)
+    root = overview_data.populate(tmp_path / "work")
+    log = tmp_path / "console.txt"
+    result = CliRunner().invoke(
+        main.app, ["--color", "always", "--tee", str(log), "summary", "-w", str(root)]
+    )
+    assert result.exit_code == 0 and "\x1b" not in result.stdout
+    assert log.read_text(encoding="utf-8") == result.stdout
+
+
+@pytest.mark.usefixtures("compatible_term")
+def test_tee_refuses_links_and_directories_before_running_anything(tmp_path):
+    root = overview_data.populate(tmp_path / "work")
+    events = read_events(root)
+    target = tmp_path / "elsewhere.txt"
+    target.write_text("keep\n", encoding="utf-8")
+    link = tmp_path / "link.txt"
+    link.symlink_to(target)
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    runner = CliRunner()
+    for bad in (link, folder):
+        result = runner.invoke(main.app, ["--tee", str(bad), "summary", "-w", str(root)])
+        assert result.exit_code == 2 and "cannot open the --tee file" in result.stderr
+    assert target.read_text(encoding="utf-8") == "keep\n" and read_events(root) == events
+
+
+def test_plain_log_removes_codes_split_across_writes(tmp_path):
+    from zeroscope.ui.terminal import PlainLog
+
+    path = tmp_path / "log.txt"
+    log = PlainLog(open(path, "wb"))  # noqa: SIM115 - closed by the log
+    for piece in ("\x1b[3", "1mred\x1b", "[0m and \x1b]8;;http://x", "\x07link\x1b]8;;\x07 end\n"):
+        log.write(piece)
+    log.write("cut \x1b[3")
+    log.close()
+    assert path.read_text(encoding="utf-8") == "red and link end\ncut "
+    long = tmp_path / "long.txt"
+    log = PlainLog(open(long, "wb"))  # noqa: SIM115 - closed by the log
+    log.write("a\x1b[" + "9" * 400 + "b")
+    log.close()
+    assert "\x1b" not in long.read_text(encoding="utf-8")
+    assert ANSI.sub("", "\x1b[31mred\x1b[0m") == "red"
+
+
+@pytest.mark.parametrize("columns", [24, 32, 40])
+@pytest.mark.usefixtures("compatible_term")
+def test_narrow_terminals_keep_every_line_inside_the_width(tmp_path, columns):
+    root = overview_data.populate(tmp_path / "work")
+    runner = CliRunner(env={"COLUMNS": str(columns)})
+    for args in (["summary"], ["target", "show", overview_data.TARGET], ["map"]):
+        for mode in ("always", "never"):
+            result = runner.invoke(main.app, ["--color", mode, *args, "-w", str(root)])
+            assert result.exit_code == 0, (args, result.output, result.exception)
+            assert all(len(line) <= columns for line in lines_without_style(result.stdout)), args
+
+
+@pytest.mark.parametrize("columns", [30, 80, 200])
+@pytest.mark.usefixtures("compatible_term")
+def test_report_on_the_console_is_exactly_the_markdown(tmp_path, columns):
+    from zeroscope.reporting.reports import report
+
+    root = overview_data.populate(tmp_path / "work")
+    expected = report(root).rstrip("\n")
+    for mode in ("always", "never"):
+        result = CliRunner(env={"COLUMNS": str(columns)}).invoke(
+            main.app, ["--color", mode, "report", "-w", str(root)]
+        )
+        assert result.exit_code == 0 and "\x1b" not in result.stdout
+        assert result.stdout.rstrip("\n") == expected
