@@ -16,7 +16,7 @@ from pathlib import Path
 import overview_data as lab
 import pytest
 from conftest import REAL_POPEN
-from test_ad_dns import DOMAIN, RECORDS
+from test_ad_dns import DOMAIN, RECORDS, assert_srv_views_are_tentative
 from test_integrated import invoke
 
 from zeroscope.core.observations import Observations, ServiceObservation
@@ -228,7 +228,8 @@ def test_real_dns_ad_srv_preserves_scope_evidence_and_views(tmp_path, monkeypatc
         assert f"tcp/{port}" in service.source and "#" in service.source
     assert read_view(root).known_targets == {TARGET}
 
-    for command in (("windows",), ("summary",)):
+    # The default summary is the compact dashboard; the full detail is `summary --all`.
+    for command in (("windows",), ("summary", "--all")):
         shown = invoke([*command, "-w", str(root)])
         assert shown.exit_code == 0, (command, shown.output, shown.exception)
         text = " ".join(shown.output.split()).lower()
@@ -236,6 +237,7 @@ def test_real_dns_ad_srv_preserves_scope_evidence_and_views(tmp_path, monkeypatc
         for host, srv_port, priority, weight in RECORDS.values():
             assert f"{host.rstrip('.')}:{srv_port}" in text
             assert f"priority {priority}" in text and f"weight {weight}" in text
+    assert_srv_views_are_tentative(root)
 
     events = [event for event in read_events(root) if event.get("operation") in expected_commands]
     assert len(events) == 6

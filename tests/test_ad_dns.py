@@ -1,5 +1,6 @@
 """AD DNS planning, recorded evidence and correlation against the fictional DNS lab."""
 
+import re
 from pathlib import Path
 
 import pytest
@@ -30,6 +31,29 @@ def dig_response(owner, host, port, priority, weight):
         ";; ADDITIONAL SECTION:\n"
         f"{host} 60 IN A 203.0.113.99\n\n"
     ).encode()
+
+
+def assert_srv_views_are_tentative(root):
+    """Check where the views show AD DNS SRV evidence and that it stays tentative.
+
+    `windows` lists every record under its tentative heading; the default `summary` is the
+    compact dashboard, which points to `summary --all`, where each record is labelled tentative.
+    """
+    windows_text = " ".join(invoke(["windows", "-w", str(root)]).output.split()).lower()
+    heading = "ad dns services (tentative; hosts not contacted)"
+    assert heading in windows_text
+    section = windows_text[windows_text.index(heading) :]
+    full = invoke(["summary", "--all", "-w", str(root)])
+    assert full.exit_code == 0, (full.output, full.exception)
+    full_text = " ".join(full.output.split()).lower()
+    for host, port, priority, weight in RECORDS.values():
+        shown = f"{host.rstrip('.')}:{port}"
+        detail = f"priority {priority}; weight {weight}"
+        assert shown in section and detail in section
+        assert re.search(rf"dns srv \(tentative\): [^;]*{re.escape(shown)}; {detail}", full_text)
+    compact = invoke(["summary", "-w", str(root)])
+    assert compact.exit_code == 0, (compact.output, compact.exception)
+    assert "summary --all" in " ".join(compact.output.split())
 
 
 @pytest.mark.parametrize("operation,prefix", protocols.AD_SRV_OPERATIONS.items())
@@ -224,3 +248,4 @@ def test_dns_ad_srv_end_to_end_preserves_evidence_and_never_contacts_returned_ho
         assert shown.exit_code == 0, (command, shown.output, shown.exception)
         assert "tentative" in shown.output.lower() and "dc1.lab.test" in shown.output
         assert "gc.lab.test" in shown.output and "3268" in shown.output
+    assert_srv_views_are_tentative(root)
