@@ -16,7 +16,13 @@ from zeroscope.core.provenance import service_provenance
 from zeroscope.overview.build import build
 from zeroscope.overview.correlate import authority, identification, source_description
 from zeroscope.overview.model import HIGHLIGHT_ORDER
-from zeroscope.overview.presentation import operation_summary, recorded_steps, service_status
+from zeroscope.overview.presentation import (
+    operation_summary,
+    operation_tone,
+    recorded_steps,
+    service_status,
+    service_tone,
+)
 from zeroscope.overview.webtech import describe as describe_technology
 from zeroscope.overview.windows import describe_ad_service
 from zeroscope.storage.database import evidence_state
@@ -197,7 +203,19 @@ def _reference_ids(source: str) -> Iterable[int]:
         yield from (int(part[1:]) for part in match[1].split(", ") if len(part) <= 19)
 
 
-def report(root: Path, target: str | None = None, language: str = "es") -> str:
+_INDICATORS = {"success": "🟢", "warning": "🟡", "neutral": "⚪", "danger": "🔴", "info": "🔵"}
+
+
+def _callout(kind: str, title: str, *paragraphs: str) -> str:
+    """Render native Obsidian callouts as readable Markdown blockquotes elsewhere."""
+    content = "\n\n".join(paragraphs)
+    lines = "\n".join(f"> {line}" if line else ">" for line in content.splitlines())
+    return f"> [!{kind}] {title}\n{lines}"
+
+
+def report(
+    root: Path, target: str | None = None, language: str = "es", *, obsidian: bool = False
+) -> str:
     if language not in ("es", "en"):
         raise ImportDataError("Language must be es or en.")
     view = read_view(root, target)
@@ -222,6 +240,9 @@ def report(root: Path, target: str | None = None, language: str = "es") -> str:
     def label(spanish: str, english: str) -> str:
         return spanish if es else english
 
+    def indicator(value: str, tone: str) -> str:
+        return f"{_INDICATORS[tone]} {value}" if obsidian else value
+
     services = [
         [
             address,
@@ -230,7 +251,7 @@ def report(root: Path, target: str | None = None, language: str = "es") -> str:
             if fact.earlier or fact.stale_by
             else fact.state,
             identification(fact, language),
-            service_status(fact, language),
+            indicator(service_status(fact, language), service_tone(fact)),
             source_description(fact, language),
             refs(*fact.imports),
         ]
@@ -330,6 +351,7 @@ def report(root: Path, target: str | None = None, language: str = "es") -> str:
     coverage = []
     operations = []
     signals = []
+    failed = False
     for address, overview in overviews.items():
         discovery = overview.run.discovery or {}
         unknown = list(overview.gaps.unfinished)
@@ -349,14 +371,22 @@ def report(root: Path, target: str | None = None, language: str = "es") -> str:
                 overview.run.profile
                 or overview.stats.profile
                 or ("Importaciones" if es else "Imports"),
-                overview.run.outcome,
-                overview.gaps.verdict,
+                indicator(overview.run.outcome, operation_tone(overview.run.outcome))
+                if obsidian and overview.run.outcome
+                else overview.run.outcome,
+                (
+                    indicator(overview.gaps.verdict, "warning")
+                    if overview.gaps.verdict in {"incomplete", "limited"}
+                    else overview.gaps.verdict
+                ),
                 overview.stats.scanned,
                 ". ".join(unknown) or None,
                 ". ".join(overview.gaps.not_requested) or None,
             ]
         )
         counts, exceptions = operation_summary(overview)
+        failed |= any(operation_tone(status) == "danger" for status, _ in exceptions)
+        failed |= operation_tone(overview.run.outcome or "") == "danger"
         if counts.get("completed"):
             completed = Counter(
                 row.step.partition(" ")[0]
@@ -364,9 +394,11 @@ def report(root: Path, target: str | None = None, language: str = "es") -> str:
                 if not row.earlier and row.status == "completed"
             )
             totals = ", ".join(f"{name} ({count})" for name, count in completed.items())
-            operations.append([address, label("Completadas", "Completed"), totals, None])
+            operations.append(
+                [address, indicator(label("Completadas", "Completed"), "success"), totals, None]
+            )
         operations.extend(
-            [address, status, ", ".join(labels), reason or None]
+            [address, indicator(status, operation_tone(status)), ", ".join(labels), reason or None]
             for (status, reason), labels in exceptions.items()
         )
         for item in overview.highlights:
@@ -521,9 +553,35 @@ def report(root: Path, target: str | None = None, language: str = "es") -> str:
             )
     sections: list[tuple[str, str]] = []
 
-    def section(heading: str, columns: list[str], rows: list[list[object]]) -> None:
+    def section(
+        heading: str, columns: list[str], rows: list[list[object]], *, callout: str = ""
+    ) -> None:
         if rows:
-            sections.append((heading, _table(columns, rows)))
+            table = _table(columns, rows)
+            sections.append((heading, f"{callout}\n\n{table}" if callout else table))
+
+    limited = any(overview.gaps.verdict != "no known gaps" for overview in overviews.values())
+    tentative = any(row.tentative for row in facts.values())
+    confirmed = sum(service_tone(row) == "success" for row in facts.values())
+    conflicts = any(
+        priority == HIGHLIGHT_ORDER.index("contradiction") for priority, _, _ in signals
+    )
+    damaged = sum(item[-1] == "ERROR" for item in imports)
+    coverage_notes = []
+    if limited:
+        coverage_notes.append(
+            label(
+                "Revise las incógnitas y el alcance registrado.",
+                "Check the recorded scope and remaining unknowns.",
+            )
+        )
+    if tentative:
+        coverage_notes.append(
+            label(
+                "Los indicios tentativos requieren más evidencia.",
+                "Tentative results require more evidence.",
+            )
+        )
 
     section(
         label("Alcance y objetivo", "Scope and objective"),
@@ -537,6 +595,13 @@ def report(root: Path, target: str | None = None, language: str = "es") -> str:
             "Target|Profile|Run outcome|Coverage|TCP examined|Still unknown|Not requested",
         ).split("|"),
         coverage,
+        callout=_callout(
+            "warning",
+            label("Cobertura e indicios", "Coverage and indications"),
+            " ".join(coverage_notes),
+        )
+        if obsidian and coverage_notes
+        else "",
     )
     section(
         label("Servicios según todas las evidencias", "Services from all the evidence"),
@@ -545,6 +610,18 @@ def report(root: Path, target: str | None = None, language: str = "es") -> str:
             "Target|Port|State|Service / product / version|Identification|Source|Evidence",
         ).split("|"),
         services,
+        callout=_callout(
+            "success",
+            label("Protocolos confirmados", "Confirmed protocols"),
+            label(
+                f"Confirmaciones de protocolo registradas: **{confirmed}**. La procedencia de "
+                "productos y versiones se indica en la tabla.",
+                f"Recorded protocol confirmations: **{confirmed}**. See the table for product "
+                "and version provenance.",
+            ),
+        )
+        if obsidian and confirmed
+        else "",
     )
     section(
         label("Otras declaraciones de la fuente", "Additional source claims"),
@@ -561,6 +638,16 @@ def report(root: Path, target: str | None = None, language: str = "es") -> str:
             "Target|Observation|Context|Source|Evidence",
         ).split("|"),
         [row for _, _, row in sorted(signals, key=lambda signal: signal[:2])],
+        callout=_callout(
+            "warning",
+            label("Diferencias entre fuentes", "Differences between sources"),
+            label(
+                "Compare las referencias de las observaciones que discrepan.",
+                "Compare the references for observations that disagree.",
+            ),
+        )
+        if obsidian and conflicts
+        else "",
     )
     section(
         label("Recursos web", "Web resources"),
@@ -638,7 +725,23 @@ def report(root: Path, target: str | None = None, language: str = "es") -> str:
         label("Importación|Tipo|UTC|SHA-256|Integridad", "Import|Type|UTC|SHA-256|Integrity").split(
             "|"
         ),
-        imports,
+        [
+            [
+                *item[:-1],
+                indicator(item[-1], {"OK": "success", "ERROR": "danger"}.get(item[-1], "neutral")),
+            ]
+            for item in imports
+        ],
+        callout=_callout(
+            "danger",
+            label("Error de integridad", "Integrity error"),
+            label(
+                f"Importaciones con error: **{damaged}**. Revise sus referencias en el manifiesto.",
+                f"Imports with an error: **{damaged}**. Review their references in the manifest.",
+            ),
+        )
+        if obsidian and damaged
+        else "",
     )
     if imports:
         name, body = sections[-1]
@@ -665,6 +768,16 @@ def report(root: Path, target: str | None = None, language: str = "es") -> str:
             "Target|Status|Operations / steps|Reason",
         ).split("|"),
         operations,
+        callout=_callout(
+            "danger",
+            label("Operaciones con errores", "Operations with errors"),
+            label(
+                "Consulte el estado y los motivos registrados.",
+                "See the recorded states and reasons.",
+            ),
+        )
+        if obsidian and failed
+        else "",
     )
 
     introduction = label(
@@ -690,7 +803,7 @@ def report(root: Path, target: str | None = None, language: str = "es") -> str:
         ),
     ]
     if coverage:
-        verdicts = ", ".join(dict.fromkeys(row[3] for row in coverage))
+        verdicts = ", ".join(dict.fromkeys(item.gaps.verdict for item in overviews.values()))
         executive.append(
             label("**Cobertura registrada.** ", "**Recorded coverage.** ")
             + _presentation_md(verdicts)
@@ -705,7 +818,6 @@ def report(root: Path, target: str | None = None, language: str = "es") -> str:
         )
     if imports:
         verified = sum(item[-1] == "OK" for item in imports)
-        damaged = sum(item[-1] == "ERROR" for item in imports)
         executive.append(
             label(
                 f"**Evidencias.** {verified}/{len(imports)} importaciones verificadas por SHA-256."
@@ -729,9 +841,19 @@ def report(root: Path, target: str | None = None, language: str = "es") -> str:
         "The audit trail may lack original output.",
     )
     sections = [
-        (executive[0], "\n\n".join(executive[1:])),
+        (
+            executive[0],
+            _callout("info", label("Estado general", "At a glance"), *executive[1:])
+            if obsidian
+            else "\n\n".join(executive[1:]),
+        ),
         *sections,
-        (label("Limitaciones", "Limitations"), limits),
+        (
+            label("Limitaciones", "Limitations"),
+            _callout("note", label("Lectura del informe", "Reading this report"), limits)
+            if obsidian
+            else limits,
+        ),
     ]
     body = "\n\n".join(f"## {heading}\n\n{content}" for heading, content in sections)
     return f"# {title}: {_presentation_md(scope)}\n\n{body}\n"
@@ -786,7 +908,7 @@ def export_obsidian(root: Path, vault: Path, target: str | None, language: str) 
     findings = sorted(view.findings, key=lambda row: row["id"])
     available = {row["id"] for row in view.imports}
     documents = {}
-    overview = report(root, language=language)
+    overview = report(root, language=language, obsidian=True)
     if targets:
         overview += "\n## Targets\n\n" + "".join(
             f"- [{_presentation_md(item)}](Targets/{filename(item)})\n" for item in targets
@@ -800,7 +922,7 @@ def export_obsidian(root: Path, vault: Path, target: str | None, language: str) 
             for row in sorted(scoped.findings, key=lambda row: row["id"])
         )
         documents[base / "Targets" / filename(item)] = (
-            report(root, item, language) + "\n[Overview](../Overview.md) · "
+            report(root, item, language, obsidian=True) + "\n[Overview](../Overview.md) · "
             "[Evidence](../Evidence/manifest.md)\n"
             + ("\n## Observations\n\n" + links if links else "")
         )

@@ -35,6 +35,29 @@ def service_status(row: PortRow, language: str = "en") -> str:
     return "Desconocido" if es else "Unknown"
 
 
+def service_tone(row: PortRow) -> str:
+    """Distinguish protocol evidence from tool reports and conventional port labels."""
+    return {
+        "Protocol confirmed": "success",
+        "Tentative": "warning",
+        "Unknown": "neutral",
+        "Port label": "neutral",
+    }.get(service_status(row), "info")
+
+
+def operation_tone(status: str) -> str:
+    return {
+        "completed": "success",
+        "failed": "danger",
+        "timeout": "danger",
+        "partial": "warning",
+        "interrupted": "warning",
+        "pending": "warning",
+        "running": "info",
+        "dry run": "info",
+    }.get(status, "neutral")
+
+
 def recorded_steps(data: Overview) -> list[CoverageRow]:
     # These synthetic rows describe scope. They are already presented as coverage limits.
     return [r for r in data.coverage if r.step not in {"UDP ports", "TCP ports beyond tcp-basic"}]

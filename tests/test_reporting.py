@@ -10,7 +10,7 @@ from typer.testing import CliRunner
 from zeroscope.cli.main import app
 from zeroscope.core.observations import ImportDataError
 from zeroscope.core.workspace import init_workspace
-from zeroscope.reporting.audit import read_events
+from zeroscope.reporting.audit import read_events, record_event
 from zeroscope.reporting.reports import BEGIN, END, export_obsidian, md, report, write_managed
 from zeroscope.storage.database import DATABASE
 
@@ -86,6 +86,44 @@ def test_report_omits_empty_chapters_and_sensitive_http_values(tmp_path):
     ):
         assert private not in document
     assert "/next" in document and "[#1](#evidence-1)" in document
+
+
+def test_obsidian_uses_semantic_callouts_and_preserves_ordinary_markdown(tmp_path):
+    root = synthetic.populate(tmp_path / "work")
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    overview = export_obsidian(root, vault, None, "en")
+    decorated = overview.read_text(encoding="utf-8")
+    assert "> [!info] At a glance" in decorated
+    assert "> [!success] Confirmed protocols" in decorated
+    assert "> [!warning] Coverage and indications" in decorated
+    assert "> [!note] Reading this report" in decorated
+    assert "> [!danger]" not in decorated
+    assert "| 🟢 Protocol confirmed | banner" in decorated
+    assert "| ⚪ Port label |" in decorated
+    assert "| 🟢 OK |" in decorated
+    assert "[#2](#evidence-2)" in decorated and "11/11 imports verified by SHA-256" in decorated
+    assert "\x1b" not in decorated and "<style" not in decorated
+
+    plain = report(root, language="en")
+    assert "[!" not in plain and "| Protocol confirmed | banner" in plain and "| OK |" in plain
+    with closing(sqlite3.connect(root / DATABASE)) as connection, connection:
+        connection.execute("UPDATE imports SET original = ? WHERE id = 4", (b"altered",))
+    changed = report(root, language="en", obsidian=True)
+    assert "> [!danger] Integrity error" in changed and "| 🔴 ERROR |" in changed
+
+    record_event(
+        root,
+        {
+            "operation": "run-summary",
+            "target": synthetic.TARGET,
+            "outcome": "failed",
+            "steps": [{"step": "Synthetic operation", "status": "failed", "detail": "Test error"}],
+        },
+    )
+    changed = report(root, language="en", obsidian=True)
+    assert "> [!danger] Operations with errors" in changed
+    assert "| 🔴 failed | Synthetic operation | Test error |" in changed
 
 
 def test_managed_notes_and_unmanaged_files(tmp_path):

@@ -605,6 +605,12 @@ SHA-256 digests and verification status. Empty sections are omitted. Reports sup
 fragments and sensitive HTTP headers. Review the report before sharing. Workspace paths, hostnames,
 product strings and other recorded labels may still be sensitive.
 
+Terminal color is automatic. Set `--color always` or `--color never` before the subcommand to
+choose explicitly. A non-empty `NO_COLOR` or `TERM=dumb` disables color in all modes. The CLI
+audit captures plain text. See the [terminal examples](docs/TERMINAL_UI_EXAMPLES.md#color-de-terminal)
+for a colored preview with a clean `tee` log. Obsidian exports use native callouts and text-labeled
+status indicators. Standard Markdown exports keep their conventional layout.
+
 The active single-purpose commands (`web`, `tls`, `banner`, `smb`, `dns`, `ldap`) keep their own output. `udp` is disabled.
 
 ## Execution, evidence and audit

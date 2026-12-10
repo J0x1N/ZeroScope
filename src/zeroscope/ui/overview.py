@@ -18,9 +18,15 @@ from rich.text import Text
 
 from zeroscope.overview import webmap, webtech, windows
 from zeroscope.overview.model import Block, Highlight, Overview, PortRow, WebOrigin, WebRow
-from zeroscope.overview.presentation import operation_summary, recorded_steps, service_status
+from zeroscope.overview.presentation import (
+    operation_summary,
+    operation_tone,
+    recorded_steps,
+    service_status,
+    service_tone,
+)
 from zeroscope.reporting.reports import display_text, safe_reference_path, safe_url
-from zeroscope.ui.terminal import EXAM_NOTICE, safe
+from zeroscope.ui.terminal import EXAM_NOTICE, TONE_STYLE, safe
 
 MAX_WIDTH = 118
 NARROW = 64  # below this tables become stacked lines
@@ -33,19 +39,6 @@ UNICODE = {"ok": "✔", "fail": "✖", "warn": "▲", "dot": "●", "sep": "·",
 UNICODE |= {"half": "◐", "ask": "?", "more": "…"}
 PLAIN = {"ok": "+", "fail": "x", "warn": "!", "dot": "*", "sep": "|", "arrow": "->", "skip": "o"}
 PLAIN |= {"half": "~", "ask": "?", "more": "..."}
-STATUS_STYLE = {
-    "completed": "green",
-    "partial": "yellow",
-    "interrupted": "yellow",
-    "failed": "red",
-    "timeout": "red",
-    "skipped": "dim",
-    "not run": "dim",
-    "no response": "dim",
-    "dry run": "cyan",
-    "running": "cyan",
-    "recorded": "dim",
-}
 KIND_LABEL = {
     "banner": "declared",
     "contradiction": "conflict",
@@ -138,7 +131,7 @@ def header(look: Look, status: str, verdict: str | None = None) -> None:
     grid.add_column(justify="right", no_wrap=True)
     title = Text("ZEROSCOPE", style="bold cyan")
     state = Text(f"v{version('zeroscope')} {g['sep']} ", style="dim")
-    state.append(f"{g['dot']} {status}", style=STATUS_STYLE.get(status, "dim"))
+    state.append(f"{g['dot']} {status}", style=TONE_STYLE[operation_tone(status)])
     if verdict and look.width >= 70:  # narrower: the Coverage row below says it
         # How the execution ended and how much of the target is known are different things.
         state.append(f" {g['sep']} ", style="dim")
@@ -167,9 +160,12 @@ def _run_text(look: Look, data: Overview) -> Text:
         return Text("no ZeroScope run recorded; data come from imports", style="dim")
     sep = look.g["sep"]
     timed = [moment(run.started), duration(run.seconds)] if run.started or run.seconds else []
+    text = Text.assemble((look.fit(f" {sep} ".join(timed)), "dim"))
     if run.outcome:
-        timed.append(run.outcome)
-    return Text(look.fit(f" {sep} ".join(timed)))
+        if timed:
+            text.append(f" {sep} ")
+        text.append(look.fit(run.outcome), style=TONE_STYLE[operation_tone(run.outcome)])
+    return text
 
 
 def executive(look: Look, data: Overview, show_all: bool) -> None:
@@ -191,18 +187,21 @@ def executive(look: Look, data: Overview, show_all: bool) -> None:
         nmap = statuses.count("Nmap reported")
         imported = statuses.count("Import reported") + statuses.count("RPC registry declared")
         tentative = statuses.count("Tentative")
-        details = []
+        details = Text(plural(len(opened), "recorded open port"))
+        separator = f" {look.g['sep']} "
         if confirmed:
-            details.append(plural(confirmed, "protocol") + " confirmed")
+            details.append(separator)
+            details.append(plural(confirmed, "protocol") + " confirmed", style="green")
         if nmap:
-            details.append(f"{nmap} reported by Nmap")
+            details.append(separator)
+            details.append(f"{nmap} reported by Nmap", style="cyan")
         if imported:
-            details.append(f"{imported} from other imports")
+            details.append(separator)
+            details.append(f"{imported} from other imports", style="cyan")
         if tentative:
-            details.append(f"{tentative} tentative")
-        look.out(
-            Text(f" {look.g['sep']} ".join([plural(len(opened), "recorded open port"), *details]))
-        )
+            details.append(separator)
+            details.append(f"{tentative} tentative", style="yellow")
+        look.out(details)
     limited_tcp = any(reason.startswith("TCP:") for reason in data.gaps.not_requested)
     if data.stats.scanned is not None and not data.stats.not_examined and not limited_tcp:
         look.out(_pair("TCP examined", str(data.stats.scanned), 14))
@@ -217,7 +216,9 @@ def executive(look: Look, data: Overview, show_all: bool) -> None:
     run_reasons = {f"the run was {data.run.outcome}", f"the run {data.run.outcome}"}
     reasons = [reason for reason in data.gaps.unfinished if reason not in run_reasons]
     if reasons:
-        look.out(Text(look.fit("Still unknown: " + ". ".join(reasons)), style="yellow"))
+        line = Text.assemble(("Still unknown: ", "yellow"))
+        line.append(look.fit(". ".join(reasons)))
+        look.out(line)
     discovery = data.run.discovery or {}
     if discovery.get("not_examined_ports"):
         look.out(
@@ -247,7 +248,9 @@ def _marker(look: Look, item: Highlight) -> Text:
     g = look.g
     if item.kind == "incomplete":
         return Text(g["ask"], style="dim yellow")
-    return Text(g["warn"], style="yellow")
+    if item.kind in {"contradiction", "auth"}:
+        return Text(g["warn"], style="yellow")
+    return Text(g["dot"], style="cyan")
 
 
 def highlights(look: Look, data: Overview, show_all: bool) -> None:
@@ -302,10 +305,10 @@ def highlights(look: Look, data: Overview, show_all: bool) -> None:
 def _service_text(row: PortRow) -> Text:
     name = safe(display_text(row.service or "unknown"))
     if row.confirmed:
-        style = "bold green" if service_status(row) == "Protocol confirmed" else "dim"
+        style = "bold" if service_tone(row) == "success" else ""
         return Text(name, style=style)
     if row.tentative:
-        return Text(safe(display_text(row.tentative)) + "? (tentative)", style="yellow italic")
+        return Text(safe(display_text(row.tentative)) + "? (tentative)", style="italic")
     return Text(name + ("?" if row.service else ""), style="dim italic")
 
 
@@ -314,10 +317,10 @@ def _state_text(row: PortRow) -> Text:
         return Text("open*", style="yellow")
     if row.earlier:
         return Text("open (earlier)", style="yellow")
-    return Text(safe(row.state), style="green" if row.state == "open" else "dim")
+    return Text(safe(row.state), style="" if row.state == "open" else "dim")
 
 
-def _service_source(row: PortRow) -> str:
+def _service_source(look: Look, row: PortRow) -> Text:
     source = row.source
     status = service_status(row)
     if row.product_source:
@@ -332,7 +335,10 @@ def _service_source(row: PortRow) -> str:
         ids = ", ".join(f"#{n}" for n in others[:3])
         more = f" +{len(others) - 3}" if len(others) > 3 else ""
         parts.append(ids + more)
-    return " | ".join(parts)
+    styled = Text.assemble((look.fit(parts[0]), TONE_STYLE[service_tone(row)]))
+    if len(parts) > 1:
+        styled.append(look.fit(" | " + " | ".join(parts[1:])), style="dim")
+    return styled
 
 
 def render_ports(look: Look, rows: list[PortRow]) -> None:
@@ -345,7 +351,8 @@ def render_ports(look: Look, rows: list[PortRow]) -> None:
             look.out(line)
             detail = " ".join(x for x in (row.product, row.version) if x)
             prefix = f"{detail}  " if detail else ""
-            evidence_text = Text(look.fit(f"{prefix}{_service_source(row)}"), style="dim")
+            evidence_text = Text(look.fit(prefix))
+            evidence_text.append_text(_service_source(look, row))
             look.out(Padding(evidence_text, (0, 0, 0, 2)))
         return
     table = Table(box=box.SIMPLE_HEAD, show_edge=False, pad_edge=False, padding=(0, 1))
@@ -365,7 +372,7 @@ def render_ports(look: Look, rows: list[PortRow]) -> None:
             _service_text(row),
             Text(look.fit(row.product or "-"), style="" if row.product else "dim"),
             Text(look.fit(row.version or "-"), style="" if row.version else "dim"),
-            Text(look.fit(_service_source(row)), style="dim"),
+            _service_source(look, row),
         )
     look.out(table)
 
@@ -869,15 +876,16 @@ def coverage(look: Look, data: Overview) -> None:
     grid.add_column(ratio=3, overflow="fold")
     grid.add_column(ratio=2, overflow="fold")
     for row in steps:
-        style = STATUS_STYLE.get(row.status, "dim")
+        style = TONE_STYLE[operation_tone(row.status)]
         step = Text(look.fit(row.step))
         if row.earlier:
             step.append("  (earlier run)", style="dim")
         grid.add_row(
             Text(marks.get(row.status, g["skip"]), style=style),
             step,
-            Text(
-                look.fit(f"{row.status}" + (f": {row.detail}" if row.detail else "")), style=style
+            Text.assemble(
+                (look.fit(row.status), style),
+                (look.fit(f": {row.detail}"), "dim") if row.detail else "",
             ),
         )
     if steps:
@@ -911,15 +919,23 @@ def _compact_operations(look: Look, data: Overview) -> None:
         return
     section(look, "Operations")
     if counts:
-        totals = " | ".join(f"{status} {count}" for status, count in counts.items())
-        look.out(Text(look.fit("Recorded steps: " + totals)))
+        totals = Text("Recorded steps: ")
+        for index, (status, count) in enumerate(counts.items()):
+            if index:
+                totals.append(" | ", style="dim")
+            totals.append(look.fit(f"{status} {count}"), style=TONE_STYLE[operation_tone(status)])
+        look.out(totals)
     for (status, reason), labels in list(exceptions.items())[:5]:
-        text = f"{status.capitalize()} ({len(labels)})  " + ", ".join(labels[:3])
+        text = ", ".join(labels[:3])
         if len(labels) > 3:
             text += f" +{len(labels) - 3}"
         if reason:
             text += f" ({reason})"
-        look.out(Text(look.fit(text), style=STATUS_STYLE.get(status, "dim")))
+        line = Text.assemble(
+            (look.fit(f"{status.capitalize()} ({len(labels)})"), TONE_STYLE[operation_tone(status)])
+        )
+        line.append("  " + look.fit(text))
+        look.out(line)
     if len(exceptions) > 5:
         look.out(Text(f"{len(exceptions) - 5} more groups: zeroscope summary --all", style="dim"))
 
@@ -929,7 +945,13 @@ def evidence(look: Look, data: Overview, show_all: bool) -> None:
     if not info.imports and not info.audit_records:
         return
     section(look, "Evidence and audit")
-    state = Text(f"{info.verified}/{info.imports} imports verified by SHA-256")
+    tone = "neutral"
+    if info.damaged:
+        tone = "danger"
+    elif info.imports:
+        tone = "success" if info.verified == info.imports else "warning"
+    state = Text.assemble((f"{info.verified}/{info.imports}", TONE_STYLE[tone]))
+    state.append(" imports verified by SHA-256")
     state.append(f" {look.g['sep']} {plural(info.audit_records, 'audit record')}", style="dim")
     look.out(state)
     if show_all and info.refs:

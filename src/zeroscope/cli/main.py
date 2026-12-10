@@ -39,7 +39,7 @@ from zeroscope.storage.database import (
 )
 from zeroscope.storage.sanitized import sanitized_copy
 from zeroscope.storage.views import read_view
-from zeroscope.ui.terminal import console, error_console, safe, show_banner
+from zeroscope.ui.terminal import TONE_STYLE, ColorMode, console, error_console, safe, show_banner
 from zeroscope.ui.views import (
     display_title,
     finding_category,
@@ -92,6 +92,10 @@ def version_callback(value: bool) -> None:
 
 @app.callback()
 def main(
+    _color: Annotated[
+        ColorMode,
+        typer.Option("--color", help="Terminal color. NO_COLOR and TERM=dumb take precedence."),
+    ] = ColorMode.AUTO,
     _version: Annotated[
         bool,
         typer.Option(
@@ -178,7 +182,8 @@ def audit_command(ctx: typer.Context, workspace: WorkspaceOption = Path(".")) ->
 
 
 def _show_audit_check(result: dict) -> None:
-    console.print(f"Audit: {result['status']}")
+    tone = "warning" if result["issues"] else "success"
+    console.print(Text.assemble("Audit: ", (safe(result["status"]), TONE_STYLE[tone])))
     console.print(
         "Audit cannot guarantee that all original outputs were captured or retained; "
         "review the evidence and documentation manually."

@@ -1,18 +1,97 @@
 """Synthetic, local-only checks for terminal layout and evidence presentation."""
 
 import io
+import re
 import sqlite3
+import sys
 from contextlib import closing
 from dataclasses import replace
 
 import overview_data
 import pytest
 from rich.console import Console
+from typer.testing import CliRunner
 
 from zeroscope.cli import main
 from zeroscope.overview.build import build
+from zeroscope.reporting.audit import read_events
 from zeroscope.storage.database import DATABASE
 from zeroscope.ui import overview
+from zeroscope.ui.terminal import ColorMode, command_color, console
+
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+@pytest.fixture
+def compatible_term(monkeypatch):
+    monkeypatch.setenv("TERM", "xterm-256color")
+    for name in ("NO_COLOR", "FORCE_COLOR", "TTY_COMPATIBLE", "TTY_INTERACTIVE"):
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.mark.usefixtures("compatible_term")
+def test_auto_color_respects_the_stream(monkeypatch):
+    class Interactive(io.StringIO):
+        def isatty(self):
+            return True
+
+    redirected, interactive = io.StringIO(), Interactive()
+    monkeypatch.setattr(sys, "stdout", interactive)
+    with command_color(ColorMode.AUTO):
+        console.print("[green]Completed[/]")
+    monkeypatch.setattr(sys, "stdout", redirected)
+    with command_color(ColorMode.AUTO):
+        console.print("[green]Completed[/]")
+    assert ANSI.sub("", interactive.getvalue()) == redirected.getvalue() == "Completed\n"
+    assert ANSI.search(interactive.getvalue())
+
+
+@pytest.mark.usefixtures("compatible_term")
+def test_force_color_does_not_store_escapes_or_break_audit_dispatch(tmp_path):
+    root = overview_data.populate(tmp_path / "work")
+    runner = CliRunner()
+    args = ["--color", "always", "summary", "-w", str(root)]
+    result = runner.invoke(main.app, args)
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert ANSI.search(result.stdout)
+    assert "[32m" in result.stdout and "[33m" in result.stdout and "[36m" in result.stdout
+    event = read_events(root)[-1]
+    assert event["arguments"] == args
+    assert event["stdout"] == ANSI.sub("", result.stdout)
+    assert "\x1b" not in event["stdout"]
+
+    target_args = ["--color=always", "target", "show", "192.0.2.99", "-w", str(root)]
+    error = runner.invoke(main.app, target_args)
+    assert error.exit_code != 0 and ANSI.search(error.stderr)
+    event = read_events(root)[-1]
+    assert event["arguments"] == target_args and event["target"] == "192.0.2.99"
+    assert event["stderr"] == ANSI.sub("", error.stderr)
+
+    before = read_events(root)
+    check = runner.invoke(main.app, ["--color=always", "audit", "check", "-w", str(root)])
+    assert check.exit_code == 1 and "discrepancies" in check.stdout and ANSI.search(check.stdout)
+    assert read_events(root) == before
+
+
+@pytest.mark.parametrize(("variable", "value"), [("NO_COLOR", "1"), ("TERM", "dumb")])
+@pytest.mark.usefixtures("compatible_term")
+def test_environment_opt_out_takes_precedence_over_always(monkeypatch, variable, value):
+    monkeypatch.setenv(variable, value)
+    runner = CliRunner()
+    for args in (["--color", "always", "--help"], ["--color=always", "summary", "--help"]):
+        result = runner.invoke(main.app, args)
+        assert result.exit_code == 0 and "\x1b" not in result.output
+
+
+@pytest.mark.usefixtures("compatible_term")
+def test_never_color_and_isolation_between_invocations(tmp_path):
+    root = overview_data.populate(tmp_path / "work")
+    runner = CliRunner()
+    for mode in ("always", "never", "auto"):
+        result = runner.invoke(main.app, ["--color", mode, "summary", "-w", str(root)])
+        assert result.exit_code == 0 and ("\x1b" in result.stdout) == (mode == "always")
+    invalid = runner.invoke(main.app, ["--color", "rainbow", "summary", "-w", str(root)])
+    assert invalid.exit_code == 2 and "rainbow" in invalid.output
 
 
 def render(data, width, **options):

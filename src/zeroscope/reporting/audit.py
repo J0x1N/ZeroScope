@@ -17,6 +17,7 @@ from typer.core import TyperGroup
 from zeroscope.core import filelock
 from zeroscope.core.privacy import open_private, private_directory, reject_symlinks
 from zeroscope.storage.database import list_rows
+from zeroscope.ui.terminal import ColorMode, command_color, plain_terminal_text
 
 
 def digest(data: bytes) -> str:
@@ -194,8 +195,9 @@ def _option(args: list[str], long: str, short: str | None = None) -> str | None:
 class _CommandAudit:
     """One CLI invocation, recorded in every workspace it is attached to."""
 
-    def __init__(self, args: list[str], stdout: _Tee, stderr: _Tee):
+    def __init__(self, args: list[str], command_args: list[str], stdout: _Tee, stderr: _Tee):
         self.args = args
+        self.command_args = command_args
         self.stdout = stdout
         self.stderr = stderr
         self.event_id = uuid.uuid4().hex
@@ -264,14 +266,18 @@ class _CommandAudit:
                             {"path": str(path.resolve()), "sha256": digest(path.read_bytes())}
                         )
                 target = _option(self.args, "--target")
-                if target is None and len(self.args) > 2 and self.args[:2] == ["target", "show"]:
-                    target = self.args[2]
+                if (
+                    target is None
+                    and len(self.command_args) > 2
+                    and self.command_args[:2] == ["target", "show"]
+                ):
+                    target = self.command_args[2]
                 event = {
                     "event_id": self.event_id,
                     "status": "audit-incomplete" if evidence_error else status,
                     "duration_seconds": round(time.monotonic() - self.clock, 6),
-                    "stdout": "".join(self.stdout.parts),
-                    "stderr": "".join(self.stderr.parts),
+                    "stdout": plain_terminal_text("".join(self.stdout.parts)),
+                    "stderr": plain_terminal_text("".join(self.stderr.parts)),
                     "return_code": exit_code,
                     "evidence": evidence,
                     "generated_files": generated,
@@ -313,19 +319,40 @@ class AuditedGroup(TyperGroup):
     """Record workspace commands once, without recording the audit export itself."""
 
     def main(self, args=None, **kwargs):
-        global _ACTIVE
         args = list(sys.argv[1:] if args is None else args)
-        if args and args[0] == "audit":
+        # Inspect the root presentation option before Click renders help or dispatches. Click
+        # still validates its value and placement, and the audit retains the original arguments.
+        index = 0
+        mode = ColorMode.AUTO
+        while index < len(args):
+            option, separator, value = args[index].partition("=")
+            if option != "--color":
+                break
+            index += 1
+            if not separator and index < len(args):
+                value = args[index]
+                index += 1
+            try:
+                mode = ColorMode(value)
+            except ValueError:
+                break
+        if args[index : index + 1] == ["--"]:
+            index += 1
+        with command_color(mode):
+            return self._audited_main(args, args[index:], **kwargs)
+
+    def _audited_main(self, args: list[str], command_args: list[str], **kwargs):
+        global _ACTIVE
+        if command_args[:1] == ["audit"]:
             return super().main(args=args, **kwargs)
         workspace = _option(args, "--workspace", "-w")
         if (
             workspace is None
-            and args
-            and args[0] in {"init", "status"}
-            and len(args) > 1
-            and not args[1].startswith("-")
+            and len(command_args) > 1
+            and command_args[0] in {"init", "status"}
+            and not command_args[1].startswith("-")
         ):
-            workspace = args[1]
+            workspace = command_args[1]
         requested = Path(workspace or ".").expanduser().absolute()
         try:
             reject_symlinks(requested)
@@ -334,14 +361,14 @@ class AuditedGroup(TyperGroup):
             raise SystemExit(1) from exc
         root = requested.resolve()
         auditing = (root / ".zeroscope" / "workspace.json").is_file() or bool(
-            args and args[0] == "init" and "--help" not in args
+            command_args[:1] == ["init"] and "--help" not in command_args
         )
         # Without --workspace these commands report the directory they select themselves.
-        selecting = bool(args and args[0] in SELECTING_COMMANDS)
+        selecting = bool(command_args and command_args[0] in SELECTING_COMMANDS)
         if not auditing and not selecting:
             return super().main(args=args, **kwargs)
         stdout, stderr = _Tee(sys.stdout), _Tee(sys.stderr)
-        session = _CommandAudit(args, stdout, stderr)
+        session = _CommandAudit(args, command_args, stdout, stderr)
         if auditing:
             try:
                 session.attach(root)

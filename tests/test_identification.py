@@ -89,6 +89,8 @@ def test_a_tentative_name_is_never_counted_as_identified(tmp_path):
     (service,) = [line for line in rendered.splitlines() if "| 4000/tcp |" in line]
     assert "| Tentative |" in service and "| Protocol confirmed |" not in service
     assert "[#1](#evidence-1)" in service
+    decorated = report(root, TARGET, language="en", obsidian=True)
+    assert "| 🟡 Tentative |" in decorated and "🟢 Protocol confirmed" not in decorated
 
 
 def detect(root, monkeypatch, log, xml=None, report=None):

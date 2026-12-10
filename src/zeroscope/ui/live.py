@@ -9,7 +9,9 @@ from rich.rule import Rule
 from rich.table import Table
 from rich.text import Text
 
-from zeroscope.ui.overview import STATUS_STYLE, UNICODE, Look, header
+from zeroscope.overview.presentation import operation_tone
+from zeroscope.ui.overview import UNICODE, Look, header
+from zeroscope.ui.terminal import TONE_STYLE
 
 MARKS = {
     "completed": "ok",
@@ -66,10 +68,11 @@ def step(
     """One finished step: ``✔ curl HEAD http://…  HTTP/1.1 200 OK; import #4  0.2s``."""
     look = Look(console)
     line = Text(" " * indent)
-    line.append(look.g[MARKS.get(status, "skip")] + " ", style=STATUS_STYLE.get(status, "dim"))
+    style = TONE_STYLE[operation_tone(status)]
+    line.append(look.g[MARKS.get(status, "skip")] + " ", style=style)
     line.append(look.fit(label))
     if status not in ("completed",):
-        line.append(f"  {status}", style=STATUS_STYLE.get(status, "dim"))
+        line.append(f"  {status}", style=style)
     if detail:
         line.append("  " + look.fit(detail), style="dim")
     if seconds is not None and seconds >= 0.05:

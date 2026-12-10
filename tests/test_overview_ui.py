@@ -114,7 +114,7 @@ def test_highlights_are_limited_and_the_rest_is_one_command_away(overview):
     short = draw(overview, 120)
     assert re.search(r"\d+ more: zeroscope summary --all", short)
     assert "more: zeroscope summary --all" not in draw(overview, 120, show_all=True)
-    assert draw(overview, 120, show_all=True).count("▲") > short.count("▲")
+    assert "OTHER PROTOCOLS" in draw(overview, 120, show_all=True)
 
 
 def test_inventory_in_the_summary_hides_closed_ports_and_counts_them(overview):
@@ -142,6 +142,21 @@ def test_tentative_and_tool_reported_services_keep_distinct_statuses(overview):
     assert "Nmap reported | Nmap probe + TLS" in text
     assert "rdp? (tentative)" in text and "Tentative" in text
     assert "Protocol confirmed | Nmap probe + TLS" not in text
+
+
+def test_color_highlights_states_without_coloring_their_provenance(overview):
+    observed = overview_copy(overview)
+    ssh = next(row for row in observed.ports if row.number == 22)
+    tentative = next(row for row in observed.ports if row.number == 3389)
+    tentative.service = None
+    tentative.tentative = "rdp"
+    observed.evidence = replace(observed.evidence, damaged=(4,), verified=10)
+    colored = draw(observed, 118, color=True)
+    assert re.search(r"\x1b\[32mProtocol confirmed\x1b\[0m", colored)
+    assert re.search(r"\x1b\[33mTentative\x1b\[0m", colored)
+    assert re.search(r"\x1b\[31m10/11\x1b\[0m", colored)
+    assert re.search(r"\x1b\[2m \| declared by banner #2", colored)
+    assert ssh.product_source == "banner #2"
 
 
 def test_web_section_shows_codes_redirects_sizes_and_sources(overview):
