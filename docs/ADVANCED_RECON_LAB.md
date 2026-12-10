@@ -20,8 +20,8 @@ evaluation:
 | Audit records | 69 |
 | Duration | 705.6 seconds |
 
-The results, statistics, console output and workspace are reported at
-`/home/kali/zeroscope-advanced-lab-20261209-194157/` on the user's Kali VM. The listed artifacts
+The results, statistics, console output and workspace are retained privately on the user's Kali VM.
+The listed artifacts
 are `workspace/`, `scan-console.txt`, `load.json`, `results.json`, `results.md`, `results-v2.json`
 and `results-v2.md`. They were not available for independent inspection on this Mac. Individual
 load measurements and environment details cannot be reconstructed from the aggregate figures.
@@ -74,10 +74,48 @@ reevaluation are reported above.
 Use a disposable Kali environment whose **network namespace contains only loopback** and no
 unrelated listening services. A full TCP scan of a shared host's `127.0.0.1` could contact other
 local applications even though it never reaches another address. Install the project and its
-reviewed Nmap build beforehand; verify `nmap` is on PATH. The lab's fixed certificate and key in
-`advanced-fixtures/` are public, fictional test material, valid only for this local scenario; never
-use them for real services. No additional Python dependencies are required. The exact restrictions
-and tool admissibility remain the candidate's responsibility.
+reviewed Nmap build beforehand; verify `nmap` is on PATH. The advanced lab also requires the
+OpenSSL executable on PATH. This is an existing requirement of other lab scripts, but is newly
+required by this scenario; it is not a requirement of ZeroScope generally and adds no Python
+dependency. At startup the lab generates a new self-signed certificate and private key in a
+temporary directory, loads them into the TLS context, and removes both files before opening the
+listeners. On POSIX, the directory is created with mode at most `700` and both files at most `600`;
+the generated files are checked again before loading.
+On Windows, POSIX modes do not establish ACL privacy; review the temporary directory's effective
+ACLs. An abrupt termination or filesystem failure can leave temporary files behind: inspect the
+temporary directory, protect any leftovers and remove them when safe. Removing files is not a
+guarantee of secure erasure from storage or backups. The certificate is fictional and must never
+be used for real services. The former fixed test key is removed from the current
+source tree but remains in the unchanged historical commits; do not make that history public if
+the intent is to distribute no private key. The exact restrictions and tool admissibility remain
+the candidate's responsibility.
+
+### Validate temporary TLS generation without opening listeners
+
+From the project root, with the development dependencies installed, on Kali:
+
+```sh
+command -v openssl
+openssl version
+PYTHONPATH="$PWD/src" .venv/bin/python -m pytest -q -rs tests/test_advanced_lab.py
+```
+
+On Windows PowerShell, with OpenSSL available as an executable on `PATH`:
+
+```powershell
+Get-Command openssl -CommandType Application -ErrorAction Stop
+openssl version
+$env:PYTHONPATH = (Resolve-Path .\src).Path
+.\.venv\Scripts\python.exe -m pytest -q -rs tests/test_advanced_lab.py
+```
+
+Stop if OpenSSL is unavailable. Confirm that the real TLS-generation test did not skip: it creates
+and loads two different certificates and checks cleanup, without opening a socket. The separate
+POSIX-mode rejection test is expected to skip on Windows; that skip does not verify Windows ACLs.
+These tests do not validate a TLS handshake or a complete advanced lab run. The temporary directory
+and its parent must be protected using the platform's effective permissions.
+
+### Run the isolated scenario
 
 Create a fresh output directory and start the services. Wait for `READY`; if a port is busy the
 program exits without stopping or replacing any process. In another terminal in the **same isolated

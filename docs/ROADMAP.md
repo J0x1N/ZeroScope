@@ -4,6 +4,36 @@
 > phases describe behavior and test counts as they were then. For current NFS/UDP blocks and
 > platform validation, see [laboratory release readiness](LAB_RELEASE_READINESS.md).
 
+## 0.1.0: completed for laboratory use
+
+- Local SQLite workspaces, synthetic and user-provided evidence imports, source hashes and
+  provenance, analysis, terminal views, Markdown reports and audit exports.
+- Audit discrepancy inspection and append-only reconciliation, with explicit limitations on
+  completeness, integrity and the confidentiality of exports.
+- Existing bounded operations for authorized labs and a synthetic loopback lab. NFS export
+  enumeration and Nmap UDP scanning are disabled; the application is not isolated from networks.
+- POSIX private creation defaults and inspection of existing permissions, with no automatic repair.
+- Documentation, version-pinned dependencies and the user-reported Kali test record linked to
+  the commit on which it ran. The later lab harness correction awaits end-to-end validation.
+
+The functional scope is frozen for `0.1.0`. It is intended only for authorized labs and development;
+do not use ZeroScope during the OSCP+ exam. No approval by OffSec is claimed.
+
+## Future work — not part of 0.1.0
+
+- Validate clean installations and updates on each platform and Python version actually offered,
+  and preserve results tied to an exact revision.
+- Evaluate whether Windows ACL inspection can be made reliable, including parent directories,
+  without claiming that the current manual check applies to all installations.
+- Improve confidence in audit completeness and independent integrity verification while documenting
+  their limits; preserve original evidence and avoid promising immutability.
+- Review dependencies and external-tool compatibility; validate the updated lab harness in an
+  isolated environment when a separate run is authorized.
+- Resolve public-release privacy and provenance without changing the existing validation hashes.
+
+These are possible maintenance and validation topics, not implemented features or commitments to
+broaden reconnaissance, disable safeguards or introduce prohibited operations.
+
 ## Phases 0 and 1: foundation
 
 - Project packaging, local development tooling, CI, and documentation.

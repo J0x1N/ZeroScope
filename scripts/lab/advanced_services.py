@@ -3,18 +3,22 @@
 
 import argparse
 import json
+import os
+import shutil
 import signal
 import socket
 import socketserver
 import ssl
+import stat
 import struct
+import subprocess
+import tempfile
 import threading
 import time
 from collections import defaultdict
 from pathlib import Path
 
 HOST = "127.0.0.1"
-FIXTURES = Path(__file__).with_name("advanced-fixtures")
 
 # Protocol is ground truth; identifiable=False means no sufficient identification is promised.
 INVENTORY = {
@@ -210,10 +214,64 @@ class Handler(socketserver.BaseRequestHandler):
             metrics.end(port, received, sent, error)
 
 
+def ephemeral_tls_context():
+    """Generate and load a local test certificate, removing its files before returning."""
+    binary = shutil.which("openssl")
+    if not binary:
+        raise RuntimeError("The advanced TLS lab requires the OpenSSL executable on PATH.")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    with tempfile.TemporaryDirectory(prefix="zeroscope-lab-tls-") as temporary:
+        directory = Path(temporary)
+        certificate = directory / "certificate.pem"
+        key = directory / "private-key.pem"
+        for path in (certificate, key):
+            descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.close(descriptor)
+        environment = os.environ.copy()
+        for name in ("OPENSSL_CONF", "OPENSSL_MODULES", "OPENSSL_ENGINES"):
+            environment.pop(name, None)
+        try:
+            subprocess.run(
+                [
+                    binary,
+                    "req",
+                    "-x509",
+                    "-newkey",
+                    "rsa:2048",
+                    "-nodes",
+                    "-days",
+                    "1",
+                    "-subj",
+                    "/CN=zeroscope-fictitious-loopback",
+                    "-config",
+                    os.devnull,
+                    "-keyout",
+                    str(key),
+                    "-out",
+                    str(certificate),
+                ],
+                check=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=60,
+                env=environment,
+            )
+            for path in (certificate, key):
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode) or (
+                    os.name == "posix" and stat.S_IMODE(info.st_mode) & 0o077
+                ):
+                    raise RuntimeError("Temporary TLS files must be private regular files.")
+            context.load_cert_chain(certificate, key)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RuntimeError("Unable to generate or load the temporary TLS certificate.") from exc
+    return context
+
+
 def start_servers():
     """Bind every port or close the servers already created if any bind fails."""
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    context.load_cert_chain(FIXTURES / "cert.txt", FIXTURES / "key.txt")
+    context = ephemeral_tls_context()
     metrics = Metrics()
     servers = []
     try:
@@ -239,7 +297,10 @@ def main():
     done = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: done.set())
     signal.signal(signal.SIGINT, lambda *_: done.set())
-    servers, metrics = start_servers()
+    try:
+        servers, metrics = start_servers()
+    except RuntimeError as exc:
+        parser.exit(2, f"{exc}\n")
     print("READY " + json.dumps({"host": HOST, "ports": list(INVENTORY)}), flush=True)
     try:
         done.wait()

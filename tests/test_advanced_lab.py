@@ -1,6 +1,13 @@
 """Tests for the isolated fictional lab and its conservative evaluator."""
 
+import hashlib
+import os
+import shutil
+import ssl
+import stat
+import subprocess
 import types
+from pathlib import Path
 
 import pytest
 
@@ -21,6 +28,99 @@ def test_server_refuses_other_client_addresses():
     server = object.__new__(advanced_services.Server)
     assert server.verify_request(None, ("127.0.0.1", 1234))
     assert not server.verify_request(None, ("192.0.2.1", 1234))
+
+
+@pytest.mark.skipif(shutil.which("openssl") is None, reason="OpenSSL executable is not installed")
+def test_temporary_tls_material_is_private_unique_and_removed(
+    tmp_path, monkeypatch, real_processes
+):
+    temporary_root = tmp_path / "temporary"
+    temporary_root.mkdir()
+    monkeypatch.setattr(advanced_services.tempfile, "tempdir", str(temporary_root))
+    real_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    certificates = []
+
+    def load(certificate, key):
+        assert certificate.parent == key.parent
+        if os.name == "posix":
+            assert stat.S_IMODE(certificate.parent.stat().st_mode) == 0o700
+            assert stat.S_IMODE(certificate.stat().st_mode) == 0o600
+            assert stat.S_IMODE(key.stat().st_mode) == 0o600
+        certificates.append(hashlib.sha256(certificate.read_bytes()).hexdigest())
+        real_context.load_cert_chain(certificate, key)
+
+    wrapper = types.SimpleNamespace(load_cert_chain=load)
+    monkeypatch.setattr(advanced_services.ssl, "SSLContext", lambda protocol: wrapper)
+    previous_umask = os.umask(0) if os.name == "posix" else None
+    try:
+        assert advanced_services.ephemeral_tls_context() is wrapper
+        assert list(temporary_root.iterdir()) == []
+        assert advanced_services.ephemeral_tls_context() is wrapper
+        assert list(temporary_root.iterdir()) == []
+    finally:
+        if previous_umask is not None:
+            os.umask(previous_umask)
+    assert certificates[0] != certificates[1]
+
+
+def test_tls_lab_without_openssl_refuses_before_binding(monkeypatch):
+    monkeypatch.setattr(advanced_services.shutil, "which", lambda name: None)
+    monkeypatch.setattr(advanced_services, "Server", lambda *args: pytest.fail("must not bind"))
+    with pytest.raises(RuntimeError, match="requires the OpenSSL executable"):
+        advanced_services.start_servers()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        subprocess.CalledProcessError(1, "openssl"),
+        subprocess.TimeoutExpired("openssl", 60),
+        OSError("OpenSSL unavailable"),
+    ],
+)
+def test_failed_tls_generation_removes_temporary_files_before_binding(tmp_path, monkeypatch, error):
+    temporary_root = tmp_path / "temporary"
+    temporary_root.mkdir()
+    monkeypatch.setattr(advanced_services.tempfile, "tempdir", str(temporary_root))
+    monkeypatch.setattr(advanced_services.shutil, "which", lambda name: "/fictional/openssl")
+    monkeypatch.setattr(advanced_services, "Server", lambda *args: pytest.fail("must not bind"))
+
+    def fail(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(advanced_services.subprocess, "run", fail)
+    with pytest.raises(RuntimeError, match="Unable to generate"):
+        advanced_services.start_servers()
+    assert list(temporary_root.iterdir()) == []
+
+
+def test_invalid_tls_material_is_removed_before_binding(tmp_path, monkeypatch):
+    temporary_root = tmp_path / "temporary"
+    temporary_root.mkdir()
+    monkeypatch.setattr(advanced_services.tempfile, "tempdir", str(temporary_root))
+    monkeypatch.setattr(advanced_services.shutil, "which", lambda name: "/fictional/openssl")
+    monkeypatch.setattr(advanced_services.subprocess, "run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(advanced_services, "Server", lambda *args: pytest.fail("must not bind"))
+    with pytest.raises(RuntimeError, match="Unable to generate"):
+        advanced_services.start_servers()
+    assert list(temporary_root.iterdir()) == []
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission modes")
+def test_tls_generation_rejects_insecure_files_before_binding(tmp_path, monkeypatch):
+    temporary_root = tmp_path / "temporary"
+    temporary_root.mkdir()
+    monkeypatch.setattr(advanced_services.tempfile, "tempdir", str(temporary_root))
+    monkeypatch.setattr(advanced_services.shutil, "which", lambda name: "/fictional/openssl")
+    monkeypatch.setattr(advanced_services, "Server", lambda *args: pytest.fail("must not bind"))
+
+    def insecure(arguments, **kwargs):
+        Path(arguments[arguments.index("-keyout") + 1]).chmod(0o644)
+
+    monkeypatch.setattr(advanced_services.subprocess, "run", insecure)
+    with pytest.raises(RuntimeError, match="private regular files"):
+        advanced_services.start_servers()
+    assert list(temporary_root.iterdir()) == []
 
 
 class FakeConnection:

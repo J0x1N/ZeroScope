@@ -20,9 +20,16 @@ ZeroScope is licensed under the [MIT License](LICENSE).
 > **Do not use ZeroScope during the exam:** no separately isolated local-only variant has been
 > verified. See [the final review](docs/OSCP_FINAL_REVIEW.md).
 
-For the proposed laboratory candidate, platform-specific setup, validation evidence and release
-blockers, see [laboratory release readiness](docs/LAB_RELEASE_READINESS.md). No stable release has
-yet been published.
+The planned `0.1.0` release is for authorized laboratories and development. For platform-specific
+setup, validation evidence and outstanding release checks, see
+[laboratory release readiness](docs/LAB_RELEASE_READINESS.md). No release has yet been published.
+
+**Release limitations:** NFS export enumeration and Nmap UDP scanning are disabled, while other
+active operations remain available. TLS inspection does not validate certificate trust. Audit
+records may be incomplete, and redacted exports may still contain secrets. Windows ACLs are not
+verified automatically; inspect the workspace and its parent. The user-reported 937-test Kali run
+applies to commit `f2be382`, not automatically to later revisions. The advanced TLS lab generates
+temporary test material with OpenSSL; it is not suitable for real services.
 
 ## Quick start
 
@@ -45,8 +52,10 @@ overview of what was found, what was not covered and where the evidence is (see
 
 ## Requirements and installation
 
-Python 3.11 or newer is required. Kali Linux is the primary target; Windows and macOS are
-development platforms. From the project root:
+Python 3.11 or newer is declared in the package metadata; that declaration does not mean every
+version and platform has been validated. Kali Linux is the primary target; Windows and macOS are
+development platforms. See the [validation record](docs/LAB_RELEASE_READINESS.md#registro-de-validación)
+for the exact environments and limitations. From the project root:
 
 ```sh
 python3 -m venv .venv

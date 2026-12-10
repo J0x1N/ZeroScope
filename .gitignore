@@ -5,6 +5,7 @@ __pycache__/
 build/
 dist/
 .venv/
+.venv-*/
 venv/
 .pytest_cache/
 .test-tmp-phase5*/
@@ -25,6 +26,8 @@ results/
 evidence/
 reports/
 labs/
+demo-workspace/
+zeroscope-lab-tls-*/
 *.db
 *.db-*
 *.sqlite
