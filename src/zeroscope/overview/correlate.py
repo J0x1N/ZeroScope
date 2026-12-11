@@ -105,18 +105,20 @@ class Evidence:
         self.imports: set[int] = set()
 
 
-def collect(data: Snapshot) -> dict[int, Evidence]:
-    found: dict[int, Evidence] = defaultdict(Evidence)
+def collect(data: Snapshot) -> dict[tuple[str, int], Evidence]:
+    found: dict[tuple[str, int], Evidence] = defaultdict(Evidence)
     for row in data["resources"]:
         found_at = authority(row["url"])
         if found_at:
-            found[found_at[1]].web.append(row)
-            found[found_at[1]].imports.add(row["import_id"])
+            item = found["tcp", found_at[1]]
+            item.web.append(row)
+            item.imports.add(row["import_id"])
     for row in data["tls"]:
-        found[row["port"]].tls.append(row)
-        found[row["port"]].imports.add(row["import_id"])
+        item = found["tcp", row["port"]]
+        item.tls.append(row)
+        item.imports.add(row["import_id"])
     for row in data["responses"]:
-        item = found[row["port"]]
+        item = found[row["transport"], row["port"]]
         item.probes[row["probe"]].append((row["name"], row["value"]))
         item.probe_records[row["probe"]].append(row)
         item.probe_imports[row["probe"]].add(row["import_id"])
@@ -182,7 +184,7 @@ def _programs(data: Snapshot, protocol: str, number: int) -> list[str]:
 
 def port_rows(
     data: Snapshot,
-    evidence: dict[int, Evidence],
+    evidence: dict[tuple[str, int], Evidence],
     originals: dict[int, bytes],
     runs: dict[int, nmapinfo.Coverage | None],
     highlights: list[Highlight],
@@ -192,18 +194,8 @@ def port_rows(
     nmap_ids = sorted(runs)
     for record in latest_ports(data["ports"]):
         number, state = record["number"], record["state"]
-        # Answers over TCP say nothing about the UDP port of the same number, and the reverse.
-        if record["protocol"] == "tcp":
-            item = evidence.get(number, Evidence())
-        else:
-            item = Evidence()
-            every = evidence.get(number, Evidence())
-            if record["protocol"] == "udp":
-                for probe in ("netbios-status", "snmp-engine"):
-                    if probe in every.probes:
-                        item.probes[probe] = every.probes[probe]
-                        item.probe_imports[probe] = every.probe_imports[probe]
-                        item.imports |= every.probe_imports[probe]
+        transport = record["protocol"]
+        item = evidence.get((transport, number), Evidence())
         label = None if not record["service"] else record["service"]
         is_label = bool(record.get("port_based_label")) or record.get("service_method") == "table"
         probed = (
@@ -368,16 +360,16 @@ def port_rows(
             highlights.append(
                 Highlight(
                     "contradiction",
-                    f"tcp/{number}: port label '{label}' but the server answered as "
+                    f"{transport}/{number}: port label '{label}' but the server answered as "
                     f"{', '.join(sorted(f for f in families)) or service}",
                     "The port label and recorded response differ; review the sources.",
-                    f"tcp/{number} · {' + '.join(sources)} · {_ids(item.imports)}",
+                    f"{transport}/{number} · {' + '.join(sources)} · {_ids(item.imports)}",
                     number,
                     f"{number:05d}",
                 )
             )
         stale = None
-        if state == "open":
+        if state == "open" and transport == "tcp":
             for later in nmap_ids:
                 coverage = runs[later]
                 if (
@@ -399,6 +391,14 @@ def port_rows(
         )
         if not sources:
             sources = ["reported" if reported else "port label"] if service else []
+        tentative = None
+        if transport == "udp" and state == "open|filtered":
+            if confirmed or reported:
+                tentative = service
+            confirmed = reported = False
+        if transport == "udp" and probed and label and _same_protocol(label, service):
+            if product or version:
+                product_source = f"Nmap #{record['import_id']}"
         rows.append(
             PortRow(
                 number=number,
@@ -410,6 +410,7 @@ def port_rows(
                 version=version or None,
                 source=" + ".join(sources) or "-",
                 reported=reported,
+                tentative=tentative,
                 product_source=product_source,
                 imports=tuple(sorted({record["import_id"], *item.imports})),
                 stale_by=stale,
@@ -424,7 +425,7 @@ def diagnose(
     data: Snapshot,
     imports: list[dict],
     ports: list[PortRow],
-    evidence: dict[int, Evidence],
+    evidence: dict[tuple[str, int], Evidence],
     originals: dict[int, bytes],
     nmap_ids: list[int],
 ) -> tuple[list[PortRow], tuple[identify.Diagnosis, ...]]:
@@ -436,7 +437,8 @@ def diagnose(
         xml = originals.get(number, b"")
         found = nmapinfo.services(xml)
         versioned = contexts.get(number) == DETECTION_CONTEXT or any(
-            service.method == "probed" or service.fingerprint for service in found.values()
+            protocol == "tcp" and (service.method == "probed" or service.fingerprint)
+            for (protocol, _), service in found.items()
         )
         if not versioned:
             continue
@@ -453,7 +455,7 @@ def diagnose(
         if row.protocol == "udp":
             diagnosis = identify.diagnose_udp(row.number, programs)
         else:
-            item = evidence.get(row.number, Evidence())
+            item = evidence.get(("tcp", row.number), Evidence())
             greeting = b""
             if "greeting" in item.probes:
                 greeting = greeting_bytes(item, originals)[0]
@@ -520,7 +522,7 @@ def port_facts(root: Path, data: Snapshot, imports: list[dict]) -> dict[tuple, P
         }
         present = {row["import_id"] for row in own["ports"]}
         mine = [number for number in nmap_ids if number in present]
-        runs = {number: nmapinfo.parse(stored.get(number, b"")) for number in mine}
+        runs = {number: nmapinfo.parse(stored.get(number, b""), target=target) for number in mine}
         evidence = collect(own)
         rows = port_rows(own, evidence, stored, runs, [], set())
         rows, _ = diagnose(own, imports, rows, evidence, stored, mine)
@@ -574,10 +576,11 @@ def service_records(root: Path, data: Snapshot, imports: list[dict]) -> list[dic
         for record in data.get(kind, []):
             number = _port_of(kind, record)
             group = record.get("probe", kind)
-            first.setdefault((record["target"], number, group), record)
+            transport = record["transport"] if kind == "responses" else "tcp"
+            first.setdefault((record["target"], transport, number, group), record)
     supporting: dict[tuple, list[dict]] = defaultdict(list)
-    for (target, number, _), record in first.items():
-        supporting[(target, number)].append(record)
+    for (target, transport, number, _), record in first.items():
+        supporting[(target, transport, number)].append(record)
     history: dict[tuple, list[dict]] = defaultdict(list)
     for record in data["ports"]:
         history[(record["target"], record["protocol"], record["number"])].append(record)
@@ -587,7 +590,9 @@ def service_records(root: Path, data: Snapshot, imports: list[dict]) -> list[dic
         if row is None:
             continue
         service = row.service
-        if not row.confirmed and (service or "").lower() in UNIDENTIFIED:
+        if (row.protocol == "udp" and row.state == "open|filtered") or (
+            not row.confirmed and (service or "").lower() in UNIDENTIFIED
+        ):
             service = None
         record = {
             "table": raw.get("table", "ports"),
@@ -618,9 +623,7 @@ def service_records(root: Path, data: Snapshot, imports: list[dict]) -> list[dic
             if earlier["service"] == service and earlier["import_id"] != raw["import_id"]
         ]
         record["supporting"] = (
-            supporting.get((raw["target"], row.number), [])
-            if row.protocol == "tcp" and row.confirmed
-            else []
+            supporting.get((raw["target"], row.protocol, row.number), []) if row.confirmed else []
         )
         result.append(record)
     return result

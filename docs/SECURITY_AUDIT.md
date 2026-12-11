@@ -1,9 +1,9 @@
 # Security, quality and OSCP+ compliance audit (phase 8)
 
 > Conservative hardening: NFS export enumeration, SNMP queries and Nmap UDP execution are
-> disabled (the UDP restriction is ZeroScope's own, not an OffSec rule; a question about it is
-> pending with OffSec). Other network operations remain available; a local-only variant has not been isolated or
-> verified. Do not use ZeroScope during the exam. Audit integrity does not prove that all
+> disabled. The [UDP clarification](OSCP_COMPLIANCE.md#udp-clarification) records the project's
+> restriction and the user's account of the OffSec reply. Other network operations remain
+> available and an isolated local-only variant has yet to be verified. Do not use ZeroScope during the exam. Audit integrity does not prove that all
 > original outputs were captured. Historical findings below describe earlier states.
 
 Date: 2026-12-06. Baseline: commit `1f01117`, 326 tests passing on Kali (Python 3.14.10), loopback

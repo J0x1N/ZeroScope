@@ -2,6 +2,13 @@
 
 ## 0.1.0 — pending publication
 
+- Imported UDP port states, source-reported services, descriptive results and verified XML ranges
+  are visible in terminal views and exports. Manual DNS imports distinguish an explicitly
+  recorded transport from an unknown one.
+- Reports distinguish port states by transport and show coverage per verified Nmap import.
+  Historical UDP query responses keep their evidence references. Web reports distinguish observed
+  404/410 responses and show configured Gobuster extensions and entries for manual review.
+
 First planned release for authorized laboratories and development. The package metadata, lock and
 current CLI identify themselves as `0.1.0`. This entry is prepared for publication; no tag or
 release has been created as part of this review. OSCP+ approval is not claimed.
@@ -36,8 +43,9 @@ release has been created as part of this review. OSCP+ approval is not claimed.
   touched. The README now lists where data lives and that deleting it is manual.
 - UDP: messages no longer suggest that Nmap UDP scanning can be requested; they say it is a
   conservative restriction of ZeroScope itself, not an OffSec rule. The SNMP datagram code is
-  refused at its execution point like NFS. NetBIOS UDP 137 is unchanged. A question about UDP is
-  pending with OffSec; nothing UDP-related changes until it answers.
+  refused at its execution point like NFS. The existing NetBIOS UDP 137 query remains available
+  under its existing conditions. The private UDP clarification reported by the user is documented
+  in [OSCP compliance](docs/OSCP_COMPLIANCE.md#udp-clarification).
 - Organizes imported evidence in SQLite with hashes, local reports, provenance, private and
   redacted exports, audit reconciliation, and integrity checks. Hashes alone do not authenticate
   records or prove that all original output was captured.

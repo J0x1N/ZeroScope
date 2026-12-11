@@ -42,7 +42,7 @@ def inventory(
     workspace: WorkspaceOption = Path("."),
     target: TargetOption = None,
 ) -> None:
-    """List every recorded TCP port with its state, service, source and the not-open counts."""
+    """List recorded TCP and UDP ports with states, services, sources and coverage."""
     overview_ui.render_inventory(console, _overview(workspace, target))
 
 

@@ -12,10 +12,11 @@ from rich.text import Text
 from zeroscope.core.observations import ImportDataError
 from zeroscope.core.provenance import service_provenance
 from zeroscope.findings.rules import STANDARD_HEADERS
-from zeroscope.overview import webtech, windows
+from zeroscope.overview import nmapinfo, webtech, windows
 from zeroscope.overview.build import build
 from zeroscope.overview.correlate import identification, port_facts, source_description
 from zeroscope.overview.model import PortRow
+from zeroscope.overview.presentation import udp_coverage_lines
 from zeroscope.reporting.reports import display_text
 from zeroscope.storage.views import ViewData, latest_ports, summary
 from zeroscope.ui.terminal import safe
@@ -299,7 +300,16 @@ def show_target(console: Console, view: ViewData, *, verbose: bool = False) -> N
         if gaps.unfinished:
             general.append(("Still unknown", "; ".join(gaps.unfinished)))
         if gaps.not_requested:
-            general.append(("Not requested", "; ".join(gaps.not_requested)))
+            general.append(
+                (
+                    "Not requested",
+                    "; ".join(
+                        "UDP unexamined" if gap == "UDP not scanned" else gap
+                        for gap in gaps.not_requested
+                    ),
+                )
+            )
+        general.extend(("UDP coverage", line) for line in udp_coverage_lines(overview))
     table(console, "General", ("Field", "Observed"), general)
 
     if view.target is not None and view.target in view.known_targets and overview.windows:
@@ -437,13 +447,29 @@ def show_target(console: Console, view: ViewData, *, verbose: bool = False) -> N
             ("Port", "Query", "Value", "Import"),
             [
                 (
-                    f"tcp/{row['port']}",
+                    f"{row['transport']}/{row['port']}",
                     row["probe"],
                     f"{row['name']}: {row['value']}",
                     f"#{row['import_id']}",
                 )
                 for row in view.data["responses"]
             ],
+        )
+    protocol_outputs = [
+        (
+            f"udp/{row['number']}" if row["protocol"] == "udp" else "Host, transport unrecorded",
+            f"{row['name']}: {display_text(row['output'])}",
+            f"#{row['import_id']}",
+        )
+        for row in view.data["scripts"]
+        if nmapinfo.is_imported_protocol_output(row)
+    ]
+    if protocol_outputs:
+        table(
+            console,
+            "Imported Nmap protocol outputs",
+            ("Port", "Recorded output", "Import"),
+            protocol_outputs,
         )
     resources = _resource_groups(view)
     table(
@@ -495,6 +521,7 @@ def show_target(console: Console, view: ViewData, *, verbose: bool = False) -> N
 def _record_text(record: dict) -> str:
     fields = (
         "protocol",
+        "transport",
         "number",
         "port",
         "state",
@@ -527,8 +554,9 @@ def _record_brief(record: dict) -> str:
             "certificate trust not verified"
         )
     if record.get("table") == "service_observations":
+        transport = record.get("transport") or "unknown transport"
         return (
-            f"TCP/{record.get('port')} {record.get('probe')}: "
+            f"{transport}/{record.get('port')} {record.get('probe')}: "
             f"{record.get('name')}: {record.get('value')}"
         )
     if record.get("protocol") and record.get("number") is not None:
@@ -557,10 +585,7 @@ def _grouped_brief(records: list[dict]) -> str | None:
         names = ", ".join(dict.fromkeys(str(item.get("name", "")) for item in records))
         return f"{records[0].get('url') or '(unknown)'}: {names}"
     if table_name == "service_observations":
-        pairs = "; ".join(
-            dict.fromkeys(f"{item.get('name')}: {item.get('value')}" for item in records)
-        )
-        return f"TCP/{records[0].get('port')} {pairs}"
+        return "; ".join(dict.fromkeys(_record_brief(item) for item in records))
     return None
 
 

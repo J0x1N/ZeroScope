@@ -2,7 +2,9 @@
 
 from collections import Counter
 
+from zeroscope.execution.ports import count, spell
 from zeroscope.overview.model import CoverageRow, Overview, PortRow
+from zeroscope.overview.nmapinfo import HostCoverage
 
 ATTENTION = (
     "failed",
@@ -89,3 +91,25 @@ def operation_summary(data: Overview) -> tuple[Counter[str], dict[tuple[str, str
         )
     )
     return counts, exceptions
+
+
+def udp_coverage_text(record: HostCoverage) -> str:
+    """Preserve recorded scope and aggregate states even when transport cannot be assigned."""
+    ranges = spell(record.ranges) or "unknown"
+    examined = str(count(record.ranges)) if record.complete else "unknown"
+    parts = [f"ranges {ranges}", f"examined {examined}"]
+    for states, label in (
+        (record.states, "XML states"),
+        (record.unassigned_states, "mixed XML counts with unknown transport"),
+    ):
+        if states:
+            text = ", ".join(f"{total} {state}" for state, total in sorted(states.items()))
+            parts.append(f"{label}: {text}")
+    return "; ".join(parts)
+
+
+def udp_coverage_lines(data: Overview) -> list[str]:
+    """The examined ranges and totals reported by each verified UDP XML."""
+    return [
+        f"#{identifier}: {udp_coverage_text(record)}" for identifier, record in data.udp_coverage
+    ]

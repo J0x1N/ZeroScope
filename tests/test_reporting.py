@@ -2,6 +2,7 @@ import re
 import sqlite3
 from contextlib import closing
 from dataclasses import replace
+from html import unescape
 from pathlib import Path
 
 import overview_data as synthetic
@@ -9,9 +10,9 @@ import pytest
 from typer.testing import CliRunner
 
 from zeroscope.cli.main import app
-from zeroscope.core.observations import ImportDataError
+from zeroscope.core.observations import ImportDataError, Observations, ServiceObservation
 from zeroscope.core.workspace import init_workspace
-from zeroscope.parsers import curl, gobuster
+from zeroscope.parsers import curl, gobuster, nmap
 from zeroscope.reporting.audit import read_events, record_event
 from zeroscope.reporting.reports import BEGIN, END, export_obsidian, md, report, write_managed
 from zeroscope.storage.database import DATABASE
@@ -408,3 +409,95 @@ def test_web_methods_and_repeated_cookie_declarations_keep_all_evidence(tmp_path
     assert "opaque-one" not in document and "opaque-two" not in document
     assert "### Directories" in document and "### 404 and 410 responses" in document
     assert any("/gone" in row and "HTTP 404" in row for row in rows)
+
+
+def test_imported_udp_reports_port_states_and_keeps_query_transports_separate(tmp_path):
+    root = init_workspace(tmp_path / "work")
+    xml = (
+        '<nmaprun><scaninfo protocol="udp" services="50-54,160-162"/>'
+        f'<host><status state="up"/><address addr="{synthetic.TARGET}" addrtype="ipv4"/>'
+        '<ports><extraports state="closed" count="4"/>'
+        '<port protocol="udp" portid="53"><state state="open"/>'
+        '<service name="domain" method="probed" product="Synthetic DNS" version="1.2"/></port>'
+        '<port protocol="udp" portid="161"><state state="open|filtered"/>'
+        '<service name="snmp" method="probed" product="Reported SNMP" version="2"/></port>'
+        '<port protocol="udp" portid="162"><state state="filtered"/></port>'
+        '<port protocol="udp" portid="160"><state state="unknown"/></port>'
+        '</ports></host><runstats><finished exit="success"/></runstats></nmaprun>'
+    ).encode()
+    identifier = synthetic.store(root, "nmap", xml, "legacy-udp", nmap.parse(xml))
+    response = synthetic.store(
+        root,
+        "dns",
+        b"stored replies",
+        "legacy-query",
+        Observations(
+            services=[
+                ServiceObservation(
+                    synthetic.TARGET,
+                    53,
+                    "dns-answer",
+                    [("answer", "udp evidence")],
+                    transport="udp",
+                ),
+                ServiceObservation(
+                    synthetic.TARGET, 53, "dns-answer", [("answer", "tcp evidence")]
+                ),
+                ServiceObservation(
+                    synthetic.TARGET, 137, "netbios-status", [("name", "lab-node")], transport="udp"
+                ),
+                ServiceObservation(
+                    synthetic.TARGET, 161, "snmp-engine", [("engine", "fixture")], transport="udp"
+                ),
+            ]
+        ),
+    )
+    document = report(root, synthetic.TARGET, language="en")
+    assert "| udp | 1 | 0 | 1 | 1 | 1 |" in document
+    assert "UDP coverage is limited to the ranges of each import" in document
+    assert r"| udp | 50\-54,160\-162 | 8 | 65527 | 1 | 4 | 1 | 1 | 1 |" in document
+    assert "Manual review.** 1 open or filtered UDP port" in document
+    ambiguous = next(row for row in document.splitlines() if "| 161 | udp |" in row)
+    assert r"open\|filtered" in ambiguous and "| Tentative |" in ambiguous
+    assert "Reported SNMP" not in ambiguous and "Reported SNMP" in document
+    assert "53/udp · dns" in document and "Synthetic DNS" in document
+    assert "udp evidence" in document and "tcp evidence" in document
+    assert "| 53/tcp |" in document and "| 137/udp |" in document and "| 161/udp |" in document
+    assert f"[#{identifier}](#evidence-{identifier})" in document
+    assert f"[#{response}](#evidence-{response})" in document
+
+
+def test_udp_scope_when_coverage_is_incomplete_and_another_host_has_collapsed_states(tmp_path):
+    root = init_workspace(tmp_path / "work")
+    xml = (
+        '<nmaprun><scaninfo protocol="udp" services="53-54"/>'
+        f'<host><status state="up"/><address addr="{synthetic.TARGET}" addrtype="ipv4"/>'
+        '<ports><port protocol="udp" portid="53"><state state="open"/></port></ports></host>'
+        '<host><status state="up"/><address addr="192.0.2.11" addrtype="ipv4"/>'
+        '<ports><extraports state="closed" count="2"/></ports></host>'
+        '<runstats><finished exit="success"/></runstats></nmaprun>'
+    ).encode()
+    synthetic.store(root, "nmap", xml, "multi-host-udp", nmap.parse(xml))
+    document = report(root, synthetic.TARGET, language="en")
+    assert r"| udp | 53\-54 | Unknown | 65533 | 1 | 0 | 0 | 0 | 0 |" in document
+
+
+def test_http_404_is_observed_and_same_path_variants_keep_their_own_sources(tmp_path):
+    root = init_workspace(tmp_path / "work")
+    url = f"http://{synthetic.TARGET}/mixed/"
+    imports = []
+    for method, status, size in (("HEAD", 404, None), ("GET", 200, 1), ("GET", 200, 2)):
+        data = f"HTTP/1.1 {status} Synthetic\r\n\r\n".encode() + b"x" * (size or 0)
+        obs = curl.parse(data, url, headers_only=method == "HEAD")
+        obs.resources = [replace(row, method=method) for row in obs.resources]
+        imports.append(synthetic.store(root, "curl", data, url + f"#{method}-{size}", obs))
+    rendered = report(root, language="en")
+    rows = [row for row in _web_rows(rendered) if "| /mixed/ |" in row]
+    assert len(rows) == 3
+    for status, identifier in zip(("HEAD HTTP 404", "1 bytes", "2 bytes"), imports):
+        outcome = next(row for row in rows if status in row)
+        assert f"[#{identifier}]" in outcome
+        assert all(f"[#{other}]" not in outcome for other in imports if other != identifier)
+    missing = next(row for row in rows if "HEAD HTTP 404" in row)
+    assert "Observed 404" in missing and "absent" not in missing
+    assert "resource's existence under other conditions undetermined" in unescape(rendered)

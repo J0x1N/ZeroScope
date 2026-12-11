@@ -162,6 +162,16 @@ def detect_version(root: Path, target: str | None, protocol: str) -> str:
     return line
 
 
+def dig_transports(data: bytes) -> set[str]:
+    """Transport labels explicitly printed in the saved dig server footers."""
+    return {
+        label.decode("ascii").lower()
+        for label in re.findall(
+            rb"^;; SERVER:[^\r\n]+[ \t]\((UDP|TCP)\)[ \t]*\r?$", data, re.MULTILINE
+        )
+    }
+
+
 def parse_dig(data: bytes) -> list[tuple[str, str]]:
     text = data.decode("utf-8", errors="replace")
     status = re.search(r"->>HEADER<<-.*?status:\s*([A-Z]+)", text)

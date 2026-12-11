@@ -7,6 +7,7 @@ vocabulary (``PROVENANCE``) that the documentation explains one term at a time.
 from dataclasses import dataclass, field
 
 from zeroscope.overview.identify import Diagnosis
+from zeroscope.overview.nmapinfo import HostCoverage
 from zeroscope.overview.webcontent import Content
 from zeroscope.overview.webmap import Map
 from zeroscope.overview.windows import Inventory
@@ -126,7 +127,7 @@ class Block:
     """What one protocol query returned on one port (server-supplied values)."""
 
     protocol: str
-    port: int
+    port: int | None
     lines: list[tuple[str, str]]
     source: str
     transport: str = "tcp"
@@ -200,6 +201,7 @@ class Overview:
     unidentified: tuple[Diagnosis, ...] = ()  # open ports without an identified service
     changes: tuple[str, ...] | None = None  # None: there is no earlier run to compare
     gaps: Gaps = field(default_factory=Gaps)
+    udp_coverage: tuple[tuple[int, HostCoverage], ...] = ()
 
     @property
     def open_ports(self) -> list[PortRow]:

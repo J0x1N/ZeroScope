@@ -25,8 +25,9 @@ setup, validation evidence and outstanding release checks, see
 [laboratory release readiness](docs/LAB_RELEASE_READINESS.md). No release has yet been published.
 
 **Release limitations:** NFS export enumeration, SNMP queries and Nmap UDP scanning are disabled
-(the UDP restriction is ZeroScope's own, and a question about it is pending with OffSec), while
-other active operations remain available, including a NetBIOS UDP 137 query. TLS inspection does not validate certificate trust. Audit
+as conservative project restrictions. Other active operations remain available, including a
+NetBIOS UDP 137 query. See the [UDP clarification](docs/OSCP_COMPLIANCE.md#udp-clarification).
+TLS inspection does not validate certificate trust. Audit
 records may be incomplete, and redacted exports may still contain secrets. Windows ACLs are not
 verified automatically; inspect the workspace and its parent. The user-reported 937-test Kali run
 applies to commit `f2be382`, not automatically to later revisions. The advanced TLS lab generates
@@ -683,6 +684,15 @@ records, recovery requires a single matching scan invocation and summary, a matc
 and a tool event with an import ID or a generated output matching an import's path and SHA-256.
 Attribution uses local audit and database records. Imports without a reliable link are listed
 in the companion manifest when they can be associated with the target.
+
+Reports, `summary`, `inventory` and `target show` distinguish TCP and UDP.
+`open|filtered` remains indeterminate. See `import-info ID` for the scope of each retained
+UDP XML. Counts that Nmap collapsed stay totals for that import. A DNS, SNMP or NetBIOS
+reply alone establishes no UDP port inventory. For saved `dig` output, `import dns` uses an
+explicit UDP/TCP footer or the optional `--transport udp|tcp` declaration. Without either,
+the transport is unknown. The same applies to old manually imported DNS output whose transport
+was not recorded. Importing XML retains its stored UDP script outputs as text. A 404 or 410
+describes the recorded HTTP response for that request at that time.
 
 The methodology lists the extensions recorded for Gobuster. For example, an entry named
 `search` in `common.txt` with no extensions recorded does not establish that `/search.php` was

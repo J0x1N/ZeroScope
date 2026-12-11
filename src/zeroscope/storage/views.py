@@ -149,6 +149,13 @@ def summary(view: ViewData) -> dict[str, int]:
         "Pending review": sum(row["review_state"] == "unreviewed" for row in view.findings),
         "Reviewed": sum(row["review_state"] == "reviewed" for row in view.findings),
     }
+    udp_rows = [row for row in ports if row["protocol"] == "udp"]
+    if udp_rows:
+        result["TCP open ports"] = sum(
+            row["protocol"] == "tcp" and row["state"] == "open" for row in ports
+        )
+        for state in ("open", "closed", "filtered", "open|filtered"):
+            result[f"UDP {state} ports"] = sum(row["state"] == state for row in udp_rows)
     if any(row.get("port_based_label") for row in ports):
         result["Port-based labels (open ports)"] = sum(
             fact.state == "open" and fact.source == "port label" for fact in facts
@@ -157,6 +164,9 @@ def summary(view: ViewData) -> dict[str, int]:
         result["TLS observations"] = len(view.data["tls"])
     if view.data["responses"]:
         result["Service query responses"] = len(
-            {(row["target"], row["port"], row["probe"]) for row in view.data["responses"]}
+            {
+                (row["target"], row["transport"], row["port"], row["probe"])
+                for row in view.data["responses"]
+            }
         )
     return result

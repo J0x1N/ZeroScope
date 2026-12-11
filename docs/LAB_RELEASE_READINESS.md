@@ -65,6 +65,32 @@ rechazo de permisos inseguros, material distinto y limpieza en éxito y fallos s
 hicieron un escaneo. No se ha ejecutado el laboratorio completo tras este cambio ni se ha probado
 esa generación en Kali o Windows; los resultados anteriores pertenecen a los commits indicados.
 
+### Comprobación local de los informes de TCP y UDP almacenados
+
+Desde la raíz del proyecto y con las dependencias de desarrollo ya instaladas, ejecute las
+pruebas enfocadas. Usan fixtures y dobles de prueba. No requieren privilegios de administrador.
+
+Kali:
+
+```bash
+PYTHONPATH=.:src:tests .venv/bin/python -m pytest -q tests/test_imported_udp.py tests/test_reporting.py tests/test_conservative_safety.py
+.venv/bin/python -m ruff check .
+.venv/bin/python -m ruff format --check .
+```
+
+Windows PowerShell:
+
+```powershell
+$env:PYTHONPATH = ".;src;tests"
+.\.venv\Scripts\python.exe -m pytest -q tests/test_imported_udp.py tests/test_reporting.py tests/test_conservative_safety.py
+.\.venv\Scripts\python.exe -m ruff check .
+.\.venv\Scripts\python.exe -m ruff format --check .
+```
+
+Estas comprobaciones cubren la presentación local de evidencias UDP y los bloqueos existentes.
+La revisión de informes del 11 de diciembre se comprobó en macOS. El registro de Kali que figura
+arriba y la comprobación anterior de ACL en Windows corresponden a revisiones previas.
+
 ## Privacidad antes de publicar
 
 La revisión del 10 de diciembre identificó un correo de autor personal en el historial Git. El

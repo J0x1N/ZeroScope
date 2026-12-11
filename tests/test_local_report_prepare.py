@@ -441,3 +441,37 @@ def test_explicit_run_import_without_normalized_rows_remains_in_scope(tmp_path):
     )
     selected = select_run(root, event)
     assert [row["id"] for row in selected.view(root).imports] == [identifier]
+
+
+@pytest.mark.parametrize(
+    ("arguments", "status", "expected"),
+    [
+        (["dir", "--extensions", "php,txt"], "completed", "php,txt"),
+        (["dir", "-x=php"], "partial", r"php \(configured; coverage unconfirmed\)"),
+        (["dir", "--extensions"], "failed", "Not recorded"),
+        (["dir", "--extensions=php", "-x=txt"], "completed", "Not recorded"),
+        (["dir", "--threads", "2"], "completed", "None specified"),
+        (["dir", "--", "--extensions"], "completed", "None specified"),
+    ],
+)
+def test_recorded_gobuster_extensions_reflect_effective_arguments(
+    tmp_path, arguments, status, expected
+):
+    root = init_workspace(tmp_path / "work")
+    identifier = save_run(root)
+    record_event(
+        root,
+        {
+            "event_id": uuid.uuid4().hex,
+            "report_attempt": identifier,
+            "target": synthetic.TARGET,
+            "tool": "gobuster",
+            "operation": "directories",
+            "arguments": arguments,
+            "status": status,
+            "return_code": 0 if status == "completed" else None,
+            "url": f"http://{synthetic.TARGET}/",
+        },
+    )
+    content = report(root, language="en", recorded_run=select_run(root, identifier))
+    assert f"| Extensions | {expected}" in content

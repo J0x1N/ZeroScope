@@ -348,14 +348,18 @@ def build(
     for row in responses:
         answered.setdefault(row["probe"], []).append(row)
     dns_status = {
-        (row["probe"], row["port"], row.get("import_id")): row["value"].upper()
+        (row["probe"], row.get("transport"), row["port"], row.get("import_id")): row[
+            "value"
+        ].upper()
         for row in responses
         if row["probe"].startswith("dns-") and row["name"] == "status"
     }
 
     def usable_dns(row: dict) -> bool:
         return (
-            dns_status.get((row["probe"], row["port"], row.get("import_id")), "NOERROR")
+            dns_status.get(
+                (row["probe"], row.get("transport"), row["port"], row.get("import_id")), "NOERROR"
+            )
             == "NOERROR"
         )
 
@@ -430,7 +434,9 @@ def build(
         row = udp_ports.get(number)
         if row:
             evidence = (
-                f"confirmed as {row.service} ({row.source})"
+                f"reported as {row.service} ({row.source})"
+                if row.source == "Nmap probe" or row.reported
+                else f"confirmed as {row.service} ({row.source})"
                 if row.confirmed
                 else "open; protocol not identified"
             )
@@ -505,10 +511,11 @@ def build(
         if probe.startswith("dns-"):
             for row in rows:
                 if row["name"] in ("answer", "authority", "additional"):
+                    transport = row.get("transport", "unknown")
                     location = (
                         f"port {row['port']} (transport unknown)"
-                        if probe == "dns-imported"
-                        else f"tcp/{row['port']}"
+                        if transport == "unknown"
+                        else f"{transport}/{row['port']}"
                     )
                     source = f"DNS {probe[4:]} {location}" + _reference(row) + f" ({row['name']})"
                     _add(found.dns, row["value"], source)

@@ -127,9 +127,9 @@ def test_a_tentative_probe_without_answer_is_not_an_unfinished_step():
     run = RunInfo(None, None, None, None, "test")
     stats = PortStats(import_id=1, scanned=65535)
     silent = [CoverageRow("web tcp/464", "no response")]
-    assert not _gaps(run, stats, silent, [], [], None).unfinished
+    assert not _gaps(run, stats, silent, [], [], False, ()).unfinished
     failed = [*silent, CoverageRow("web tcp/80", "failed")]
-    gaps = _gaps(run, stats, failed, [], [], None)
+    gaps = _gaps(run, stats, failed, [], [], False, ())
     assert gaps.unfinished == ("1 step did not finish",)
 
 
@@ -144,7 +144,7 @@ def test_a_tentative_probe_without_answer_is_not_an_unfinished_step():
 def test_incomplete_execution_cannot_produce_a_no_known_gaps_verdict(outcome, reason):
     run = RunInfo(None, None, None, outcome, "test")
     stats = PortStats(import_id=1, scanned=65535)
-    gaps = _gaps(run, stats, [], [], [], 65535)
+    gaps = _gaps(run, stats, [], [], [], True, ())
     assert gaps.verdict == "incomplete"
     assert gaps.unfinished == (reason,)
 

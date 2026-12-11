@@ -24,6 +24,7 @@ from zeroscope.overview.presentation import (
     recorded_steps,
     service_status,
     service_tone,
+    udp_coverage_lines,
 )
 from zeroscope.reporting.reports import display_text, safe_reference_path, safe_url
 from zeroscope.ui.terminal import EXAM_NOTICE, TONE_STYLE, safe
@@ -234,10 +235,9 @@ def executive(look: Look, data: Overview, show_all: bool) -> None:
         )
     if discovery.get("gave_up"):
         look.out(Text("Some TCP ports reported filtered may be open.", style="yellow"))
-    if data.gaps.not_requested:
-        look.out(
-            Text(look.fit("Not requested: " + ". ".join(data.gaps.not_requested)), style="dim")
-        )
+    outside = [reason for reason in data.gaps.not_requested if not reason.startswith("UDP ")]
+    if outside:
+        look.out(Text(look.fit("Not requested: " + ". ".join(outside)), style="dim"))
     if not show_all and data.windows and data.windows.evidence_limits:
         look.out(Text(look.fit(data.windows.evidence_limits[0]), style="yellow"))
     if data.run.load_events:
@@ -379,12 +379,17 @@ def render_ports(look: Look, rows: list[PortRow]) -> None:
 
 def _no_open_ports(data: Overview) -> str:
     """Say why the table is empty; direct checks may have answered without any port scan."""
+    if data.udp_coverage or any(row.protocol == "udp" for row in data.ports):
+        return "No open TCP or UDP port is recorded."
     if data.stats.import_id is not None:
         return "No open TCP port is recorded."
-    answered = sorted({item.port for item in data.web} | {block.port for block in data.blocks})
+    answered = sorted(
+        {f"tcp/{item.port}" for item in data.web}
+        | {f"{block.transport}/{block.port}" for block in data.blocks if block.port is not None}
+    )
     text = "No port scan is recorded."
     if answered:
-        text += " Direct checks answered on " + ", ".join(f"tcp/{n}" for n in answered) + "."
+        text += " Direct checks answered on " + ", ".join(answered) + "."
     return text
 
 
@@ -392,7 +397,15 @@ def inventory(look: Look, data: Overview, show_all: bool = False, *, compact: bo
     g, stats = look.g, data.stats
     section(look, "Ports and services")
 
-    rows = data.ports if show_all else data.open_ports
+    rows = (
+        data.ports
+        if show_all
+        else [
+            row
+            for row in data.ports
+            if row.state == "open" or (row.protocol == "udp" and row.state == "open|filtered")
+        ]
+    )
     if rows:
         shown = rows[:OPEN_PORTS_LISTED] if compact else rows
         render_ports(look, shown)
@@ -415,7 +428,7 @@ def inventory(look: Look, data: Overview, show_all: bool = False, *, compact: bo
         )
     for note in data.footnotes:
         look.out(Text(look.fit("* " + note), style="yellow"))
-    _udp_line(look, data)
+    _udp_line(look, data, show_all)
     _unidentified(look, data, show_all)
 
 
@@ -440,24 +453,26 @@ def _unidentified(look: Look, data: Overview, show_all: bool) -> None:
         look.out(Text(f"  {len(grouped) - limit} more: zeroscope inventory", style="dim"))
 
 
-def _udp_line(look: Look, data: Overview) -> None:
-    """UDP states are kept apart: silence is open|filtered, which is not closed."""
-    rows = [row for row in data.ports if row.protocol == "udp"]
-    if not rows:
-        return
-    states: dict[str, list[int]] = {}
-    for row in rows:
-        states.setdefault(row.state, []).append(row.number)
-    parts = [f"{len(rows)} ports asked"]
-    for state in ("open", "closed", "filtered", "open|filtered"):
-        numbers = states.pop(state, [])
-        if numbers:
-            listed = "" if state == "closed" else f" ({', '.join(map(str, sorted(numbers)))})"
-            parts.append(f"{len(numbers)} {state}{listed}")
-    parts += [f"{len(numbers)} {state}" for state, numbers in sorted(states.items())]
-    look.out(Text(look.fit("UDP: " + f" {look.g['sep']} ".join(parts))))
-    if any(row.state == "open|filtered" for row in rows):
-        look.out(Text("  open|filtered means no answer arrived; it is not closed.", style="dim"))
+def _udp_line(look: Look, data: Overview, show_all: bool) -> None:
+    states: dict[str, int] = {}
+    for row in data.ports:
+        if row.protocol == "udp":
+            states[row.state] = states.get(row.state, 0) + 1
+    if states:
+        parts = [f"{number} {state}" for state, number in sorted(states.items())]
+        look.out(Text(look.fit("UDP port records: " + f" {look.g['sep']} ".join(parts))))
+    for reason in data.gaps.not_requested:
+        if reason == "UDP not scanned":
+            look.out(Text("UDP not examined (no port inventory recorded).", style="dim"))
+        elif reason.startswith("UDP "):
+            look.out(Text(look.fit(reason), style="dim"))
+    lines = udp_coverage_lines(data)
+    for line in lines if show_all else lines[-1:]:
+        look.out(Text(safe("UDP " + line), style="dim"))
+    if not show_all and len(lines) > 1:
+        look.out(Text("Earlier UDP coverage: zeroscope inventory", style="dim"))
+    if "open|filtered" in states:
+        look.out(Text(look.fit("  open|filtered leaves the port state undetermined."), style="dim"))
 
 
 def changes(look: Look, data: Overview) -> None:
@@ -840,14 +855,20 @@ def protocols(look: Look, blocks: list[Block]) -> None:
         return
     section(look, "Other protocols", "values supplied by the server")
     for block in blocks:
-        title = Text(look.fit(f"{block.protocol} {block.transport}/{block.port}"), style="bold")
+        location = (
+            f"{block.transport}/{block.port}"
+            if block.port is not None
+            else "host-level (transport unrecorded)"
+        )
+        title = Text(look.fit(f"{block.protocol} {location}"), style="bold")
         title.append(look.fit(f"  {look.g['sep']} {block.source}"), style="dim")
         look.out(title)
         grid = Table.grid(padding=(0, 2))
         grid.add_column(style="dim", no_wrap=True)
         grid.add_column(ratio=1, overflow="fold")
         for name, value in block.lines[:12]:
-            grid.add_row("  " + look.fit(name).replace("_", " "), Text(look.fit(value)))
+            displayed = display_text(value) if block.protocol == "Imported Nmap output" else value
+            grid.add_row("  " + look.fit(name).replace("_", " "), Text(look.fit(displayed)))
         if len(block.lines) > 12:
             grid.add_row("", Text(f"{len(block.lines) - 12} more values are stored", style="dim"))
         look.out(grid)

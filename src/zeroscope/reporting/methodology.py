@@ -21,6 +21,41 @@ def argument(event: dict, flag: str) -> str | None:
     return None
 
 
+def gobuster_extensions(event: dict, es: bool) -> str | None:
+    args = event.get("arguments")
+    if not isinstance(args, list) or not args or args[0] != "dir":
+        return None
+    if not all(isinstance(item, str) for item in args):
+        return None
+    configured = set()
+    for index, value in enumerate(args):
+        if value == "--":
+            break
+        option, equals, attached = value.partition("=")
+        if option in ("--extensions", "-x"):
+            extensions = attached if equals else next(iter(args[index + 1 : index + 2]), "")
+            if not extensions or extensions.startswith("-"):
+                return None
+            configured.add(extensions)
+    if len(configured) > 1:
+        return None
+    if configured:
+        extensions = next(iter(configured))
+        if event.get("status") != "completed" or event.get("return_code") != 0:
+            note = (
+                "configuradas; cobertura no confirmada"
+                if es
+                else "configured; coverage unconfirmed"
+            )
+            return f"{extensions} ({note})"
+        return extensions
+    return (
+        "Ninguna explícita. Solo constan las entradas literales de la lista."
+        if es
+        else "None specified. Only the literal entries in the list are recorded."
+    )
+
+
 def web_method(event: dict) -> str | None:
     if method := argument(event, "--request"):
         return method
@@ -117,7 +152,6 @@ def sections(
             continue
         wordlist = event.get("wordlist")
         wordlist = wordlist if isinstance(wordlist, dict) else {}
-        args = event.get("arguments")
         origin = show_url(event.get("url"))
         rows = [
             row("Origen", "Origin", origin),
@@ -125,19 +159,7 @@ def sections(
             row("Ruta de la lista original", "Original wordlist path", wordlist.get("path")),
             row("Entradas de la lista usada", "Entries in the list used", event.get("entries")),
             row("Método HTTP", "HTTP method", argument(event, "--method")),
-            row(
-                "Extensiones",
-                "Extensions",
-                argument(event, "--extensions")
-                or (
-                    label(
-                        "Ninguna explícita. Solo constan las entradas literales de la lista.",
-                        "None specified. Only the literal entries in the list are recorded.",
-                    )
-                    if isinstance(args, list) and args
-                    else None
-                ),
-            ),
+            row("Extensiones", "Extensions", gobuster_extensions(event, es)),
             row("Hilos", "Threads", argument(event, "--threads")),
             row("Espera por hilo", "Delay per thread", argument(event, "--delay")),
             row("Timeout HTTP", "HTTP timeout", argument(event, "--timeout")),

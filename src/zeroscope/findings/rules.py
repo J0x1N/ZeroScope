@@ -467,6 +467,7 @@ SERVICE_TITLES = {
     "rdp-negotiate": "RDP negotiation recorded",
     "rpc-dump": "RPC program list recorded",
     "netbios-status": "NetBIOS node status recorded",
+    "snmp-engine": "SNMPv3 engine recorded",
 }
 
 

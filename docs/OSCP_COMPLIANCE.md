@@ -1,8 +1,8 @@
 # OSCP+ compliance
 
 > **Conservative hardening:** NFS export enumeration, SNMP queries and Nmap UDP scanning are
-> disabled. The UDP restriction is ZeroScope's own, not an OffSec rule, and a question about UDP
-> is pending with OffSec ([details](#pending-question-to-offsec-udp)).
+> disabled. The UDP restriction belongs to ZeroScope. See the [UDP clarification](#udp-clarification)
+> for the distinction between the public rules, the reported ticket and the implementation.
 > `--ports-only` rejects incompatible active options. Other active operations remain available,
 > so there is no verified isolated local-only variant and ZeroScope should not be used during
 > the exam. [The final review](OSCP_FINAL_REVIEW.md) is a historical review of the earlier
@@ -342,7 +342,7 @@ attack or test credentials, spoof or poison, generate payloads, or integrate AI 
 | NSE scripts, including the `version` category | selection by ZeroScope is not possible for `version`; none is available to the run |
 | Nmap probes outside the fixed list | some ask a server to compile, print, list jobs or log in; the rest were not reviewed |
 | Version probes and queries on sensitive ports and services | printers print what they receive; controllers and brokers can be disturbed or disclose messages |
-| Nmap UDP scanning | ZeroScope's own conservative restriction: the effective payload database has not been verified. Not an OffSec rule ([pending question](#pending-question-to-offsec-udp)) |
+| Nmap UDP scanning | ZeroScope's own conservative restriction: the effective payload database has not been verified. Not an OffSec rule ([UDP clarification](#udp-clarification)) |
 | SNMP queries (discovery and reads) | no datagram is sent; the discovery code is refused at its execution point. Reads would also require a community string or a user |
 | SNMP reads (any OID) | require a community string or a user; supplying or guessing one is credential testing |
 | SMB shares, users, anonymous sessions; NTLM or CredSSP messages | access through a session, or authentication |
@@ -354,28 +354,55 @@ Disabled means ZeroScope does not run them; it does not state that the rules for
 Previously imported NSE output remains unclassified text. Deterministic rules and highlights only
 organize recorded facts. These technical limitations alone do not establish exam compliance.
 
-## Pending question to OffSec (UDP)
+## UDP clarification
 
-The user reports having sent OffSec a specific question about UDP; no answer has been received
-and nothing here is based on one. The date and any reference number are not recorded in this
-repository, and the message itself has not been reviewed here.
+On 11 December 2026 the public guide, FAQ and AI policy were consulted. The guide permits Nmap
+generally subject to the exam restrictions, including the restrictions on spoofing, automated
+exploitation and mass vulnerability scanners. The FAQ addresses the prohibition on chatbots
+during both the exam and preparation of the report. The AI policy sets out the restrictions on
+chatbots and LLMs during OffSec exams. The public pages do not provide a UDP-specific approval
+for ZeroScope or attest to its payloads.
+[Exam guide](https://help.offsec.com/hc/en-us/articles/360040165632-OSCP-Exam-Guide),
+[exam FAQ](https://help.offsec.com/hc/en-us/articles/4412170923924-OSCP-Exam-FAQ),
+[AI policy](https://help.offsec.com/hc/en-us/articles/35549468971156-AI-Usage-Policy-in-OffSec-Exams).
 
-Until it arrives, and unless the user decides otherwise afterwards:
+The user reports a private reply dated 10 December 2026 in ticket 460397. According to the
+user, it permits standard Nmap UDP scanning and UDP service/version detection, invocation
+of Nmap by custom enumeration tools, and standard descriptive DNS, SNMP and NetBIOS
+enumeration under the general exam rules, with no additional UDP-specific restrictions.
+Spoofing and poisoning remain prohibited. The private reply was supplied as a summary and
+was not independently examined. It is general exam guidance and does not approve ZeroScope.
 
-- Nmap UDP scanning stays disabled. It is **ZeroScope's own conservative restriction** (its
-  effective payloads are not verified), not a rule attributed to OffSec. The `udp` command,
-  `scan --udp` and the single place that starts Nmap refuse it; `--help`, `doctor`, the plan and
-  the coverage no longer suggest that it can be requested.
-- The residual SNMP discovery datagram is also refused at its execution point, because it was
-  reachable only after a UDP scan. This removes a path and adds none.
-- The NetBIOS node status request to UDP 137 (sent by `scan` when 139 or 445 is open;
-  `--skip netbios` omits it) is **unchanged** and still counts as UDP traffic for the question.
-- `nmap.plan()` can still describe a UDP command line for tests; nothing runs it.
-- No UDP capability is added, widened or removed beyond the above.
+Nmap UDP scanning, SNMP queries, NFS export enumeration and NSE remain blocked.
+The existing NetBIOS node-status query on UDP 137 remains a separate active operation. Its
+scope and conditions are unchanged. This revision only presents existing records and verified
+stored Nmap XML. It adds no privilege elevation or active validation. **Do not use ZeroScope
+during the OSCP+ exam.**
 
-If OffSec's answer is received, decide then whether any UDP behaviour changes, and record the
-answer, its date and its source here, in [the final review](OSCP_FINAL_REVIEW.md) and in the
-changelog. Do not describe the answer as approval of ZeroScope unless it says so.
+### Privilegios de Nmap y trabajo con evidencias UDP
+
+En Kali, el escaneo UDP de Nmap requiere acceso a sockets sin procesar. Habitualmente lo
+proporciona una cuenta con privilegios o una instalación de Nmap a la que el sistema ya
+otorga las capacidades adecuadas. En Windows, el acceso depende de la instalación de Npcap
+y de sus permisos. Si Npcap está restringido a administradores, una cuenta ordinaria no
+tiene ese acceso sin autorización del sistema. Esta revisión no ejecutó Nmap en Kali ni
+Windows y no verificó permisos en esos sistemas. La limitación también está descrita en la
+comprobación local de privilegios del proyecto.
+[Opciones de escaneo de Nmap](https://nmap.org/book/man-port-scanning-techniques.html),
+[guía de Npcap](https://npcap.com/guide/npcap-users-guide.html).
+
+La importación del XML, SQLite, la auditoría y los informes se ejecutan como usuario normal.
+Los resultados obtenidos independientemente se leen de archivos locales. El XML conserva los
+estados `open`, `closed`, `filtered` y `open|filtered`, las declaraciones de identificación y los
+resultados auxiliares por puerto. `open|filtered` permanece indeterminado. Una respuesta DNS,
+SNMP o NetBIOS almacenada aporta una observación de ese transporte y no acredita una cobertura
+UDP completa. Los rangos y recuentos se presentan por importación. Los estados resumidos del XML
+se atribuyen a un transporte solo si el documento permite separarlos. No se asignan a puertos
+individuales estados que Nmap solo consignó como recuento.
+
+El XML importado puede contener salidas históricas de scripts. ZeroScope las presenta como texto
+guardado con su procedencia. El contenido original y su SHA-256 se conservan. El hash comprueba la coincidencia con los
+bytes guardados. La identidad del productor y la validez del escaneo requieren evidencia adicional.
 
 ## Phase 9 review (presentation, enumeration and performance)
 

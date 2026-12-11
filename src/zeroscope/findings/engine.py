@@ -107,8 +107,10 @@ def snapshot(connection: sqlite3.Connection) -> Snapshot:
     data["responses"] = (
         _rows(
             connection,
-            "SELECT id, import_id, target, port, transport, probe, name, value"
-            " FROM service_observations ORDER BY id",
+            "SELECT s.id, s.import_id, s.target, s.port,"
+            " CASE WHEN s.probe = 'dns-imported' AND i.context LIKE 'manual:dns-imported:%'"
+            " THEN 'unknown' ELSE s.transport END AS transport, s.probe, s.name, s.value"
+            " FROM service_observations s JOIN imports i ON i.id = s.import_id ORDER BY s.id",
             "service_observations",
         )
         if has_services

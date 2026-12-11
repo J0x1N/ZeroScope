@@ -6,6 +6,12 @@
 > «sin incompatibilidad identificada» describe solo lo revisado aquí y **no es una garantía de
 > cumplimiento**.
 
+**Actualización documental del 11 de diciembre de 2026.** El usuario comunicó la respuesta
+privada del 10 de diciembre del ticket 460397 sobre UDP. Se consultaron las tres fuentes públicas
+posteriormente a esta auditoría. La actualización distingue esa aclaración general del
+comportamiento comprobado de ZeroScope. Los bloqueos de Nmap UDP, SNMP, NSE y exportaciones NFS
+siguen vigentes. Véase [Aclaración sobre UDP](OSCP_COMPLIANCE.md#udp-clarification).
+
 | | |
 | --- | --- |
 | Fecha | 10 de diciembre de 2026 |

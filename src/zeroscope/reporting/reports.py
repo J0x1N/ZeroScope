@@ -17,6 +17,8 @@ from urllib.parse import urlsplit, urlunsplit
 from zeroscope.core.observations import ImportDataError
 from zeroscope.core.privacy import open_existing, open_private, private_directory, reject_symlinks
 from zeroscope.core.provenance import service_provenance
+from zeroscope.execution import ports as port_ranges
+from zeroscope.overview import nmapinfo
 from zeroscope.overview.build import build, build_from_view
 from zeroscope.overview.correlate import authority, identification
 from zeroscope.overview.model import HIGHLIGHT_ORDER
@@ -286,13 +288,20 @@ def _bullets(items: Iterable[str]) -> str:
     return "\n".join(f"- {item}" for item in items)
 
 
-def _import_rows(root: Path, imports: list[dict]) -> tuple[list[dict], bool]:
+def _import_rows(
+    root: Path,
+    imports: list[dict],
+    *,
+    nmap_coverage: dict[int, list[nmapinfo.HostCoverage]] | None = None,
+) -> tuple[list[dict], bool]:
     """Stored imports with the result of checking each original against its SHA-256."""
     rows = []
     omitted = False
     for item in imports:
         try:
-            _, evidence = evidence_state(root, item["id"])
+            original, evidence = evidence_state(root, item["id"])
+            if nmap_coverage is not None and item["kind"] == "nmap" and original:
+                nmap_coverage[item["id"]] = nmapinfo.host_coverage(original)
             integrity = "OK" if evidence["state"] == "verified" else "omitted (not verifiable)"
             omitted |= evidence["state"] == "omitted"
         except ImportDataError:
@@ -379,6 +388,18 @@ def report(
         for address, overview in overviews.items()
         for row in overview.ports
     }
+    for key, fact in facts.items():
+        if fact.protocol == "udp" and fact.state == "open|filtered":
+            hint = fact.tentative or (fact.service if fact.confirmed or fact.reported else None)
+            facts[key] = replace(
+                fact,
+                confirmed=False,
+                reported=False,
+                tentative=hint,
+                product=None,
+                version=None,
+                product_source=None,
+            )
     shown_facts = {
         key: fact
         for key, fact in sorted(facts.items())
@@ -403,8 +424,12 @@ def report(
                     None,
                     (
                         source,
-                        f"{label('producto/versión declarados', 'product/version declared')}: "
-                        f"{fact.product_source}",
+                        (
+                            label("producto/versión según", "product/version reported by")
+                            if fact.product_source.startswith("Nmap ")
+                            else label("producto/versión declarados:", "product/version declared:")
+                        )
+                        + f" {fact.product_source}",
                     ),
                 )
             )
@@ -430,12 +455,19 @@ def report(
     for row in view.data["ports"]:
         key = (row["target"], row["protocol"], row["number"])
         fact = facts.get(key)
-        if not fact or (fact.state != "open" and not row["product"] and not row["version"]):
+        if not fact:
             continue
-        if not (
-            (row["product"] or row["version"])
-            and (row["product"], row["version"]) != (fact.product, fact.version)
-        ):
+        differing_product = (row["product"] or row["version"]) and (
+            row["product"],
+            row["version"],
+        ) != (fact.product, fact.version)
+        unresolved_claim = (
+            fact.protocol == "udp"
+            and fact.state == "open|filtered"
+            and row["service"]
+            and row.get("service_method") != "table"
+        )
+        if not (differing_product or unresolved_claim):
             continue
         claim = (
             row["target"],
@@ -472,12 +504,30 @@ def report(
         }:
             continue
         # The import is part of the key: answers of different imports are different records.
-        key = (r["target"], r["port"], r["probe"], r["import_id"])
+        key = (r["target"], r["transport"], r["port"], r["probe"], r["import_id"])
         answered.setdefault(key, []).append(f"{r['name']}: {r['value']}")
-    responses = [
-        [where(key[0]), key[1], key[2], "; ".join(values), refs(key[3])]
-        for key, values in answered.items()
-    ]
+    responses_by_port: dict[tuple, list[list[object]]] = {}
+    for (address, transport, port, probe, identifier), values in answered.items():
+        responses_by_port.setdefault((where(address), f"{port}/{transport}"), []).append(
+            [probe, "; ".join(values), refs(identifier)]
+        )
+
+    for row in view.data["scripts"]:
+        if not nmapinfo.is_imported_protocol_output(row):
+            continue
+        location = (
+            f"{row['number']}/udp"
+            if row["protocol"] == "udp"
+            else label("Host, transporte sin registrar", "Host, transport unrecorded")
+        )
+        endpoint = where(row["target"]), location
+        responses_by_port.setdefault(endpoint, []).append(
+            [
+                label("Salida Nmap importada", "Imported Nmap output") + f" · {row['name']}",
+                row["output"],
+                refs(row["import_id"]),
+            ]
+        )
 
     # --- web enumeration --------------------------------------------------------------------
     mapped_resources = {
@@ -487,7 +537,7 @@ def report(
         for item in origin.map.resources
     }
     # First retain provenance and outcomes, then combine methods for each displayed path.
-    groups: dict[tuple, list[str]] = {}
+    groups: dict[tuple, list[tuple[str, str]]] = {}
     web_events = (
         recorded_run.tool_events
         if recorded_run
@@ -508,7 +558,7 @@ def report(
                 state = item.state
                 ids.update(number for source in item.sources for number in _reference_ids(source))
         if row["status"] in (404, 410):
-            state = "absent"
+            state = "HTTP not found" if row["status"] == 404 else "HTTP gone"
         elif row["status"] is not None and row["status"] >= 400:
             state = "inaccessible"
         key = (
@@ -520,7 +570,7 @@ def report(
             state,
             tuple(sorted(ids)),
         )
-        groups.setdefault(key, []).append(path)
+        groups.setdefault(key, []).append((path, row["url"]))
     for overview in overviews.values():
         for origin in overview.web:
             for item in origin.map.resources:
@@ -549,7 +599,7 @@ def report(
                     item.state,
                     tuple(sorted(ids)),
                 )
-                groups.setdefault(key, []).append(safe_reference_path(item.path))
+                groups.setdefault(key, []).append((safe_reference_path(item.path), item.path))
             for page, _kind, url in origin.map.relations:
                 if url.startswith("/"):
                     continue
@@ -564,7 +614,7 @@ def report(
                     "external reference",
                     tuple(_reference_ids(page)),
                 )
-                groups.setdefault(key, []).append(path)
+                groups.setdefault(key, []).append((path, url))
     for event in web_events:
         if (
             event.get("tool") != "curl"
@@ -574,16 +624,14 @@ def report(
             continue
         origin_name, path = _origin_and_path(event["url"])
         key = (origin_name, methodology.web_method(event), None, None, None, "no response", ())
-        groups.setdefault(key, []).append(path)
+        groups.setdefault(key, []).append((path, event["url"]))
 
-    def outcome(key: tuple) -> str:
-        _, method, status, size, redirect, state, _ids = key
+    def outcome(status, size, redirect, state) -> str:
         if state == "no response":
-            details = label(
+            return label(
                 "Consulta registrada sin respuesta válida guardada",
                 "Recorded query with no usable response stored",
             )
-            return f"{method} · {details}" if method else details
         if state in {"pending", "skipped"}:
             text = (
                 label("Referenciado, sin consultar", "Referenced, not requested")
@@ -594,9 +642,7 @@ def report(
         if state == "external reference":
             reference = label("Referencia a otro origen", "Reference to another origin")
             return f"{reference} · {redirect}" if redirect else reference
-        text = (f"{method} " if method else "") + (
-            f"HTTP {status}" if status else label("sin código", "no code")
-        )
+        text = f"HTTP {status}" if status else label("sin código", "no code")
         if size not in (None, ""):
             text += f" · {size} bytes"
         return text + (f" → {redirect}" if redirect else "")
@@ -628,42 +674,41 @@ def report(
             return 1
         return 0 if "." in path.rsplit("/", 1)[-1] else 2
 
-    by_path: dict[tuple, dict[tuple, tuple[set[str], set[int], int]]] = {}
+    by_path: dict[tuple, dict[tuple, tuple[set[str | None], set[int], set[str]]]] = {}
     for key, paths in groups.items():
         origin, method, status, size, redirect, state, ids = key
-        for path, hits in Counter(paths).items():
+        for path, original in paths:
             path_results = by_path.setdefault((category(path, key), origin, path), {})
-            result = status, size, redirect, state
-            methods, sources, repeated = path_results.get(result, (set(), set(), 0))
-            if method:
-                methods.add(method)
+            methods, sources, originals = path_results.setdefault(
+                (status, size, redirect, state), (set(), set(), set())
+            )
+            methods.add(method)
             sources.update(ids)
-            path_results[result] = methods, sources, max(hits, repeated)
+            originals.add(original)
     web_rows: dict[int, list[list[object]]] = {}
     for (index, origin, path), outcomes in sorted(by_path.items()):
-        descriptions, states = [], []
-        sources = set()
-        for (status, size, redirect, state), (methods, ids, hits) in outcomes.items():
-            result = outcome((origin, None, status, size, redirect, state, ()))
-            if methods:
-                result = f"{' / '.join(sorted(methods))} {result}"
-            descriptions.append(result + (f" ×{hits}" if hits > 1 else ""))
+        for (status, size, redirect, state), (methods, ids, originals) in outcomes.items():
+            description = outcome(status, size, redirect, state)
+            known_methods = sorted(method for method in methods if method)
+            if known_methods:
+                if None in methods:
+                    known_methods.append(label("método sin registrar", "method unrecorded"))
+                description = f"{' / '.join(known_methods)} {description}"
+            if len(originals) > 1:
+                description += f" ×{len(originals)}"
             if state == "no response":
-                states.append(indicator(word(state), "danger"))
+                shown_state = indicator(word(state), "danger")
             elif state == "external reference":
-                states.append(label("Solo referenciado", "Referenced only"))
-            elif state:
-                states.append(word(state))
-            sources.update(ids)
-        web_rows.setdefault(index, []).append(
-            [
-                origin,
-                path,
-                " · ".join(descriptions),
-                " / ".join(dict.fromkeys(states)),
-                refs(*sorted(sources)),
-            ]
-        )
+                shown_state = label("Solo referenciado", "Referenced only")
+            elif state == "HTTP not found":
+                shown_state = label("404 observado", "Observed 404")
+            elif state == "HTTP gone":
+                shown_state = label("410 observado", "Observed 410")
+            else:
+                shown_state = word(state) if state else None
+            web_rows.setdefault(index, []).append(
+                [origin, path, description, shown_state, refs(*sorted(ids))]
+            )
     declared: dict[tuple[str, str, str], set[int]] = {}
 
     def web_fact(origin: str, kind: str, value: str, ids: Iterable[int] = ()) -> None:
@@ -807,8 +852,46 @@ def report(
         )
     ]
 
+    def state_counts(counts: Counter[str]) -> list[int]:
+        return [
+            counts["open"],
+            counts["closed"],
+            counts["filtered"],
+            counts["open|filtered"],
+            counts.total()
+            - sum(counts[state] for state in ("open", "closed", "filtered", "open|filtered")),
+        ]
+
+    inventory_counts: dict[tuple[str, str], Counter[str]] = {}
+    for (address, protocol, _), fact in facts.items():
+        inventory_counts.setdefault((address, protocol), Counter())[fact.state] += 1
+    count_headings = label(
+        "Abiertos|Cerrados|Filtrados|Abiertos o filtrados|Otros o sin determinar",
+        "Open|Closed|Filtered|Open or filtered|Other or undetermined",
+    ).split("|")
+
     # --- evidence ---------------------------------------------------------------------------
-    imports, omitted_originals = _import_rows(root, view.imports)
+    nmap_coverage: dict[int, list[nmapinfo.HostCoverage]] = {}
+    imports, omitted_originals = _import_rows(root, view.imports, nmap_coverage=nmap_coverage)
+    coverage_by_import = [
+        [
+            where(scan.target),
+            scan.protocol,
+            port_ranges.spell(scan.ranges),
+            port_ranges.count(scan.ranges) if scan.complete else label("Sin determinar", "Unknown"),
+            port_ranges.count(port_ranges.ALL) - port_ranges.count(scan.ranges)
+            if scan.ranges
+            else None,
+            *state_counts(scan.states),
+            ", ".join(
+                f"{count} {word(state)}" for state, count in sorted(scan.unassigned_states.items())
+            ),
+            refs(identifier),
+        ]
+        for identifier, scans in nmap_coverage.items()
+        for scan in scans
+        if scan.target in overviews
+    ]
     damaged = sum(item["integrity"] == "ERROR" for item in imports)
     verified = sum(item["integrity"] == "OK" for item in imports)
 
@@ -821,6 +904,7 @@ def report(
     failed = 0  # operations that ended in error
     unfinished = 0  # operations that did not complete without an error
     run_failed = False
+    coverage_verdicts = []
     for address, overview in overviews.items():
         discovery = overview.run.discovery or {}
         unknown = [labels.gap(gap, es) for gap in overview.gaps.unfinished]
@@ -837,6 +921,7 @@ def report(
         unknowns.extend((address, text) for text in unknown)
         outside.extend((address, labels.gap(gap, es)) for gap in overview.gaps.not_requested)
         verdict = overview.gaps.verdict
+        coverage_verdicts.append(verdict)
         coverage.append(
             [
                 where(address),
@@ -892,13 +977,15 @@ def report(
 
     # --- summary ----------------------------------------------------------------------------
     open_count = sum(row.state == "open" for row in facts.values())
-    confirmed = sum(service_tone(row) == "success" for row in facts.values())
+    confirmed = sum(
+        row.state == "open" and service_tone(row) == "success" for row in facts.values()
+    )
     tentative = sum(bool(row.tentative) for row in facts.values())
-    limited = any(overview.gaps.verdict != "no known gaps" for overview in overviews.values())
+    limited = any(verdict != "no known gaps" for verdict in coverage_verdicts)
     conflicts = any(
         priority == HIGHLIGHT_ORDER.index("contradiction") for priority, _, _ in signals
     )
-    verdicts = ", ".join(dict.fromkeys(word(item.gaps.verdict) for item in overviews.values()))
+    verdicts = ", ".join(dict.fromkeys(map(word, coverage_verdicts)))
 
     def n(number: int, es_one: str, es_many: str, en_one: str, en_many: str) -> str:
         """A count with its noun in the right number: ``1 operación``, ``2 operaciones``."""
@@ -985,11 +1072,18 @@ def report(
         summary_blocks.append(
             label("**Ejecución registrada.** ", "**Recorded run.** ")
             + f"{recorded_run.number} · "
+            + label("Resultado del proceso: ", "Process outcome: ")
             + _presentation_md(labels.operation(recorded_run.event.get("outcome") or "unknown", es))
         )
     open_services = [
         f"{fact.number}/{fact.protocol} {identification(fact, language)}"
-        + (label(" (declarado)", " (declared)") if fact.product_source else "")
+        + (
+            f" ({fact.product_source.split()[0]})"
+            if (fact.product_source or "").startswith("Nmap ")
+            else label(" (declarado)", " (declared)")
+            if fact.product_source
+            else ""
+        )
         for fact in shown_facts.values()
         if fact.state == "open"
     ]
@@ -1011,7 +1105,7 @@ def report(
         (key[0], path)
         for key, paths in groups.items()
         if type(key[2]) is int and 200 <= key[2] < 400
-        for path in paths
+        for path, _ in paths
     }
     if found_paths:
         examples = ", ".join(_presentation_md(path) for _, path in sorted(found_paths)[:5])
@@ -1048,6 +1142,60 @@ def report(
                     "The run summary has no available linked imports.",
                 )
             )
+    pending_findings = sum(row["review_state"] == "unreviewed" for row in view.findings)
+    ambiguous_udp = sum(
+        counts["open|filtered"]
+        for (_, protocol), counts in inventory_counts.items()
+        if protocol == "udp"
+    )
+    unidentified_open = sum(
+        fact.state == "open" and not (fact.confirmed or fact.reported) for fact in facts.values()
+    )
+    if signals or pending_findings or ambiguous_udp or unidentified_open:
+        review_counts = []
+        if ambiguous_udp:
+            review_counts.append(
+                n(
+                    ambiguous_udp,
+                    "puerto UDP abierto o filtrado",
+                    "puertos UDP abiertos o filtrados",
+                    "open or filtered UDP port",
+                    "open or filtered UDP ports",
+                )
+            )
+        if unidentified_open:
+            review_counts.append(
+                n(
+                    unidentified_open,
+                    "puerto abierto sin identificar",
+                    "puertos abiertos sin identificar",
+                    "unidentified open port",
+                    "unidentified open ports",
+                )
+            )
+        if signals:
+            review_counts.append(
+                n(
+                    len(signals),
+                    "observación de la evidencia",
+                    "observaciones de la evidencia",
+                    "observation from evidence",
+                    "observations from evidence",
+                )
+            )
+        if pending_findings:
+            review_counts.append(
+                n(
+                    pending_findings,
+                    "anotación sin revisar",
+                    "anotaciones sin revisar",
+                    "unreviewed finding",
+                    "unreviewed findings",
+                )
+            )
+        summary_blocks.append(
+            label("**Revisión manual.** ", "**Manual review.** ") + " · ".join(review_counts)
+        )
     for kind, heading, items in (
         ("success", label("Confirmado", "Confirmed"), confirmed_facts),
         ("warning", label("Incompleto o tentativo", "Incomplete or tentative"), open_facts),
@@ -1108,6 +1256,16 @@ def report(
     chapter(
         label("Puertos y servicios", "Ports and services"),
         (
+            label("Resumen del inventario mostrado", "Displayed inventory totals"),
+            _table(
+                [label("Objetivo", "Target"), label("Protocolo", "Protocol"), *count_headings],
+                [
+                    [where(address), protocol, *state_counts(counts)]
+                    for (address, protocol), counts in sorted(inventory_counts.items())
+                ],
+            ),
+        ),
+        (
             None,
             _table(
                 label(
@@ -1141,6 +1299,17 @@ def report(
     ).split("|")
     chapter(
         label("Enumeración web", "Web enumeration"),
+        (
+            None,
+            label(
+                "Un 404 o 410 se limita a ese método, origen y momento. Por sí solo deja "
+                "sin determinar si el recurso existe en otras condiciones.",
+                "A 404 or 410 applies to that request, origin and time. It leaves the "
+                "resource's existence under other conditions undetermined.",
+            )
+            if 5 in web_rows
+            else "",
+        ),
         *(
             (
                 categories[index],
@@ -1179,12 +1348,9 @@ def report(
         ),
     )
     tls_by_port: dict[tuple, list[list[object]]] = {}
-    responses_by_port: dict[tuple, list[list[object]]] = {}
     claims_by_port: dict[tuple, list[list[object]]] = {}
     for host, port, *details in tls:
         tls_by_port.setdefault((host, port), []).append(details)
-    for host, port, *details in responses:
-        responses_by_port.setdefault((host, port), []).append(details)
     for host, port, *details in claims:
         claims_by_port.setdefault((host, port), []).append(details)
     service_details = []
@@ -1204,7 +1370,9 @@ def report(
         ]
         if fact.product or fact.version:
             product = " ".join(value for value in (fact.product, fact.version) if value)
-            if fact.product_source:
+            if (fact.product_source or "").startswith("Nmap "):
+                product += f" · {label('según Nmap', 'Nmap reported')}"
+            elif fact.product_source:
                 product += f" · {label('declarado por el servidor', 'server declared')}"
             details.append(_presentation_md(product))
         for lead, values, fields in (
@@ -1224,7 +1392,7 @@ def report(
                     "Respuestas de consultas (sin verificar)",
                     "Service query responses (not verified)",
                 ),
-                responses_by_port.pop((host, number), []) if protocol == "tcp" else [],
+                responses_by_port.pop((host, endpoint), []),
                 label("Consulta|Atributos|Evidencia", "Query|Attributes|Evidence"),
             ),
             (
@@ -1329,6 +1497,22 @@ def report(
                     "Target|Recorded scope|Profile|Run|Coverage|TCP examined",
                 ).split("|"),
                 coverage,
+            ),
+        ),
+        (
+            label("Alcance por importación de Nmap", "Scope per Nmap import"),
+            _table(
+                label(
+                    "Objetivo|Protocolo|Rangos registrados|Examinados según XML|"
+                    "Fuera de esos rangos",
+                    "Target|Protocol|Recorded ranges|Examined per XML|Outside those ranges",
+                ).split("|")
+                + count_headings
+                + [
+                    label("Recuentos sin transporte", "Counts with unknown transport"),
+                    label("Evidencia", "Evidence"),
+                ],
+                coverage_by_import,
             ),
         ),
         (None, coverage_notes()),

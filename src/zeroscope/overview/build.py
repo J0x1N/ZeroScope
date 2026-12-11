@@ -15,6 +15,7 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
 from zeroscope.core.observations import ImportDataError
+from zeroscope.execution.ports import ALL
 from zeroscope.overview import banner as banners
 from zeroscope.overview import (
     certificate,
@@ -529,13 +530,12 @@ def _redirect(row: WebRow, port: int, origin: str, where: str) -> Highlight:
 
 def _blocks(
     view: ViewData,
-    evidence: dict[int, Evidence],
+    evidence: dict[tuple[str, int], Evidence],
     originals: dict[int, bytes],
     highlights: list[Highlight],
 ) -> list[Block]:
     blocks: list[Block] = []
-    for number in sorted(evidence):
-        item = evidence[number]
+    for (transport, number), item in sorted(evidence.items()):
         for row in sorted(item.tls, key=lambda r: r["import_id"]):
             lines = [("protocol", row["protocol"]), ("cipher", row["cipher"])]
             source = f"TLS #{row['import_id']}"
@@ -635,29 +635,48 @@ def _blocks(
                         f"{number:05d}l",
                     )
                 )
+        if transport != "tcp":
+            responses = {"netbios-status": "NetBIOS", "snmp-engine": "SNMPv3 engine"}
+            for probe, records in item.probe_records.items():
+                title = "DNS" if probe.startswith("dns-") else responses.get(probe)
+                if title is None:
+                    continue
+                by_import: dict[int, list[tuple[str, str]]] = defaultdict(list)
+                for record in records:
+                    by_import[record["import_id"]].append((record["name"], record["value"]))
+                for identifier, attributes in by_import.items():
+                    blocks.append(
+                        Block(title, number, attributes, f"{probe} #{identifier}", transport)
+                    )
+            continue
         for probe, attributes in sorted(item.probes.items()):
             if probe.startswith("dns-"):
                 source = f"dig {probe[4:]} {_ids(item.probe_imports[probe])}"
-                blocks.append(Block("DNS", number, attributes, source))
+                blocks.append(Block("DNS", number, attributes, source, transport))
                 status = dict(attributes).get("status", "?")
                 count = sum(1 for n, _ in attributes if n in ("answer", "authority", "additional"))
                 highlights.append(
                     Highlight(
                         "protocol",
-                        f"DNS {probe[4:]} query on tcp/{number}: status {status}, {count} records",
-                        "Answer from the target's DNS server, recursion off.",
-                        f"tcp/{number} · {source}",
+                        f"DNS {probe[4:]} query on {transport}/{number}: "
+                        f"status {status}, {count} records",
+                        (
+                            "Imported DNS response; request conditions may be unknown."
+                            if probe == "dns-imported"
+                            else "Answer from the target's DNS server, recursion off."
+                        ),
+                        f"{transport}/{number} · {source}",
                         number,
                         f"{number:05d}d{probe}",
                     )
                 )
-        for probe, title, transport in (
-            ("starttls", "STARTTLS", "tcp"),
-            ("rdp-negotiate", "RDP", "tcp"),
-            ("rpc-dump", "RPC programs", "tcp"),
-            ("netbios-status", "NetBIOS", "udp"),
-            ("nfs-exports", "NFS exports", "tcp"),
-            ("snmp-engine", "SNMPv3 engine", "udp"),
+        for probe, title in (
+            ("starttls", "STARTTLS"),
+            ("rdp-negotiate", "RDP"),
+            ("rpc-dump", "RPC programs"),
+            ("netbios-status", "NetBIOS"),
+            ("nfs-exports", "NFS exports"),
+            ("snmp-engine", "SNMPv3 engine"),
         ):
             if probe in item.probes:
                 blocks.append(
@@ -850,7 +869,10 @@ def _statistics(
         scanned = int(discovery.get("examined", scanned))
         not_examined = max(0, TCP_PORTS - scanned)
     return PortStats(
-        open=sum(1 for r in latest_ports(view.data["ports"]) if r["state"] == "open"),
+        open=sum(
+            r["state"] == "open" and r["protocol"] == "tcp"
+            for r in latest_ports(view.data["ports"])
+        ),
         closed=counts["closed"],
         filtered=counts["filtered"],
         other=counts["other"],
@@ -933,14 +955,15 @@ def _gaps(
     coverage: list[CoverageRow],
     ports: list[PortRow],
     web: list[WebOrigin],
-    udp_examined: int | None,
+    udp_seen: bool,
+    udp_coverage: tuple[tuple[int, nmapinfo.HostCoverage], ...],
 ) -> Gaps:
     """Separate what the run left unknown from what nobody asked it to examine."""
     unfinished: list[str] = []
     outside: list[str] = []
     discovery = run.discovery or {}
     if stats.import_id is None:
-        unfinished.append("no port scan recorded")
+        unfinished.append("no TCP port scan recorded" if udp_seen else "no port scan recorded")
     elif discovery.get("examined", 0) < discovery.get("requested", 0):
         missing = discovery["requested"] - discovery.get("examined", 0)
         unfinished.append(_count(missing, "requested TCP port", "requested TCP ports") + " left")
@@ -950,13 +973,13 @@ def _gaps(
         outside.append(f"TCP: {stats.scanned} of {TCP_PORTS} ports")
     if discovery.get("unreliable_ports") or discovery.get("gave_up"):
         unfinished.append("some closed or filtered TCP results are unreliable")
-    if udp_examined is None:
+    if not udp_seen:
         outside.append("UDP not scanned")
-    elif udp_examined < TCP_PORTS:
+    elif not any(coverage.complete and coverage.ranges == ALL for _, coverage in udp_coverage):
         outside.append(
-            f"UDP: only {_count(udp_examined, 'port', 'ports')}"
-            if udp_examined
-            else "UDP: only selected ports"
+            "UDP coverage is limited to the ranges of each import."
+            if any(coverage.ranges for _, coverage in udp_coverage)
+            else "UDP port states are recorded; examined ranges are unknown."
         )
     outcome_gap = {
         "failed": "the run failed",
@@ -1081,7 +1104,18 @@ def _changes(view: ViewData, events: list[dict], target: str) -> tuple[str, ...]
 
 
 def _scripts(view: ViewData, kinds: dict[int, str]) -> list[Block]:
-    """Output of Nmap scripts on TCP ports, repeated as the server declared it."""
+    """Stored Nmap script text, with UDP outputs kept per import."""
+    imported = [
+        Block(
+            "Imported Nmap output",
+            row["number"],
+            [(row["name"], row["output"])],
+            f"nmap #{row['import_id']}",
+            row["protocol"] or "unknown",
+        )
+        for row in view.data["scripts"]
+        if nmapinfo.is_imported_protocol_output(row) and kinds.get(row["import_id"]) == "nmap"
+    ]
     latest: dict[tuple[int, str], dict] = {}
     for row in view.data["scripts"]:
         if (
@@ -1105,7 +1139,7 @@ def _scripts(view: ViewData, kinds: dict[int, str]) -> list[Block]:
             f"nmap {_ids(row['import_id'] for row in rows)}",
         )
         for number, rows in ports.items()
-    ]
+    ] + imported
 
 
 # --- incomplete information and the public entry point ----------------------------------------
@@ -1205,7 +1239,7 @@ def build_from_view(view: ViewData, chosen: str, events: list[dict]) -> Overview
     wanted = {r["import_id"] for r in view.data["tls"]}
     wanted |= {r["import_id"] for r in view.data["responses"] if r["probe"] == "greeting"}
     originals = read_originals(root, wanted | set(nmap_ids))
-    runs = {i: nmapinfo.parse(originals.get(i, b"")) for i in nmap_ids}
+    runs = {i: nmapinfo.parse(originals.get(i, b""), target=chosen) for i in nmap_ids}
     bodies: dict[int, tuple[bytes, bool]] = {}
     stored = [r["id"] for r in [*view.data["resources"], *view.data["baselines"]]]
     if stored:
@@ -1229,8 +1263,19 @@ def build_from_view(view: ViewData, chosen: str, events: list[dict]) -> Overview
     blocks = _blocks(view, evidence, originals, highlights) + _scripts(view, kinds)
     stats = _statistics(view, runs, run)
     warnings = _warnings(run, stats, coverage, ports)
-    udp_seen = any(row.protocol == "udp" for row in ports) or any(
-        row.step == "nmap udp-common" for row in coverage
+    udp_coverage = tuple(
+        (item["id"], coverage)
+        for item in view.imports
+        if item["kind"] == "nmap"
+        and (original := originals.get(item["id"]))
+        and hashlib.sha256(original).hexdigest() == item["sha256"]
+        for coverage in nmapinfo.host_coverage(original)
+        if coverage.target == chosen and coverage.protocol == "udp"
+    )
+    udp_seen = (
+        bool(udp_coverage)
+        or any(row.protocol == "udp" for row in ports)
+        or any(row.step == "nmap udp-common" and row.status == "completed" for row in coverage)
     )
     if run.profile and not udp_seen:
         coverage.append(
@@ -1248,12 +1293,7 @@ def build_from_view(view: ViewData, chosen: str, events: list[dict]) -> Overview
                 "only 16 ports were checked; the default, tcp-full, checks all",
             )
         )
-    udp_examined = None
-    if udp_seen:
-        udp_examined = sum(
-            item.scanned for item in runs.values() if item and item.protocol == "udp"
-        )
-    gaps = _gaps(run, stats, coverage, ports, web, udp_examined)
+    gaps = _gaps(run, stats, coverage, ports, web, udp_seen, udp_coverage)
     _incomplete(ports, coverage, highlights)
     shown_products = {row.number for row in ports if row.state == "open" and row.product}
     highlights = [
@@ -1277,15 +1317,16 @@ def build_from_view(view: ViewData, chosen: str, events: list[dict]) -> Overview
     for row in ports:
         if row.stale_by:
             footnotes.append(
-                f"tcp/{row.number}: last seen open in {_ids(row.imports[:1])}; the newer scan "
-                f"#{row.stale_by} covers this port and does not list it as open."
+                f"{row.protocol}/{row.number}: last seen open in {_ids(row.imports[:1])}; "
+                f"newer scan #{row.stale_by} covers this port and does not list it as open."
             )
             highlights.append(
                 Highlight(
                     "contradiction",
-                    f"tcp/{row.number} was open in an older import but not in scan #{row.stale_by}",
+                    f"{row.protocol}/{row.number} was open in an older import "
+                    f"but not in scan #{row.stale_by}",
                     "Historical record; the old state may no longer apply.",
-                    f"tcp/{row.number} · {_ids(row.imports)}",
+                    f"{row.protocol}/{row.number} · {_ids(row.imports)}",
                     row.number,
                     f"{row.number:05d}h",
                 )
@@ -1330,4 +1371,5 @@ def build_from_view(view: ViewData, chosen: str, events: list[dict]) -> Overview
         changes=_changes(view, events, chosen),
         unidentified=unidentified,
         gaps=gaps,
+        udp_coverage=udp_coverage,
     )

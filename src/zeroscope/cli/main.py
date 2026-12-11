@@ -21,7 +21,9 @@ from zeroscope.core.workspace import WorkspaceError, init_workspace, inspect_wor
 from zeroscope.execution import protocols
 from zeroscope.findings.engine import analyze as analyze_findings
 from zeroscope.findings.engine import evidence_metadata, read_findings, review
+from zeroscope.overview import nmapinfo
 from zeroscope.overview.correlate import identification, port_facts, source_description
+from zeroscope.overview.presentation import udp_coverage_text
 from zeroscope.parsers import captures, curl, gobuster, nmap
 from zeroscope.reporting.audit import (
     AuditedGroup,
@@ -514,7 +516,9 @@ def import_burp(
     _import_capture("burp", source, url, name, workspace, omit_body=omit_body)
 
 
-def _import_query(kind: str, source: Path, target: str, port: int, workspace: Path) -> None:
+def _import_query(
+    kind: str, source: Path, target: str, port: int, workspace: Path, transport: str | None = None
+) -> None:
     probe = "ldap-rootdse" if kind == "ldap" else "dns-imported"
     try:
         root = workspace_root(workspace)
@@ -524,8 +528,14 @@ def _import_query(kind: str, source: Path, target: str, port: int, workspace: Pa
             address = ipaddress.ip_address(target).compressed
         except ValueError as exc:
             raise ImportDataError("--target must be a literal IP address.") from exc
-        observation = ServiceObservation(address, port, probe, parse(data))
         context = f"manual:{probe}:{address}:{port}"
+        if kind == "dns":
+            labels = protocols.dig_transports(data)
+            if transport is not None and labels and labels != {transport}:
+                raise ImportDataError("--transport conflicts with the saved dig transport.")
+            transport = transport or (next(iter(labels)) if len(labels) == 1 else "unknown")
+            context = f"manual:dns-imported-{transport}:{address}:{port}"
+        observation = ServiceObservation(address, port, probe, parse(data), transport or "tcp")
         observations = Observations(services=[observation])
         import_id = save_import(root, kind, source, data, context, observations)
     except (WorkspaceError, ImportDataError) as exc:
@@ -547,15 +557,24 @@ def import_ldap(
     _import_query("ldap", source, target, port, workspace)
 
 
+class DnsTransport(StrEnum):
+    TCP = "tcp"
+    UDP = "udp"
+
+
 @import_app.command("dns")
 def import_dns(
     source: Annotated[Path, typer.Argument(help="Saved dig output.")],
     target: TargetAddress,
     port: Annotated[int, typer.Option("--port", min=1, max=65535)] = 53,
     workspace: WorkspaceOption = Path("."),
+    transport: Annotated[
+        DnsTransport | None,
+        typer.Option(help="Recorded transport when absent from the saved dig output."),
+    ] = None,
 ) -> None:
     """Import the records of a dig answer you obtained by hand."""
-    _import_query("dns", source, target, port, workspace)
+    _import_query("dns", source, target, port, workspace, transport.value if transport else None)
 
 
 def _with_identification(root: Path, rows: list[tuple]) -> list[tuple]:
@@ -630,7 +649,7 @@ def import_info(
     try:
         root = workspace_root(workspace)
         details = import_details(root, import_id)
-        _, state = evidence_state(root, import_id)
+        original, state = evidence_state(root, import_id)
     except (WorkspaceError, ImportDataError) as exc:
         _show_error(exc)
     for label, value in (
@@ -645,6 +664,13 @@ def import_info(
         ("Nmap command reported in XML", details["reported_arguments"] or "unknown"),
     ):
         console.print(Text.assemble((label + ": ", "bold"), safe(value)))
+    if details["kind"] == "nmap" and original:
+        for record in nmapinfo.host_coverage(original):
+            if record.protocol != "udp":
+                continue
+            console.print(
+                Text(safe(f"UDP coverage ({record.target}): {udp_coverage_text(record)}"))
+            )
     if state["state"] == "omitted":
         console.print(
             "Original and body hashes were recorded, but cannot be verified from this workspace."

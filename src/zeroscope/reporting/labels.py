@@ -106,6 +106,7 @@ _GAPS: Sequence[tuple[re.Pattern[str], Callable[[re.Match[str]], str]]] = tuple(
     (re.compile(pattern), render)
     for pattern, render in (
         (r"no port scan recorded", lambda m: "sin escaneo de puertos registrado"),
+        (r"no TCP port scan recorded", lambda m: "sin inventario TCP registrado"),
         (
             r"(\d+) requested TCP ports? left",
             lambda m: (
@@ -121,7 +122,15 @@ _GAPS: Sequence[tuple[re.Pattern[str], Callable[[re.Match[str]], str]]] = tuple(
             r"some closed or filtered TCP results are unreliable",
             lambda m: "algunos resultados TCP cerrados o filtrados son poco fiables",
         ),
-        (r"UDP not scanned", lambda m: "UDP no escaneado"),
+        (r"UDP not scanned", lambda m: "UDP no examinado"),
+        (
+            r"UDP coverage is limited to the ranges of each import\.",
+            lambda m: "Cobertura UDP limitada a los rangos de cada importación.",
+        ),
+        (
+            r"UDP port states are recorded; examined ranges are unknown\.",
+            lambda m: "Estados UDP registrados; rangos examinados desconocidos.",
+        ),
         (
             r"UDP: only (\d+) ports?",
             lambda m: "UDP: solo " + _plural(m[1], "puerto", "puertos"),
