@@ -2,6 +2,7 @@
 
 import re
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -206,6 +207,8 @@ class Session:
     def __init__(self, root: Path, target: str, *, compact: bool = False):
         self.root = root
         self.target = target
+        self.run_id = uuid.uuid4().hex
+        self.report_group = self.run_id
         self.compact = compact
         self.imports: list[int] = []
         self.records: list[Record] = []

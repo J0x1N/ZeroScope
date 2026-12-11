@@ -6,6 +6,7 @@ import ssl
 import time
 import uuid
 from collections.abc import Callable
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated
@@ -44,6 +45,7 @@ from zeroscope.reporting.audit import (
     attach_command_audit,
     read_events,
     record_event,
+    report_attempt,
     source_snapshot,
 )
 from zeroscope.reporting.runs import select_run
@@ -407,7 +409,7 @@ def _record_run(session: Session, outcome: str) -> str:
         }
         for item in session.records
     ]
-    identifier = uuid.uuid4().hex
+    identifier = session.run_id
     record_event(
         session.root,
         {
@@ -416,6 +418,7 @@ def _record_run(session: Session, outcome: str) -> str:
             "command": "zeroscope",
             "tool": "ZeroScope",
             "operation": "run-summary",
+            "report_group": session.report_group,
             "target": session.target,
             "workspace": str(session.root),
             "profile": session.profile,
@@ -503,7 +506,11 @@ def _execute(
     interrupted = failed = False
     try:
         try:
-            with execution_lock(session.root), target_lock(session.target):
+            with (
+                execution_lock(session.root),
+                target_lock(session.target),
+                report_attempt(session.run_id) if overview else nullcontext(),
+            ):
                 failed = work()
         except KeyboardInterrupt:
             interrupted = True
@@ -1157,6 +1164,10 @@ def scan(
     session.metadata_only = metadata_only
     session.max_references = max_references
     session.resume = resume
+    if previous:
+        session.report_group = (
+            previous.get("report_group") or previous.get("event_id") or session.run_id
+        )
     session.skip = skipped
     session.settings = {
         "skip": sorted(skipped),

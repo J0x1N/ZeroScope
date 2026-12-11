@@ -29,7 +29,7 @@ from zeroscope.overview.presentation import (
 )
 from zeroscope.overview.webtech import describe as describe_technology
 from zeroscope.overview.windows import describe_ad_service
-from zeroscope.reporting import labels
+from zeroscope.reporting import labels, methodology
 from zeroscope.reporting.runs import RecordedRun
 from zeroscope.reporting.vault import claim, exclusive, primary_target, workspace_identity
 from zeroscope.storage.database import evidence_state
@@ -366,7 +366,11 @@ def report(
         return address if multi else None
 
     overviews = (
-        {recorded_run.target: build_from_view(view, recorded_run.target, [recorded_run.event])}
+        {
+            recorded_run.target: build_from_view(
+                view, recorded_run.target, [*recorded_run.attempts, *recorded_run.tool_events]
+            )
+        }
         if recorded_run
         else {address: build(root, address) for address in addresses}
     )
@@ -534,10 +538,27 @@ def report(
                     tuple(sorted(ids)),
                 )
                 groups.setdefault(key, []).append(safe_reference_path(item.path))
+    if recorded_run:
+        for event in recorded_run.tool_events:
+            if (
+                event.get("tool") != "curl"
+                or not event.get("url")
+                or event.get("status") not in ("failed", "timeout", "interrupted")
+            ):
+                continue
+            origin_name, path = _origin_and_path(event["url"])
+            key = (origin_name, methodology.web_method(event), None, None, None, "no response", ())
+            groups.setdefault(key, []).append(path)
     origins = {key[0] for key in groups}
 
     def outcome(key: tuple) -> str:
         _, method, status, size, redirect, state, _ids = key
+        if state == "no response":
+            details = label(
+                "Consulta registrada sin respuesta válida guardada",
+                "Recorded query with no usable response stored",
+            )
+            return f"{method} · {details}" if method else details
         if state in {"pending", "skipped"}:
             text = (
                 label("Referenciado, sin consultar", "Referenced, not requested")
@@ -554,10 +575,16 @@ def report(
 
     web_rows = [
         [
-            key[0] if len(origins) > 1 else None,
+            key[0] if recorded_run or len(origins) > 1 else None,
             outcome(key),
             _paths(chunk, es),
-            word(key[5]) if key[5] else None,
+            (
+                indicator(word(key[5]), "danger")
+                if key[5] == "no response"
+                else word(key[5])
+                if key[5]
+                else None
+            ),
             refs(*key[6]),
         ]
         for key, paths in sorted(
@@ -929,8 +956,41 @@ def report(
     if recorded_run:
         summary_blocks.append(
             label("**Ejecución registrada.** ", "**Recorded run.** ")
-            + f"`{recorded_run.identifier}`"
+            + f"{_presentation_md(recorded_run.target)} · {recorded_run.number} · "
+            + _presentation_md(labels.operation(recorded_run.event.get("outcome") or "unknown", es))
         )
+        summary_blocks.append(
+            label("**UUID de los intentos guardados.** ", "**Saved attempt UUIDs.** ")
+            + ", ".join(f"`{identifier}`" for identifier in recorded_run.attempt_ids)
+        )
+        found_paths = {
+            (key[0], path)
+            for key, paths in groups.items()
+            if key[5] == "verified"
+            for path in paths
+        }
+        open_services = [
+            f"{fact.number}/{fact.protocol} {fact.service}"
+            if fact.service and (fact.confirmed or fact.reported)
+            else f"{fact.number}/{fact.protocol}"
+            for fact in shown_facts.values()
+            if fact.state == "open"
+        ]
+        if open_services:
+            summary_blocks.append(
+                label("**Puertos abiertos registrados.** ", "**Recorded open ports.** ")
+                + ", ".join(_presentation_md(item) for item in open_services[:8])
+                + (f" +{len(open_services) - 8}" if len(open_services) > 8 else "")
+            )
+        if found_paths or signals:
+            summary_blocks.append(
+                label(
+                    f"**Resumen de observaciones.** {len(found_paths)} rutas con respuesta "
+                    f"verificada. {len(signals)} indicios o diferencias para revisión.",
+                    f"**Observation summary.** {len(found_paths)} paths with verified responses. "
+                    f"{len(signals)} indications or differences for review.",
+                )
+            )
         if started := recorded_run.event.get("started_at"):
             summary_blocks.append(
                 label("**Inicio registrado.** ", "**Recorded start.** ") + _presentation_md(started)
@@ -1036,6 +1096,30 @@ def report(
         ),
         (None, coverage_notes()),
     )
+    if recorded_run:
+        methods_note = label(
+            "Configuración y resultados recuperados de los resúmenes y eventos asociados.",
+            "Settings and results from the associated summaries and audit events.",
+        )
+        chapter(
+            label("Metodología registrada", "Recorded methodology"),
+            (
+                None,
+                _callout(
+                    "info",
+                    label("Configuración registrada", "Recorded configuration"),
+                    methods_note,
+                )
+                if obsidian
+                else methods_note,
+            ),
+            *(
+                (tool, _table([label("Dato", "Field"), label("Registro", "Record")], rows))
+                for tool, rows in methodology.sections(
+                    recorded_run, es, safe_url, view.data["resources"]
+                )
+            ),
+        )
     tentative_ports = [
         f"{number}/{protocol}"
         for (_, protocol, number), fact in shown_facts.items()
@@ -1160,6 +1244,19 @@ def report(
     )
     chapter(
         label("Enumeración web", "Web enumeration"),
+        (
+            None,
+            label(
+                "**Alcance de rutas.** Una ruta sin prueba registrada queda como no probada. "
+                "Las referencias pendientes y las omisiones tienen su propio estado. "
+                "Una consulta sin respuesta válida no acredita la ausencia del recurso.",
+                "**Path coverage.** A path with no recorded test remains untested. Pending "
+                "references and deliberate omissions have separate states. A query without "
+                "a usable response does not establish that the resource is absent.",
+            )
+            if recorded_run and groups
+            else "",
+        ),
         (
             label("Recursos agrupados por respuesta", "Resources grouped by answer"),
             _table(
@@ -1477,9 +1574,12 @@ def _file_stamp(info: os.stat_result) -> tuple[int, ...]:
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def write_managed(path: Path, content: str, *, create_only: bool = False) -> None:
+def write_managed(
+    path: Path, content: str, *, create_only: bool = False, run_group: str | None = None
+) -> None:
     """Atomically publish a private note, retaining text outside its managed block."""
-    block = f"{BEGIN}\n{content.rstrip()}\n{END}"
+    owner = f"<!-- zeroscope:run-group {run_group} -->\n" if run_group else ""
+    block = f"{BEGIN}\n{owner}{content.rstrip()}\n{END}"
     staging = path.parent / f".zeroscope-{uuid.uuid4().hex}.tmp"
     try:
         reject_symlinks(path)
@@ -1499,6 +1599,10 @@ def write_managed(path: Path, content: str, *, create_only: bool = False) -> Non
                     return
                 raise FileExistsError(path)
             start, end = _managed_bounds(existing, path)
+            if owner and not existing.startswith(f"{BEGIN}\n{owner}", start):
+                raise ImportDataError(
+                    f"Report path already belongs to a different document: {path}"
+                )
             text = existing[:start] + block + existing[end:]
             if text == existing:
                 return
@@ -1552,15 +1656,16 @@ def _open_vault(vault: Path) -> Path:
     return vault
 
 
-def export_obsidian_run(root: Path, vault: Path, run: RecordedRun, language: str) -> Path:
+def export_obsidian_run(root: Path, vault: Path, run: RecordedRun, content: str) -> Path:
     """Add a self-contained run note without updating the accumulated workspace notes."""
     vault = _open_vault(vault)
     workspaces = vault / "ZeroScope" / "Workspaces"
-    text = report(root, language=language, obsidian=True, recorded_run=run)
     with exclusive(workspaces):
         known = read_view(root).known_targets or {run.target}
         base = claim(workspaces, workspace_identity(root), primary_target(known))
-        return write_snapshot(base / "Runs" / f"{run.identifier}.md", text)
+        destination = base / "Runs" / run.filename
+        write_managed(destination, content, run_group=run.group)
+        return destination
 
 
 def export_obsidian(

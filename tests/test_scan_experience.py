@@ -60,7 +60,7 @@ def test_default_output_groups_follow_ups(root, monkeypatch):
         assert title in result.output
     assert "Execution summary" not in result.output
     identifier = run_summary(root)["event_id"]
-    report_path = root / "reports" / f"run-{identifier}.md"
+    report_path = root / "reports" / f"run-{TARGET}-(1).md"
     assert str(report_path) in result.output
     assert identifier in report_path.read_text(encoding="utf-8")
 
@@ -182,7 +182,7 @@ def test_an_interrupted_run_lists_the_steps_it_never_started(root, monkeypatch):
         line.startswith("ZEROSCOPE") and "interrupted" in line
         for line in result.output.splitlines()
     )
-    report_path = root / "reports" / f"run-{summary['event_id']}.md"
+    report_path = root / "reports" / f"run-{TARGET}-(1).md"
     assert str(report_path) in result.output
     assert "interrumpid" in report_path.read_text(encoding="utf-8")
 
@@ -228,7 +228,7 @@ def test_a_run_without_any_import_still_shows_its_steps(root, monkeypatch):
     result = invoke(["scan", TARGET, "--ports-only", "-w", str(root)])
     assert result.exit_code == 1, (result.output, result.exception)
     assert "Nmap failed" in result.output and "Traceback" not in result.output
-    report_path = root / "reports" / f"run-{run_summary(root)['event_id']}.md"
+    report_path = root / "reports" / f"run-{TARGET}-(1).md"
     assert str(report_path) in result.output
     assert "carece de importaciones vinculadas" in report_path.read_text(encoding="utf-8")
 

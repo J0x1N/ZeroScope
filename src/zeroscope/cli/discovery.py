@@ -329,6 +329,7 @@ def _checkpoint(session: Session, found: Discovery, target: str) -> None:
             "command": "zeroscope",
             "tool": "ZeroScope",
             "operation": CHECKPOINT,
+            "report_group": session.report_group,
             "target": target,
             "workspace": str(session.root),
             "discovery": found.summary(),

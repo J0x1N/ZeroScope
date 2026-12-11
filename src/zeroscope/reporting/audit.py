@@ -7,7 +7,8 @@ import sys
 import threading
 import time
 import uuid
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from importlib.metadata import distribution, version
 from pathlib import Path
@@ -18,6 +19,18 @@ from zeroscope.core import filelock
 from zeroscope.core.privacy import open_private, private_directory, reject_symlinks
 from zeroscope.storage.database import list_rows
 from zeroscope.ui.terminal import ColorMode, command_color, plain_terminal_text
+
+_REPORT_ATTEMPT: ContextVar[str | None] = ContextVar("report_attempt", default=None)
+
+
+@contextmanager
+def report_attempt(identifier: str):
+    """Associate recorded tool evidence with the current report attempt."""
+    token = _REPORT_ATTEMPT.set(identifier)
+    try:
+        yield
+    finally:
+        _REPORT_ATTEMPT.reset(token)
 
 
 def digest(data: bytes) -> str:
@@ -78,6 +91,8 @@ def record_event(root: Path, event: dict, snapshot: dict[str, bytes] | None = No
             elif digest(path.read_bytes()) != digest(data):
                 raise OSError("Stored audit source snapshot failed verification")
         event["source_fingerprint"] = identity
+    if identifier := _REPORT_ATTEMPT.get():
+        event = {**event, "report_attempt": identifier}
     line = json.dumps(event, ensure_ascii=False, sort_keys=True) + "\n"
     _append(directory / "events.jsonl", line.encode("utf-8", errors="backslashreplace"))
 

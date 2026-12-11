@@ -83,6 +83,11 @@ local de esa ejecución. La exportación utiliza las referencias ya guardadas. S
 un vault de Obsidian, se genera allí otra copia local. Ambos archivos están sujetos a las
 mismas consideraciones de privacidad y retención que la exportación manual.
 
+El informe numerado por IP conserva los UUID de los intentos guardados. La metodología
+describe los parámetros y resultados registrados. Una ruta sin prueba registrada queda
+como no probada. Esta presentación mantiene los límites de adquisición y las restricciones
+conservadoras descritas en esta página.
+
 **`--tee FILE`.** The file must not exist: it is created owner-only with the workspace's
 private-file mechanism, never overwritten or appended to, and refused when it or a parent folder
 is a symbolic link or not a regular file. It holds the console text without color codes. For

@@ -129,19 +129,19 @@ def _write_marker(folder: Path, identity: str, label: str, previous: str | None)
 
 
 @contextmanager
-def exclusive(workspaces: Path) -> Iterator[None]:
-    """Serialize exports into one vault; the operating system releases the lock on exit."""
+def exclusive(workspaces: Path, *, area: str = "vault") -> Iterator[None]:
+    """Serialize exports into one destination directory."""
     try:
         private_directory(workspaces)
         stream = open_private(workspaces / LOCK, append=True)
     except OSError as exc:
-        raise ImportDataError(f"Cannot prepare the vault folder: {exc}") from exc
+        raise ImportDataError(f"Cannot prepare the {area} folder: {exc}") from exc
     with stream:
         try:
             filelock.acquire(stream, wait=True)
         except OSError as exc:
             raise ImportDataError(
-                "Another ZeroScope export is using this vault; wait for it to finish."
+                f"Another ZeroScope export is using this {area}; wait for it to finish."
             ) from exc
         try:
             yield

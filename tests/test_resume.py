@@ -39,12 +39,15 @@ def test_blocks_of_a_killed_run_are_not_examined_again(root, monkeypatch, answer
     with pytest.raises(Killed):
         invoke("scan", TARGET, "-w", str(root))
     assert not [e for e in read_events(root) if e.get("operation") == "run-summary"]
+    first = next(e for e in read_events(root) if e.get("operation") == "scan-checkpoint")
     calls = lab(monkeypatch, scanner(OPEN, SERVICES))
     result = invoke("scan", TARGET, "--resume", "-w", str(root))
     assert result.exit_code == 0, (result.output, result.exception)
     assert nmap_runs(calls) == BLOCKS[2:]
     coverage = summary_event(root)["discovery"]
     assert coverage["examined"] == 65535 and len(coverage["imports"]) == len(BLOCKS)
+    path = root / "reports" / f"run-{TARGET}-(1).md"
+    assert first["report_attempt"] in path.read_text(encoding="utf-8")
 
 
 def test_other_settings_and_another_nmap_are_said_aloud(root, monkeypatch, answering):  # noqa: F811
@@ -66,3 +69,12 @@ def test_other_settings_and_another_nmap_are_said_aloud(root, monkeypatch, answe
     lab(monkeypatch, newer)
     updated = invoke("scan", TARGET, "--resume", "-w", str(root))
     assert "examined with Nmap version 7.99, the rest with Nmap version 7.991" in flat(updated)
+    (path,) = (root / "reports").glob("*.md")
+    assert path.name == f"run-{TARGET}-(1).md"
+    summaries = [e for e in read_events(root) if e.get("operation") == "run-summary"]
+    text = path.read_text(encoding="utf-8")
+    assert len({e["report_group"] for e in summaries}) == 1
+    assert all(e["event_id"] in text for e in summaries)
+    again = invoke("report", "prepare", "--run", summaries[0]["event_id"], "-w", str(root))
+    assert again.exit_code == 0 and str(path) in again.output
+    assert path.read_text(encoding="utf-8") == text

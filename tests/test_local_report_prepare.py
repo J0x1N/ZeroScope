@@ -3,6 +3,7 @@
 import os
 import re
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 import overview_data as synthetic
 import pytest
@@ -15,18 +16,19 @@ from zeroscope.cli.session import Record, Session
 from zeroscope.core.observations import ImportDataError
 from zeroscope.core.workspace import init_workspace
 from zeroscope.reporting.audit import digest, read_events, record_event
-from zeroscope.reporting.reports import write_managed
+from zeroscope.reporting.reports import report, write_managed
+from zeroscope.reporting.runs import select_run
 from zeroscope.storage.database import DATABASE, original_evidence
 
 
-def save_run(root, *, outcome="completed", discovery=None, steps=()):
+def save_run(root, *, outcome="completed", discovery=None, steps=(), target=synthetic.TARGET):
     identifier = uuid.uuid4().hex
     record_event(
         root,
         {
             "event_id": identifier,
             "operation": "run-summary",
-            "target": synthetic.TARGET,
+            "target": target,
             "outcome": outcome,
             "discovery": discovery,
             "profile": "tcp-full",
@@ -65,7 +67,7 @@ def test_scope_uses_only_recorded_links_and_never_uses_workspace_history(tmp_pat
     before = (root / DATABASE).read_bytes()
     result = prepare(root, "--run", "latest", "--vault", str(vault))
     assert result.exit_code == 0, (result.output, result.exception)
-    path = root / "reports" / f"run-{current}.md"
+    path = root / "reports" / f"run-{synthetic.TARGET}-(2).md"
     text = path.read_text(encoding="utf-8")
     assert current in text and older not in text and "3 failed requests" in text
     assert "Not applicable" in text and "References without a verifiable import" in text
@@ -76,12 +78,12 @@ def test_scope_uses_only_recorded_links_and_never_uses_workspace_history(tmp_pat
         "sha256": digest(path.read_bytes()),
     }
     assert (root / DATABASE).read_bytes() == before
-    (note,) = vault.rglob(f"{current}.md")
+    (note,) = vault.rglob(path.name)
     assert str(path) in result.output and str(note) in result.output
     assert "> [!info]" in note.read_text(encoding="utf-8")
     assert not list(vault.rglob("Overview.md"))
     assert prepare(root, "--run", older).exit_code == 0
-    prior = root / "reports" / f"run-{older}.md"
+    prior = root / "reports" / f"run-{synthetic.TARGET}-(1).md"
     assert re.findall(r'id="evidence-(\d+)"', prior.read_text(encoding="utf-8")) == ["1"]
 
 
@@ -94,7 +96,7 @@ def test_interrupted_run_without_imports_still_has_report(tmp_path):
     )
     result = prepare(root, "--run", identifier)
     assert result.exit_code == 0, (result.output, result.exception)
-    text = (root / "reports" / f"run-{identifier}.md").read_text(encoding="utf-8")
+    text = (root / "reports" / f"run-{synthetic.TARGET}-(1).md").read_text(encoding="utf-8")
     assert "interrupted" in text.lower() and "no available linked imports" in text
     assert "interrupted" in result.output
 
@@ -162,8 +164,8 @@ def test_automatic_reports_preserve_history_and_reuse_manual_export(tmp_path, mo
     session.records.append(Record("Greeting", "completed", "import #2"))
     enumeration._finish(session, outcome="completed", overview=True)
     latest = read_events(root)[-1]["event_id"]
-    path = root / "reports" / f"run-{latest}.md"
-    (note,) = vault.rglob(f"{latest}.md")
+    path = root / "reports" / f"run-{synthetic.TARGET}-(2).md"
+    (note,) = vault.rglob(path.name)
     output = capsys.readouterr()
     assert str(path) in output.out and str(note) in output.out
     assert older.read_bytes() == original
@@ -179,7 +181,7 @@ def test_automatic_vault_failure_keeps_markdown_and_reports_error(tmp_path, monk
     monkeypatch.setenv("ZEROSCOPE_OBSIDIAN_VAULT", str(tmp_path / "missing"))
     enumeration._finish(Session(root, synthetic.TARGET), outcome="completed", overview=True)
     latest = read_events(root)[-1]
-    path = root / "reports" / f"run-{latest['event_id']}.md"
+    path = root / "reports" / f"run-{synthetic.TARGET}-(1).md"
     output = capsys.readouterr()
     assert latest["outcome"] == "completed" and path.is_file()
     assert str(path) in output.out and "Obsidian export failed" in output.err
@@ -194,10 +196,10 @@ def test_automatic_report_failure_preserves_interruption_and_evidence(
     def interrupt():
         raise KeyboardInterrupt
 
-    def fail(_path, _text):
+    def fail(_path, _text, **_kwargs):
         raise OSError("simulated report write failure")
 
-    monkeypatch.setattr(report_output, "write_snapshot", fail)
+    monkeypatch.setattr(report_output, "write_managed", fail)
     session = Session(root, synthetic.TARGET)
     session.records.append(Record("Greeting", "completed", "import #2"))
     with pytest.raises(typer.Exit) as exc:
@@ -208,3 +210,118 @@ def test_automatic_report_failure_preserves_interruption_and_evidence(
     assert (
         "Automatic report export failed: simulated report write failure" in capsys.readouterr().err
     )
+
+
+def test_numbering_and_publication_are_independent_per_ip_and_handle_concurrency(tmp_path):
+    root = init_workspace(tmp_path / "work")
+
+    def publish(target):
+        run = select_run(root, save_run(root, target=target))
+        report_output.publish_report(root, recorded=run)
+        return run
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        runs = list(pool.map(publish, [synthetic.TARGET, "2001:0db8::1", synthetic.TARGET]))
+    assert {run.filename for run in runs} == {
+        f"run-{synthetic.TARGET}-(1).md",
+        f"run-{synthetic.TARGET}-(2).md",
+        "run-2001-db8--1-(1).md",
+    }
+    for run in runs:
+        assert run.identifier in (root / "reports" / run.filename).read_text(encoding="utf-8")
+    (first,) = [run for run in runs if run.target == synthetic.TARGET and run.number == 1]
+    same = prepare(root, "--run", first.identifier, "-l", "es")
+    assert same.exit_code == 0 and len(list((root / "reports").glob("*.md"))) == 3
+
+
+def test_conflicting_managed_report_is_preserved(tmp_path):
+    root = init_workspace(tmp_path / "work")
+    run = select_run(root, save_run(root))
+    path = root / "reports" / run.filename
+    write_managed(path, "Report for a different run", run_group=uuid.uuid4().hex)
+    before = path.read_bytes()
+    result = prepare(root, "--run", run.identifier)
+    assert result.exit_code == 1 and "belongs to a different document" in result.output
+    assert path.read_bytes() == before
+
+
+def test_methodology_and_path_states_use_recorded_evidence(tmp_path):
+    root = synthetic.populate(tmp_path / "work", runs=False)
+    origin = f"http://{synthetic.TARGET}:80"
+    evidence = synthetic.web(
+        root,
+        origin + "/",
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n"
+        b'<a href="/search.php">search</a><script src="/local.js"></script>',
+    )
+    identifier = save_run(
+        root,
+        discovery={
+            "imports": [1],
+            "examined": 16,
+            "requested": 16,
+            "examined_ports": "1-16",
+            "tool_version": "Nmap 7.99",
+        },
+        steps=[
+            {"step": "curl", "status": "completed", "detail": f"import #{evidence}"},
+            {"step": "gobuster", "status": "partial", "detail": "3 failed requests"},
+        ],
+    )
+    record_event(
+        root,
+        {
+            "event_id": uuid.uuid4().hex,
+            "report_attempt": identifier,
+            "target": synthetic.TARGET,
+            "tool": "gobuster",
+            "operation": "directories",
+            "url": origin,
+            "status": "completed",
+            "return_code": 0,
+            "version": "Gobuster 3.8.2",
+            "wordlist": {"path": "/synthetic/common.txt", "sha256": "a" * 64},
+            "entries": 4613,
+            "arguments": [
+                "dir",
+                "--method",
+                "HEAD",
+                "--threads",
+                "5",
+                "--delay",
+                "10ms",
+                "--timeout",
+                "10s",
+            ],
+        },
+    )
+    record_event(
+        root,
+        {
+            "event_id": uuid.uuid4().hex,
+            "report_attempt": identifier,
+            "target": synthetic.TARGET,
+            "tool": "curl",
+            "operation": "resource",
+            "url": origin + "/unanswered?token=hidden",
+            "status": "timeout",
+            "arguments": ["--head", "--", origin + "/unanswered?token=hidden"],
+        },
+    )
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    result = prepare(root, "--run", identifier, "--vault", str(vault))
+    assert result.exit_code == 0, (result.output, result.exception)
+    path = root / "reports" / f"run-{synthetic.TARGET}-(1).md"
+    text = path.read_text(encoding="utf-8")
+    assert "Recorded methodology" in text and "Nmap 7" in text and "Gobuster 3" in text
+    assert "4613" in text and "| Extensions | None specified |" in text
+    assert "| Requests sent | Not recorded |" in text and "3 failed requests" in text
+    assert "Recorded query with no usable response stored" in text and "/unanswered" in text
+    assert "remains untested" in text and "Referenced, not requested" in text
+    assert r"/search\.php" in text and r"/local\.js" in text and "Left alone on purpose" in text
+    assert "hidden" not in text and "> [!info] Recorded configuration" in text
+    (note,) = vault.rglob(path.name)
+    assert note.read_bytes() == path.read_bytes()
+    plain = report(root, language="en", recorded_run=select_run(root, identifier))
+    assert "[!info]" not in plain and "Recorded methodology" in plain
