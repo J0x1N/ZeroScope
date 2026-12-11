@@ -1,10 +1,12 @@
 """Process plumbing shared by every external tool: binary vetting, environment, bounded capture."""
 
+import errno
 import hashlib
 import os
 import shutil
 import stat
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -51,6 +53,8 @@ def vet(binary: str | None, tool: str) -> str:
     """
     if not binary:
         raise DependencyError(f"{tool} is not available on PATH.")
+    if os.name == "posix" and os.geteuid() == 0:
+        raise ExecutionError("External tools cannot be started by ZeroScope as root.")
     if not os.path.isabs(binary):
         raise ExecutionError(
             f"{tool} resolved to a relative path ({binary}); remove relative entries from PATH."
@@ -63,6 +67,17 @@ def vet(binary: str | None, tool: str) -> str:
         return binary  # Not inspectable here; the audit records that it could not be hashed.
     if os.name != "nt" and mode & stat.S_IWOTH:
         raise ExecutionError(f"{tool} at {binary} is writable by every user; refusing to run it.")
+    if os.name == "posix" and mode & (stat.S_ISUID | stat.S_ISGID):
+        raise ExecutionError(f"{tool} has setuid or setgid permissions; refusing to run it.")
+    if sys.platform.startswith("linux"):
+        try:
+            capability = os.getxattr(binary, "security.capability")
+        except OSError as exc:
+            if exc.errno not in (errno.ENODATA, errno.ENOTSUP, errno.EOPNOTSUPP):
+                raise ExecutionError(f"Cannot inspect {tool} file capabilities: {exc}") from exc
+        else:
+            if capability:
+                raise ExecutionError(f"{tool} has file capabilities; refusing to run it.")
     return binary
 
 

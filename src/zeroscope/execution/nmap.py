@@ -328,6 +328,8 @@ def run_operation(
     ``elevation`` applies to the UDP scans only: it may run that one process through sudo.
     ``after_start`` is called once the process exists (the sudo credentials are managed by it).
     """
+    if operation in ELEVATED or elevation is not None:
+        raise ExecutionError("Privileged Nmap execution is disabled pending security validation.")
     if elevation is not None and operation not in ELEVATED:
         raise ExecutionError("Only the Nmap UDP scans are run with raw-socket privileges.")
     if elevation is not None and not elevation.usable:

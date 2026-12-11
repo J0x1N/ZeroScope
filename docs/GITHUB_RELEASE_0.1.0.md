@@ -1,5 +1,9 @@
 # Publicación manual de ZeroScope 0.1.0 en GitHub
 
+> **Bloqueada:** la copia actual aún contiene mecanismos activos y privilegiados que deben
+> excluirse de la distribución. Véase [bloqueos de release](RELEASE_BLOCKERS_0.1.0.md). No
+> publiques esta revisión ni adjuntes los paquetes históricos de `dist/`.
+
 Esta guía es una preparación. En esta revisión no se ha hecho commit, push, etiqueta ni
 publicación. Se ha consultado la [guía de GitHub para gestionar releases](https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository#creating-a-release).
 

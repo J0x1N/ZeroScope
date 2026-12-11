@@ -59,18 +59,15 @@ from zeroscope.ui.terminal import console, error_console, safe
 from zeroscope.ui.views import show_dashboard
 
 INTERRUPTED_EXIT = 130
-# ``scan`` includes the UDP stage unless --no-udp or the quick tcp-basic profile; a switch rather
-# than a constant so that tests of other behaviour do not each need Nmap's raw-socket privileges.
-UDP_BY_DEFAULT = True
+# Privileged UDP execution is disabled pending security validation.
+UDP_BY_DEFAULT = False
 MAX_SILENT_STEPS = 3  # follow-ups without any answer before the target itself is checked
 DISABLED = (
     "Disabled by design: NSE script scans (-sC, --script), exploitation, password attacks, "
     "vulnerability scanning, SNMP queries (community strings), SMB share and user listing, "
     "FTP/SMB login attempts, DNS zone transfers, NFS export listing, NTLM or CredSSP exchanges. "
     "Version detection (-sV) runs by default on open ports with a reviewed probe set and no NSE "
-    "script. Nmap UDP scanning (-sU on the 1,000 most common UDP ports, reviewed payloads) runs "
-    "in scan by default and in the udp command; -sV then identifies only the UDP ports that "
-    "answered or stayed silent, with the reviewed probes. --no-udp leaves it out."
+    "script. Nmap UDP scanning and sudo authorization are disabled pending security validation."
 )
 
 TargetArgument = Annotated[str, typer.Argument(help="One explicitly authorized IP address.")]
@@ -954,11 +951,7 @@ def scan(
         bool | None,
         typer.Option(
             "--udp/--no-udp",
-            help=(
-                "Nmap -sU on the 1,000 most common UDP ports, then -sV on the ports that "
-                "answered (default: yes, except tcp-basic). Raw sockets: root, file "
-                "capabilities or sudo; without them UDP is skipped and TCP goes on."
-            ),
+            help="UDP scanning is disabled; when requested it is skipped and TCP goes on.",
         ),
     ] = None,
     udp_ports: UdpPorts = None,
@@ -1045,7 +1038,7 @@ def scan(
                     "--ports-only cannot be combined with " + ", ".join(incompatible) + "."
                 )
         use_udp = udp if udp is not None else UDP_BY_DEFAULT and profile != "tcp-basic"
-        udp_off = "--no-udp" if udp is False else "tcp-basic skips it; add --udp"
+        udp_off = "--no-udp" if udp is False else "UDP scanning is disabled"
         for name, given in (("--no-sudo", no_sudo), ("--udp-ports", udp_ports is not None)):
             if given and not use_udp:
                 raise nmap_execution.ExecutionError(
@@ -1624,7 +1617,7 @@ def udp_command(
     load: Load = "normal",
     no_sudo: NoSudo = False,
 ) -> None:
-    """Scan the UDP ports with nmap -sU (reviewed payloads), then identify the ports that answer."""
+    """UDP scanning is disabled pending security validation."""
     elevation = None
     try:
         budget = budgets.resolve(load)
@@ -1778,11 +1771,7 @@ def doctor(workspace: SelectedWorkspace = None) -> None:
             except ERRORS as exc:
                 warn(str(exc))
     say(f"TLS, greeting and SMB negotiation: Python ssl/socket; {ssl.OPENSSL_VERSION}")
-    say(
-        f"Nmap UDP scan (scan, udp): {nmap_execution.UDP_TOP_PORTS} most common ports with "
-        "reviewed payloads, then -sV on the ports that answered; raw sockets: "
-        + nmap_execution.privilege_note(binary)
-    )
+    say("Nmap UDP scan and sudo authorization: disabled pending security validation.")
     say(
         "Other UDP: scan sends one NetBIOS node status request (UDP 137) when 139 or 445 is "
         "open; --skip netbios omits it. No SNMP or NFS query is ever sent."

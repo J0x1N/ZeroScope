@@ -19,6 +19,14 @@ from zeroscope.storage.database import DATABASE
 from zeroscope.ui import live
 from zeroscope.ui import overview as view
 
+
+@pytest.fixture(autouse=True)
+def terminal_environment(monkeypatch):
+    """These rendering tests explicitly request a color-capable terminal."""
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.setenv("TERM", "xterm-256color")
+
+
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 SECTIONS = (
     "EXECUTIVE SUMMARY",

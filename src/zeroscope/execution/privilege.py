@@ -196,10 +196,8 @@ class Elevation:
         return found
 
     def allowed(self, binary: str) -> bool:
-        """sudo would run this Nmap now without asking for a password. Local check only."""
-        if self.mode != SUDO:
-            return True
-        return _quiet([self.sudo, "-n", "-l", "--", binary]) == 0
+        """Privileged authorization is unavailable."""
+        return False
 
     def authorize(
         self,
@@ -208,78 +206,25 @@ class Elevation:
         can_ask: bool,
         before_prompt: Callable[[], None] | None = None,
     ) -> None:
-        """Before any traffic: sudo must run Nmap without asking. Ask once, if allowed to."""
-        if self.mode != SUDO:
-            return
-        if self.allowed(binary):
-            self.authorized = True
-            return
-        if not can_ask:
-            raise PrivilegeError(
-                "sudo needs a password to run Nmap and there is no terminal to ask it on. Run "
-                "`sudo -v` in this terminal first, run Nmap with file capabilities, or leave "
-                "the UDP scan out (--no-udp)."
-            )
-        if before_prompt is not None:
-            before_prompt()
-        try:
-            process = subprocess.Popen(
-                [self.sudo, "-v", "-p", PROMPT], shell=False, env=runtime.clean_environment()
-            )
-        except OSError as exc:
-            raise PrivilegeError(f"Cannot start sudo: {exc}") from exc
-        try:
-            process.communicate(timeout=PROMPT_TIMEOUT)
-        except subprocess.TimeoutExpired as exc:
-            process.kill()
-            process.communicate()
-            raise PrivilegeError("sudo waited too long for the password.") from exc
-        except KeyboardInterrupt:
-            process.kill()
-            process.communicate()
-            raise
-        if process.returncode != 0:
-            raise PrivilegeError("sudo did not accept the credentials.")
-        self.prompted = self.authorized = True
-        if not self.allowed(binary):
-            self.release()
-            raise PrivilegeError(
-                f"sudo accepted the password but will not run {binary} without asking again "
-                "(sudoers may not allow Nmap, or timestamp_timeout is 0)."
-            )
+        """Refuse sudo authorization and renewal."""
+        raise PrivilegeError("Privileged execution and sudo renewal are disabled.")
 
     def hold(self) -> None:
-        """Keep the sudo timestamp alive while the first elevated process runs.
-
-        Called when that process has started and a second one will follow; ``release`` ends it.
-        """
-        if self.mode != SUDO or self._thread is not None:
-            return
-        self._stop.clear()
-        command = [self.sudo, "-n", "-v"]
-
-        def renew() -> None:
-            while not self._stop.wait(RENEWAL_INTERVAL):
-                if _quiet(command) != 0:
-                    return
-                self.renewed = True
-
-        self._thread = threading.Thread(target=renew, name="sudo-renewal", daemon=True)
-        self._thread.start()
+        """Refuse sudo authorization and renewal."""
+        raise PrivilegeError("Privileged execution and sudo renewal are disabled.")
 
     def release(self) -> None:
-        """The last elevated process has started: stop renewing and drop the credentials."""
+        """Clear local state without starting sudo."""
         self._stop.set()
-        if self._thread is not None:
-            self._thread.join(CHECK_TIMEOUT + 1)
-            self._thread = None
-        if self.authorized and self.sudo:
-            self.authorized = False
-            if self.prompted or self.renewed:
-                _quiet([self.sudo, "-k"])
+        self.authorized = False
 
 
 def resolve(binary: str | None, *, allow_sudo: bool = True) -> Elevation:
+    """Refuse privileged execution while retaining the experimental implementation below."""
+    return Elevation(NONE, note="privileged execution is disabled pending security validation")
+
+
+def _experimental_resolve(binary: str | None, *, allow_sudo: bool = True) -> Elevation:
     """How the Nmap UDP processes will get raw sockets. Nothing is executed."""
     if os.name == "nt":
         npcap = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "Npcap"

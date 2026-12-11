@@ -626,11 +626,7 @@ def udp(
     try:
         try:
             if not elevation.usable:
-                raise privilege.PrivilegeError(
-                    f"No raw-socket privileges are available ({elevation.note}). Run as root, "
-                    "give Nmap file capabilities (setcap cap_net_raw+eip), allow sudo for it, or "
-                    "leave the UDP scan out (--no-udp)."
-                )
+                raise privilege.PrivilegeError(f"UDP scan unavailable: {elevation.note}.")
             session.version(
                 "nmap",
                 lambda: nmap_execution.detected_version(

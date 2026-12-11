@@ -1287,7 +1287,7 @@ def build_from_view(view: ViewData, chosen: str, events: list[dict]) -> Overview
             CoverageRow(
                 "UDP ports",
                 "not run",
-                "left out (--no-udp, or tcp-basic); scan runs it by default, or run udp",
+                "Nmap UDP scanning is disabled pending security validation",
             )
         )
     if run.profile == "tcp-basic":

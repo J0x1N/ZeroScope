@@ -109,6 +109,5 @@ def test_doctor_reports_the_actual_blocks(monkeypatch, tmp_path):
     result = CliRunner().invoke(app, ["doctor"])
     assert result.exit_code == 0, result.output
     output = " ".join(result.output.split())
-    assert "Nmap UDP scan (scan, udp): 1000 most common ports with reviewed payloads" in output
-    assert "then -sV on the ports that answered; raw sockets:" in output
+    assert "Nmap UDP scan and sudo authorization: disabled pending security validation" in output
     assert "NFS export listing" in output and "No SNMP or NFS query is ever sent" in output

@@ -1,5 +1,10 @@
 # ZeroScope 0.1.0 — Laboratory Release
 
+> Draft only: the present checkout is not ready to publish. The requested exclusion of active
+> and privileged mechanisms has not been completed. See [release blockers](RELEASE_BLOCKERS_0.1.0.md).
+> Nmap UDP execution and sudo authorization/renewal have since been disabled; the older description
+> of these operations below is historical and does not describe the current behavior.
+
 ZeroScope 0.1.0 is prepared for **authorized laboratories and development**. It organizes local
 evidence, reports and audit records alongside its existing bounded lab operations. This is the
 first planned release; these notes do not mean it has been published.

@@ -64,7 +64,6 @@ def forbid_network(monkeypatch):
 @pytest.fixture(autouse=True)
 def isolate_from_this_machine(monkeypatch, tmp_path_factory):
     """No test depends on files installed here, writes outside tmp or waits for a pause."""
-    from zeroscope.cli import enumeration
     from zeroscope.execution import health, lock, nmapdata
 
     install = tmp_path_factory.mktemp("nmap")
@@ -93,7 +92,6 @@ def isolate_from_this_machine(monkeypatch, tmp_path_factory):
     monkeypatch.setattr(health, "COOLDOWN", 0)
     # Neither this machine's ~/.nmap nor its sudo and capabilities take part in any test.
     monkeypatch.setattr(nmapdata, "_user_data_dir", lambda: None)
-    monkeypatch.setattr(enumeration, "UDP_BY_DEFAULT", False)
 
 
 @pytest.fixture(autouse=True)
