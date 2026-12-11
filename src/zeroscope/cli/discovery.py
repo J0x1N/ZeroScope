@@ -16,7 +16,7 @@ from rich.text import Text
 
 from zeroscope.cli.session import ERRORS, Record, Session, say, warn
 from zeroscope.core.observations import Observations
-from zeroscope.execution import health, selection, sensitive
+from zeroscope.execution import health, privilege, runtime, selection, sensitive
 from zeroscope.execution import nmap as nmap_execution
 from zeroscope.execution import ports as port_ranges
 from zeroscope.overview import nmapinfo
@@ -531,7 +531,47 @@ def identify(
             live.note(console, f"  tcp/{port}  not identified")
 
 
-UDP_LABEL = "nmap udp-common"
+UDP_LABEL = f"nmap {nmap_execution.UDP}"
+UDP_DETECTION_LABEL = f"nmap {nmap_execution.UDP_DETECTION}"
+UDP_STATES = ("open", "open|filtered", "filtered", "closed")
+# Where a UDP service worth identifying is most often found, tried first when more ports answer
+# (or stay silent) than the identification run may probe.
+UDP_PRIORITY = (53, 69, 88, 111, 123, 137, 161, 389, 500, 1434, 1900, 2049, 4500, 5060, 5353)
+SUDO_NOTICE = (
+    "Nmap -sU needs raw sockets: sudo will ask for your password once, before anything is sent. "
+    "sudo reads it, not ZeroScope; only the Nmap UDP processes run with it, and sudo forgets it "
+    "when the last of them has started."
+)
+
+
+def udp_candidates(found: dict[int, str]) -> tuple[list[int], list[int]]:
+    """(ports to identify, ports left alone) from the UDP ports that answered or stayed silent.
+
+    ``found`` maps each such port to its state. Ports ZeroScope leaves alone on principle
+    (``sensitive.PORTS``) are never probed. When more remain than one run may probe, confirmed
+    open ports come first, then the usual UDP services, then the lowest numbers.
+    """
+    leave = sorted(set(found) & nmap_execution.UNPROBED_PORTS)
+    wanted = sorted(
+        set(found) - nmap_execution.UNPROBED_PORTS,
+        key=lambda number: (
+            found[number] != "open",
+            number not in UDP_PRIORITY,
+            number,
+        ),
+    )
+    asked = sorted(wanted[: nmap_execution.MAX_UDP_PROBED_PORTS])
+    return asked, sorted([*leave, *wanted[nmap_execution.MAX_UDP_PROBED_PORTS :]])
+
+
+def _states(xml: bytes) -> dict[int, str]:
+    """State of each UDP port that the XML lists."""
+    return {
+        port.number: port.state
+        for host in nmap.parse(xml).hosts
+        for port in host.ports
+        if port.protocol == "udp"
+    }
 
 
 def udp(
@@ -539,6 +579,308 @@ def udp(
     target: str,
     limits: nmap_execution.Limits,
     authorize: Callable[[list[str]], None],
+    *,
+    ports: port_ranges.Ranges | None = None,
+    detect: bool = True,
 ) -> dict:
-    """Refuse UDP discovery while the effective payloads are not verified."""
-    raise nmap_execution.ExecutionError(nmap_execution.UDP_DISABLED)
+    """The UDP stage: Nmap's 1,000 common UDP ports, then the ports that answered, identified.
+
+    Raw sockets come from ``session.elevation`` and only the Nmap processes of this stage get
+    them. Everything that can refuse the stage (the Nmap build, its data files, the privileges) is
+    settled before anything is sent; sudo is asked first, once, and forgets the password when the
+    last Nmap has started. Each phase is imported as soon as it ends, so a failure of the second
+    never discards the first, and none ever discards the TCP results. The returned coverage keeps
+    the four port states apart: silence is ``open|filtered``, never closed or open.
+    """
+    if session.elevation is None:
+        session.elevation = privilege.resolve(nmap_execution.executable())
+    elevation = session.elevation
+    scope = (
+        f"Nmap's {nmap_execution.UDP_TOP_PORTS} most common UDP ports"
+        if ports is None
+        else f"UDP ports {port_ranges.spell(ports, 8)}"
+    )
+    coverage: dict = {
+        "ports": "top-ports " + str(nmap_execution.UDP_TOP_PORTS)
+        if ports is None
+        else port_ranges.spell(ports),
+        "status": "not run",
+        "import": None,
+        "states": {},
+        "open": [],
+        "open_filtered": [],
+        "privileges": elevation.mode,
+        "detection": {"status": "not run", "ports": "", "not_queried": "", "import": None},
+    }
+    selected = nmap_execution.plan(
+        target, nmap_execution.UDP, ports=ports, limits=limits, elevation=elevation
+    )
+    started = time.monotonic()
+
+    def record(status: str, detail: str, label: str = UDP_LABEL, since: float | None = None):
+        seconds = time.monotonic() - (started if since is None else since)
+        session.records.append(Record(label, status, detail, seconds))
+        live.step(console, status, label, detail, seconds)
+        return round(seconds, 1)
+
+    try:
+        try:
+            if not elevation.usable:
+                raise privilege.PrivilegeError(
+                    f"No raw-socket privileges are available ({elevation.note}). Run as root, "
+                    "give Nmap file capabilities (setcap cap_net_raw+eip), allow sudo for it, or "
+                    "leave the UDP scan out (--no-udp)."
+                )
+            session.version(
+                "nmap",
+                lambda: nmap_execution.detected_version(
+                    nmap_execution.run_operation(session.root, "version")
+                ),
+            )
+            binary = runtime.vet(nmap_execution.executable(), "nmap")
+            # The build, its data files and its search path are checked before a password is.
+            nmap_execution.preflight(session.root, nmap_execution.UDP, elevation)
+            elevation.authorize(
+                binary, can_ask=privilege.interactive(), before_prompt=lambda: say(SUDO_NOTICE)
+            )
+            first = _udp_phase(
+                session,
+                coverage,
+                selected,
+                target,
+                limits,
+                authorize,
+                ports=ports,
+                label=UDP_LABEL,
+                what=f"Scanning {scope} (nmap -sU, reviewed payloads only; no version detection)",
+                # A second elevated process follows: keep the credentials until it has started.
+                after_start=elevation.hold if detect else elevation.release,
+            )
+            if first is None:
+                return coverage
+            result, import_id = first
+            coverage["import"] = import_id
+            session.imports.append(import_id)
+            found = _states(result.stdout)
+            coverage["states"] = {
+                state: count
+                for state in UDP_STATES
+                if (count := sum(value == state for value in found.values()))
+            }
+            coverage["open"] = sorted(n for n, state in found.items() if state == "open")
+            coverage["open_filtered"] = sorted(
+                n for n, state in found.items() if state == "open|filtered"
+            )
+            counted = ", ".join(f"{count} {state}" for state, count in coverage["states"].items())
+            if nmap_execution.gave_up(result):
+                counted += "; Nmap gave up retransmitting, some states may be misreported"
+            coverage["seconds"] = record(
+                "completed", f"{counted or 'no port listed'}; import #{import_id}"
+            )
+            coverage["status"] = "completed"
+            for number, state in found.items():
+                if state in ("open", "open|filtered") and len(found) < 60:
+                    live.note(console, f"  udp/{number}  {state}")
+            if not detect:
+                return coverage
+            answered = {n: s for n, s in found.items() if s in ("open", "open|filtered")}
+            asked, left = udp_candidates(answered)
+            coverage["detection"].update(
+                ports=port_ranges.spell(port_ranges.from_ports(asked)),
+                not_queried=port_ranges.spell(port_ranges.from_ports(left), 6),
+            )
+            if not asked:
+                coverage["detection"]["status"] = "not needed"
+                return coverage
+            _udp_detection(session, coverage, asked, target, limits, authorize, elevation)
+        except privilege.PrivilegeError as exc:
+            coverage["status"] = "skipped"
+            coverage["reason"] = str(exc)
+            record("skipped", str(exc))
+            warn(f"UDP scan not run: {exc}")
+        except ERRORS as exc:
+            interrupted = getattr(exc, "status", None) == "interrupted"
+            coverage["status"] = "interrupted" if interrupted else "failed"
+            coverage["reason"] = str(exc)
+            record(coverage["status"], str(exc))
+            if interrupted:
+                warn(str(exc))
+                raise KeyboardInterrupt from exc
+            warn(f"UDP scan failed; the UDP ports stay unexamined: {exc}")
+        except KeyboardInterrupt:
+            if coverage["status"] != "completed":  # else it was the identification that stopped
+                coverage["status"] = "interrupted"
+                record("interrupted", "")
+            raise
+    finally:
+        elevation.release()
+    return coverage
+
+
+def _udp_phase(
+    session: Session,
+    coverage: dict,
+    selected: nmap_execution.Plan,
+    target: str,
+    limits: nmap_execution.Limits,
+    authorize: Callable[[list[str]], None],
+    *,
+    ports: port_ranges.Ranges | None,
+    label: str,
+    what: str,
+    after_start: Callable[[], None],
+):
+    """Run and import one UDP scan. Returns (result, import id), or None when it did not run."""
+    elevation = session.elevation
+    authorize([nmap_execution.command_line(selected, elevation)])
+    say(what + "...")
+    begun = time.monotonic()
+    result = nmap_execution.run_operation(
+        session.root,
+        selected.profile,
+        target=target,
+        authorized=True,
+        progress=_progress(
+            session.compact, nmap_execution.timeout_for(selected.profile, ports), "UDP"
+        ),
+        ports=selected.ports,
+        limits=limits,
+        elevation=elevation,
+        after_start=after_start,
+    )
+    session.files(result.files)
+    if nmap_execution.sudo_refused(result):
+        reason = result.stderr.decode("utf-8", errors="replace").strip().splitlines()[0]
+        coverage["status"] = "skipped"
+        coverage["reason"] = f"sudo refused to start Nmap: {reason[:120]}"
+        session.records.append(
+            Record(
+                label,
+                "skipped",
+                f"sudo refused to start Nmap ({reason[:80]}); nothing was sent. Run `sudo -v`, "
+                f"then `zeroscope udp {target}`",
+                time.monotonic() - begun,
+            )
+        )
+        return None
+    if nmap_execution.needs_privileges(result):
+        coverage["status"] = "skipped"
+        coverage["reason"] = "Nmap had no raw-socket privileges for -sU"
+        session.records.append(
+            Record(
+                label,
+                "skipped",
+                "Nmap had no raw-socket privileges for -sU; nothing was scanned. Run "
+                f"`zeroscope udp {target}` as root or with sudo",
+                time.monotonic() - begun,
+            )
+        )
+        return None
+    return result, nmap_execution.import_result(session.root, selected, result)
+
+
+def _udp_detection(
+    session: Session,
+    coverage: dict,
+    asked: list[int],
+    target: str,
+    limits: nmap_execution.Limits,
+    authorize: Callable[[list[str]], None],
+    elevation: privilege.Elevation,
+) -> None:
+    """Identify the UDP ports that answered or stayed silent (nmap -sU -sV, reviewed probes only).
+
+    The first phase is already imported and recorded: whatever happens here only affects the
+    ``detection`` part of the coverage.
+    """
+    detection = coverage["detection"]
+    ranges = port_ranges.from_ports(asked)
+    selected = nmap_execution.plan(
+        target, nmap_execution.UDP_DETECTION, ports=ranges, limits=limits, elevation=elevation
+    )
+    began = time.monotonic()
+    try:
+        outcome = _udp_phase(
+            session,
+            detection,
+            selected,
+            target,
+            limits,
+            authorize,
+            ports=ranges,
+            label=UDP_DETECTION_LABEL,
+            what=(
+                f"Identifying the services on {len(asked)} UDP ports "
+                "(nmap -sU -sV: reviewed probes only, no NSE script)"
+            ),
+            after_start=elevation.release,  # the last elevated process: forget the credentials
+        )
+    except privilege.PrivilegeError as exc:
+        detection.update(status="skipped", reason=str(exc))
+        session.records.append(
+            Record(UDP_DETECTION_LABEL, "skipped", str(exc), time.monotonic() - began)
+        )
+        return
+    except ERRORS as exc:
+        interrupted = getattr(exc, "status", None) == "interrupted"
+        detection.update(status="interrupted" if interrupted else "failed", reason=str(exc))
+        session.records.append(
+            Record(UDP_DETECTION_LABEL, detection["status"], str(exc), time.monotonic() - began)
+        )
+        if interrupted:
+            warn(str(exc))
+            raise KeyboardInterrupt from exc
+        warn(f"UDP service identification failed; the scan results are kept: {exc}")
+        return
+    except KeyboardInterrupt:
+        detection["status"] = "interrupted"
+        session.records.append(
+            Record(UDP_DETECTION_LABEL, "interrupted", "", time.monotonic() - began)
+        )
+        raise
+    if outcome is None:
+        return
+    result, import_id = outcome
+    session.imports.append(import_id)
+    scripts = nmap_execution.script_names(result.stdout)
+    if scripts:
+        warn(
+            "Nmap reported script output although ZeroScope gave it no script to run: "
+            + ", ".join(scripts)
+            + ". Check the Nmap installation."
+        )
+    services = nmapinfo.services(result.stdout)
+    identified = {
+        number: service
+        for (protocol, number), service in services.items()
+        if protocol == "udp"
+        and service.method == "probed"
+        and service.name.lower() not in NOT_A_SERVICE
+    }
+    states = _states(result.stdout)
+    detection.update(
+        status="completed",
+        **{"import": import_id},
+        identified={
+            number: " ".join(
+                item for item in (service.label, service.product, service.version) if item
+            )
+            for number, service in sorted(identified.items())
+        },
+        states={
+            number: state for number, state in sorted(states.items()) if state != "open|filtered"
+        },
+    )
+    note = f"{len(identified)} of {len(asked)} services identified; import #{import_id}"
+    if nmap_execution.gave_up(result):
+        note += "; Nmap gave up retransmitting, some services may be missing"
+    session.records.append(Record(UDP_DETECTION_LABEL, "completed", note, time.monotonic() - began))
+    live.step(console, "completed", UDP_DETECTION_LABEL, note, time.monotonic() - began)
+    for number in asked[:40]:
+        service = identified.get(number)
+        words = (
+            " ".join(item for item in (service.label, service.product, service.version) if item)
+            if service is not None
+            else f"not identified ({states.get(number, 'not listed')})"
+        )
+        live.note(console, f"  udp/{number}  {words}")

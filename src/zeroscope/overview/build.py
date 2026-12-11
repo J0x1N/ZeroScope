@@ -973,7 +973,10 @@ def _gaps(
         outside.append(f"TCP: {stats.scanned} of {TCP_PORTS} ports")
     if discovery.get("unreliable_ports") or discovery.get("gave_up"):
         unfinished.append("some closed or filtered TCP results are unreliable")
-    if not udp_seen:
+    requested = any(row.step == "nmap udp-common" and not row.earlier for row in coverage)
+    if not udp_seen and requested:
+        unfinished.append("UDP requested but not scanned")
+    elif not udp_seen:
         outside.append("UDP not scanned")
     elif not any(coverage.complete and coverage.ranges == ALL for _, coverage in udp_coverage):
         outside.append(
@@ -1277,12 +1280,14 @@ def build_from_view(view: ViewData, chosen: str, events: list[dict]) -> Overview
         or any(row.protocol == "udp" for row in ports)
         or any(row.step == "nmap udp-common" and row.status == "completed" for row in coverage)
     )
-    if run.profile and not udp_seen:
+    # Requested and skipped or failed: that step is already in the coverage, with its reason.
+    requested = any(row.step == "nmap udp-common" for row in coverage)
+    if run.profile and not udp_seen and not requested:
         coverage.append(
             CoverageRow(
                 "UDP ports",
                 "not run",
-                "Nmap UDP scanning is disabled (ZeroScope's own conservative restriction)",
+                "left out (--no-udp, or tcp-basic); scan runs it by default, or run udp",
             )
         )
     if run.profile == "tcp-basic":

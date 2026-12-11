@@ -35,6 +35,10 @@ FICTIONAL_DATA = {
     "nmap-service-probes": FICTIONAL_PROBES,
     "nmap-services": "ssh\t22/tcp\t0.5\n",
     "nmap-protocols": "tcp\t6\n",
+    "nmap-rpc": "portmapper\t100000\tportmap\n",
+    "nmap-mac-prefixes": "000000 Fictional\n",
+    "nmap-os-db": "# fictional\n",
+    "nmap.xsl": "<!-- fictional -->\n",
     "nse_main.lua": "-- fictional NSE bootstrap\n",
     "nselib/stdnse.lua": "-- fictional library\n",
 }
@@ -60,6 +64,7 @@ def forbid_network(monkeypatch):
 @pytest.fixture(autouse=True)
 def isolate_from_this_machine(monkeypatch, tmp_path_factory):
     """No test depends on files installed here, writes outside tmp or waits for a pause."""
+    from zeroscope.cli import enumeration
     from zeroscope.execution import health, lock, nmapdata
 
     install = tmp_path_factory.mktemp("nmap")
@@ -86,6 +91,9 @@ def isolate_from_this_machine(monkeypatch, tmp_path_factory):
     monkeypatch.delenv("ZEROSCOPE_OBSIDIAN_VAULT", raising=False)
     monkeypatch.setattr(lock, "lock_directory", lambda: locks)
     monkeypatch.setattr(health, "COOLDOWN", 0)
+    # Neither this machine's ~/.nmap nor its sudo and capabilities take part in any test.
+    monkeypatch.setattr(nmapdata, "_user_data_dir", lambda: None)
+    monkeypatch.setattr(enumeration, "UDP_BY_DEFAULT", False)
 
 
 @pytest.fixture(autouse=True)

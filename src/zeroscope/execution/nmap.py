@@ -1,5 +1,6 @@
 """Closed Nmap operations for one explicitly authorized IP address."""
 
+import contextlib
 import ipaddress
 import json
 import os
@@ -21,7 +22,7 @@ from defusedxml.common import DefusedXmlException
 from zeroscope.core.observations import ImportDataError
 from zeroscope.core.privacy import open_private
 from zeroscope.core.workspace import WorkspaceError
-from zeroscope.execution import nmapdata, runtime, sensitive
+from zeroscope.execution import nmapdata, privilege, runtime, sensitive
 from zeroscope.execution import ports as port_ranges
 from zeroscope.execution.runtime import ExecutionError, _bytes, _stop
 from zeroscope.parsers import nmap
@@ -48,29 +49,40 @@ MAX_RATE = 500
 PARALLELISM_RANGE = (1, 256)
 RATE_RANGE = (1, 5000)
 
-# Version detection (-sV) uses a reduced data directory. Nmap UDP execution is disabled.
+# Version detection (-sV) and the UDP scan (-sU) run with ZeroScope's reduced data directory
+# (execution.nmapdata): no NSE script is available to them, and Nmap takes its UDP payloads from
+# the reduced nmap-service-probes, so only reviewed payloads are sent. With -v Nmap reports which
+# directory it read its data files from; a run that does not name ZeroScope's alone is refused.
 SERVICE_DETECTION = "service-detection"
 SERVICE_TIMEOUT = 3600
 MAX_PROBED_PORTS = 200
 UNPROBED_PORTS = frozenset(sensitive.PORTS)
+# The UDP scan: Nmap's 1,000 most common UDP ports, or the ranges the operator names. It sends the
+# reviewed payloads only and runs no version detection; the ports that answer (or that stay
+# open|filtered) are then identified by a second run, UDP_DETECTION, which adds -sV.
 UDP = "udp-common"
-UDP_PORTS = (
-    53, 67, 69, 88, 111, 123, 135, 137, 138, 161, 162, 389, 445, 464, 500, 514, 520, 623, 1434,
-    1900, 4500, 5353,
-)  # fmt: skip
-# ZeroScope's own conservative restriction. It is not an OffSec rule: whether the exam rules
-# say anything about UDP is an open question that has been put to OffSec.
-UDP_DISABLED = (
-    "Nmap UDP scanning is disabled: this is ZeroScope's own conservative restriction "
-    "(its effective payloads are not verified), not an OffSec rule."
-)
-UDP_TIMEOUT = 900
+UDP_DETECTION = "udp-service-detection"
+UDP_PROFILES = (UDP, UDP_DETECTION)
+UDP_TOP_PORTS = 1000
+UDP_TIMEOUT = 3600  # the 1,000 ports; a Linux target that rate-limits ICMP needs ~20 minutes
+UDP_DETECTION_TIMEOUT = 1800
+UDP_SECONDS_PER_PORT = 3.6  # for ranges the operator names: more than a rate-limited target needs
+UDP_SHORTEST_TIMEOUT = 600
+UDP_LONGEST_TIMEOUT = 86400
 UDP_MAX_RATE = 100
-CONTROLLED = (SERVICE_DETECTION, UDP)
+MAX_UDP_PROBED_PORTS = 100
+# Nmap is given this much less than ZeroScope waits (--host-timeout), so that an Nmap which
+# ZeroScope can no longer stop, a process started through sudo above all, ends by itself.
+HOST_TIMEOUT_MARGIN = 60
+# An elevated Nmap is asked to stop (SIGTERM, relayed by sudo) and given this long before SIGKILL.
+STOP_GRACE = 10
+ELEVATED = UDP_PROFILES  # the only operations that may be given raw-socket privileges
+CONTROLLED = (SERVICE_DETECTION, *UDP_PROFILES)
 SCRIPT_CHECK = "script-check"  # local: proves the data directory offers Nmap no version script
 DATADIR = "<ZeroScope data directory>"  # shown in plans before the workspace exists
-# Version detection writes its XML to a file, so that Nmap's own report of what it loaded stays on
-# standard output: with ``-oX -`` Nmap prints nothing else.
+# Version detection and the UDP scan write their XML to a file, so that Nmap's own report of what
+# it loaded stays on standard output: with ``-oX -`` Nmap prints nothing else. The file is created
+# by ZeroScope before Nmap starts, so it stays the user's even when Nmap runs through sudo.
 XML_FILE = "<XML evidence file>"
 SCRIPTS_LOADED = re.compile(rb"^NSE: Loaded (\d+) scripts for scanning\.", re.MULTILINE)
 # Beyond runtime.HIJACK_VARIABLES: where Nmap's Lua and OpenSSL would load other code from.
@@ -119,6 +131,7 @@ def plan(
     ports: port_ranges.Ranges | None = None,
     limits: Limits | None = None,
     datadir: str | None = None,
+    elevation: "privilege.Elevation | None" = None,
 ) -> Plan:
     """Accept only one literal IP; no hostnames, networks, zones or option syntax."""
     if profile not in PROFILES and profile not in CONTROLLED:
@@ -137,22 +150,29 @@ def plan(
         )
     limits = (limits or Limits()).validate()
     if ports is not None:
-        if profile not in ("tcp-full", SERVICE_DETECTION):
-            raise ExecutionError("Only a full scan and service detection take a port list.")
+        if profile not in ("tcp-full", SERVICE_DETECTION, *UDP_PROFILES):
+            raise ExecutionError(
+                "Only a full scan, a UDP scan and service detection take a port list."
+            )
         try:
             ports = port_ranges.check(ports)
         except (TypeError, ValueError) as exc:
             raise ExecutionError(f"Invalid port list: {exc}") from exc
         selection = ("-p", port_ranges.spell(ports))
-    elif profile == SERVICE_DETECTION:
+    elif profile in (SERVICE_DETECTION, UDP_DETECTION):
         raise ExecutionError("Service detection needs the open ports to query.")
     elif profile == UDP:
-        selection = ("-p", ",".join(map(str, UDP_PORTS)))
+        selection = ("--top-ports", str(UDP_TOP_PORTS))
     else:
         selection = PROFILES[profile][0]
-    rate = min(limits.max_rate, UDP_MAX_RATE) if profile == UDP else limits.max_rate
+    udp = profile in UDP_PROFILES
+    rate = min(limits.max_rate, UDP_MAX_RATE) if udp else limits.max_rate
     normalized = str(address)
     ipv6 = ("-6",) if address.version == 6 else ()
+    privileges = elevation.arguments if elevation is not None and profile in ELEVATED else ()
+    # Nmap ends the scan itself shortly before ZeroScope would stop waiting for it.
+    limit = timeout_for(profile, ports)
+    host_timeout = ("--host-timeout", f"{limit - HOST_TIMEOUT_MARGIN}s") if udp else ()
     return Plan(
         normalized,
         profile,
@@ -161,26 +181,45 @@ def plan(
             "-n",
             "-Pn",
             "--disable-arp-ping",
-            "-sU" if profile == UDP else "-sT",
-            *(("-sV", "-v") if profile == SERVICE_DETECTION else ()),
+            "-sU" if udp else "-sT",
+            *privileges,
+            *(("-sV",) if profile in (SERVICE_DETECTION, UDP_DETECTION) else ()),
+            *(("-v",) if profile in CONTROLLED else ()),
             *(("--datadir", datadir or DATADIR) if profile in CONTROLLED else ()),
             "--max-parallelism",
             str(limits.max_parallelism),
             "--max-rate",
             str(rate),
+            *host_timeout,
             *selection,
             "-oX",
-            XML_FILE if profile == SERVICE_DETECTION else "-",
+            XML_FILE if profile in CONTROLLED else "-",
             normalized,
         ),
         ports,
     )
 
 
-def timeout_for(profile: str) -> int:
+def command_line(
+    selected: Plan, elevation: "privilege.Elevation | None" = None, binary: str = "nmap"
+) -> str:
+    """The command as it will run, with the sudo prefix when there is one."""
+    prefix = elevation.prefix if elevation is not None and selected.profile in ELEVATED else ()
+    return " ".join((*prefix, binary, *selected.arguments))
+
+
+def timeout_for(profile: str, ports: port_ranges.Ranges | None = None) -> int:
+    """How long ZeroScope waits for one run of this profile."""
     if profile == SERVICE_DETECTION:
         return SERVICE_TIMEOUT
-    return UDP_TIMEOUT if profile == UDP else PROFILES[profile][1]
+    if profile == UDP_DETECTION:
+        return UDP_DETECTION_TIMEOUT
+    if profile == UDP:
+        if ports is None:
+            return UDP_TIMEOUT
+        wanted = port_ranges.count(ports) * UDP_SECONDS_PER_PORT
+        return int(max(UDP_SHORTEST_TIMEOUT, min(UDP_LONGEST_TIMEOUT, wanted)))
+    return PROFILES[profile][1]
 
 
 def executable() -> str | None:
@@ -233,7 +272,37 @@ def _guarded(
         raise nmapdata.IntegrityError(reason) from exc
 
 
-def _check_installation(root: Path, operation: str, binary: str, target: str) -> str:
+def preflight(root: Path, operation: str, elevation: "privilege.Elevation | None" = None) -> str:
+    """Everything that decides whether Nmap may run a controlled operation, without running it.
+
+    It is asked before any password is: a build, a data directory or a search path that is not
+    acceptable refuses the operation here, with nothing sent and no privilege requested. Only
+    ``nmap --version`` and a local ``--script-help`` run, as the ordinary user. Returns the
+    version line.
+    """
+    if operation not in CONTROLLED:
+        raise ExecutionError("Unsupported operation.")
+    try:
+        root = workspace_root(root)
+    except WorkspaceError as exc:
+        raise ExecutionError(f"Invalid workspace: {exc}") from exc
+    binary = runtime.vet(executable(), "nmap")
+    version = _check_installation(root, operation, binary, None)
+    _check_no_scripts(root, version)
+    data = _guarded(root, operation, binary, None, lambda: nmapdata.prepare(root, binary, version))
+    _guarded(
+        root,
+        operation,
+        binary,
+        None,
+        lambda: nmapdata.restrict(
+            data, inspect_user_dir=elevation is None or elevation.mode != privilege.SUDO
+        ),
+    )
+    return version
+
+
+def _check_installation(root: Path, operation: str, binary: str, target: str | None) -> str:
     """Files first, without executing anything; then the version Nmap reports for itself."""
     installation = _guarded(root, operation, binary, target, lambda: nmapdata.verify(binary))
     line = detected_version(run_operation(root, "version"))
@@ -251,16 +320,25 @@ def run_operation(
     progress: Callable[[float], None] | None = None,
     ports: port_ranges.Ranges | None = None,
     limits: Limits | None = None,
+    elevation: "privilege.Elevation | None" = None,
+    after_start: Callable[[], None] | None = None,
 ) -> Result:
-    """Execute only a predefined version, inventory or identification operation, audited."""
-    if operation == UDP:
-        raise ExecutionError(UDP_DISABLED)
+    """Execute only a predefined version, inventory or identification operation, audited.
+
+    ``elevation`` applies to the UDP scans only: it may run that one process through sudo.
+    ``after_start`` is called once the process exists (the sudo credentials are managed by it).
+    """
+    if elevation is not None and operation not in ELEVATED:
+        raise ExecutionError("Only the Nmap UDP scans are run with raw-socket privileges.")
+    if elevation is not None and not elevation.usable:
+        raise privilege.PrivilegeError(f"No raw-socket privileges are available: {elevation.note}")
     try:
         root = workspace_root(root)
     except WorkspaceError as exc:
         raise ExecutionError(f"Invalid workspace: {exc}") from exc
     binary = runtime.vet(executable(), "nmap")
     data = None
+    restriction = None
     if operation == "version" and target is None:
         arguments = ("--version",)
         timeout = 10
@@ -280,7 +358,7 @@ def run_operation(
         and authorized is True
     ):
         # Validate the request before anything is prepared or started.
-        plan(target, operation, ports=ports, limits=limits)
+        plan(target, operation, ports=ports, limits=limits, elevation=elevation)
         if operation in CONTROLLED:
             tool_version = _check_installation(root, operation, binary, target)
             _check_no_scripts(root, tool_version)
@@ -292,22 +370,34 @@ def run_operation(
                 target,
                 lambda: nmapdata.prepare(root, binary, tool_version),
             )
+            # Settled before the process exists: which files it may read, not what it reports.
+            restriction = _guarded(
+                root,
+                operation,
+                binary,
+                target,
+                lambda: nmapdata.restrict(
+                    data, inspect_user_dir=elevation is None or elevation.mode != privilege.SUDO
+                ),
+            )
         arguments = plan(
             target,
             operation,
             ports=ports,
             limits=limits,
             datadir=str(data.path) if data else None,
+            elevation=elevation,
         ).arguments
-        timeout = timeout_for(operation)
+        timeout = timeout_for(operation, ports)
     else:
         raise ExecutionError("Unsupported operation, target or missing explicit authorization.")
     local = operation in ("version", SCRIPT_CHECK)
     event_id = uuid.uuid4().hex
-    detection = operation == SERVICE_DETECTION
+    controlled = operation in CONTROLLED  # XML to a file, Nmap's own report on standard output
     xml_path = root / "evidence" / f"nmap-{event_id}-result.xml"
     arguments = tuple(str(xml_path) if item == XML_FILE else item for item in arguments)
-    command = [binary, *arguments]
+    prefix = elevation.prefix if elevation is not None else ()
+    command = [*prefix, binary, *arguments]
     env = environment()
     removed = sorted(key for key in os.environ if key.upper().startswith(NMAP_VARIABLES))
     start = datetime.now(UTC).isoformat()
@@ -328,6 +418,8 @@ def run_operation(
                 "timeout_seconds": timeout,
                 "authorization": None if local else "explicit-command",
                 **({"nmap_data": data.summary()} if data else {}),
+                **({"nmap_data_restriction": restriction} if restriction else {}),
+                **({"elevation": elevation.summary()} if elevation is not None else {}),
                 **({"environment_removed": removed} if removed else {}),
                 "nmap_programs": nmapdata.program_hashes(binary),
                 **runtime.identify(binary),
@@ -343,8 +435,9 @@ def run_operation(
     process = None
     stop_progress = threading.Event()
     progress_thread = None
+    grace = STOP_GRACE if prefix else 0
     try:
-        if detection:
+        if controlled:
             # Nmap writes XML itself; reserve it with private permissions before starting it.
             with open_private(xml_path):
                 pass
@@ -358,6 +451,9 @@ def run_operation(
                 env=env,
             )
         )
+        if after_start is not None:
+            with contextlib.suppress(Exception):
+                after_start()
         if progress is not None:
 
             def notify_progress():
@@ -382,40 +478,47 @@ def run_operation(
             status = "failed"
     except subprocess.TimeoutExpired:
         assert process is not None
-        stdout, stderr = _stop(process)
+        stdout, stderr = _stop(process, grace)
         code, status = process.returncode, "timeout"
-        failure = "Nmap timed out; partial output was retained."
+        failure = (
+            f"Nmap timed out after {timeout}s and was stopped; partial output was retained and "
+            "nothing from this run was imported."
+        )
     except KeyboardInterrupt:
         if process is not None:
-            stdout, stderr = _stop(process)
+            stdout, stderr = _stop(process, grace)
             code = process.returncode
         status, failure = "interrupted", "Nmap was interrupted."
     except OSError as exc:
         if process is not None:
-            stdout, stderr = _stop(process)
+            stdout, stderr = _stop(process, grace)
             code = process.returncode
         status, failure = "failed", f"Cannot start Nmap: {exc}"
     finally:
         stop_progress.set()
         if progress_thread is not None:
             progress_thread.join()
+    if failure and prefix and process is not None and process.draining:
+        failure += (
+            " The Nmap started through sudo may still be running as root. It was given "
+            "--host-timeout, so it ends on its own; check with `pgrep -a nmap`, or stop it with "
+            "`sudo pkill -x nmap`."
+        )
     outputs = [("stderr", stderr)]
-    if detection:
+    if controlled:
         stdout, log = _detection_output(xml_path, stdout)
         outputs.append(("log", log))
         if failure is None and status == "completed":
-            if SCRIPTS_LOADED.findall(log) != [b"0"]:
-                status = "failed"
+            failure = _check_controlled(operation, log, data.path)
+            if failure is None and operation in UDP_PROFILES and gave_up_on_host(stdout, log):
                 failure = (
-                    "Nmap did not confirm that it loaded no NSE script, so this identification "
-                    "was not accepted. Check the Nmap installation before using -sV again."
+                    f"Nmap stopped the scan itself after {timeout - HOST_TIMEOUT_MARGIN}s "
+                    "(--host-timeout) and a host that times out keeps no results; nothing from "
+                    "this run was imported."
                 )
-            elif not nmapdata.read_only_from(log, data.path):
+                status = "timeout"
+            if failure and status == "completed":
                 status = "failed"
-                failure = (
-                    "Nmap did not confirm that it read its data files only from ZeroScope's data "
-                    f"directory {data.path}, so this identification was not accepted."
-                )
     interpretation = None
     if operation == SCRIPT_CHECK and failure is None:
         interpretation, failure = _read_script_check(code, stdout, stderr)
@@ -460,6 +563,33 @@ def run_operation(
     return Result(stdout, stderr, code, status, event_id, tuple(files))
 
 
+HOST_TIMED_OUT = re.compile(rb"<host\b[^>]*\btimedout=[\"']true[\"']")
+
+
+def gave_up_on_host(xml: bytes, log: bytes) -> bool:
+    """Nmap's --host-timeout expired: the XML marks the host and carries no usable port result."""
+    return bool(HOST_TIMED_OUT.search(xml)) or b"due to host timeout" in log
+
+
+def _check_controlled(operation: str, log: bytes, datadir: Path) -> str | None:
+    """Nmap's own report confirms that it used ZeroScope's data directory and no NSE script."""
+    what = "identification" if operation in (SERVICE_DETECTION, UDP_DETECTION) else "UDP scan"
+    loaded = SCRIPTS_LOADED.findall(log)
+    # -sV always starts NSE and says how many scripts it loaded; -sU does not start it at all.
+    if loaded != [b"0"] and not (operation == UDP and loaded == []):  # -sU alone starts no NSE
+        return (
+            f"Nmap did not confirm that it loaded no NSE script, so this {what} was not "
+            "accepted. Check the Nmap installation before running it again."
+        )
+    if not nmapdata.read_only_from(log, datadir):
+        source = "its data files" + (" and UDP payloads" if operation in UDP_PROFILES else "")
+        return (
+            f"Nmap did not confirm that it read {source} only from ZeroScope's data directory "
+            f"{datadir}, so this {what} was not accepted."
+        )
+    return None
+
+
 def _detection_output(path: Path, interactive: bytes) -> tuple[bytes, bytes]:
     """The XML Nmap wrote and its interactive report. The XML is kept once, as evidence."""
     try:
@@ -501,30 +631,25 @@ def _check_no_scripts(root: Path, tool_version: str | None) -> None:
     run_operation(root, SCRIPT_CHECK, tool_version=tool_version)
 
 
+PRIVILEGE_REFUSAL = re.compile(
+    rb"requires root privileges|Operation not permitted|Couldn't open a raw socket"
+)
+
+
 def needs_privileges(result: Result) -> bool:
-    """Nmap refused a raw-socket scan. ZeroScope never elevates itself."""
-    return result.return_code != 0 and b"requires root privileges" in (
-        result.stderr + result.stdout
-    )
+    """Nmap itself refused the raw-socket scan: it ran without enough privileges."""
+    return result.return_code != 0 and bool(PRIVILEGE_REFUSAL.search(result.stderr + result.stdout))
 
 
-def privilege_note(binary: str) -> str:
-    """What can be known about raw-socket rights without sending anything."""
-    if os.name == "nt":
-        return "needs Npcap and enough rights; confirmed only when the scan runs"
-    if os.geteuid() == 0:
-        return "running as root; raw sockets are available"
-    try:
-        with open(binary, "rb") as stream:
-            launcher = b"--privileged" in stream.read(4096)
-    except OSError:
-        launcher = False
-    if launcher:
-        return (
-            "not root; the nmap launcher asks for --privileged and relies on file capabilities; "
-            "confirmed only when the scan runs"
-        )
-    return "not root; Nmap refuses -sU without file capabilities, and ZeroScope never uses sudo"
+def sudo_refused(result: Result) -> bool:
+    """sudo, not Nmap, refused: a password was required or Nmap is not allowed. Nothing ran."""
+    return result.return_code not in (0, None) and result.stderr.lstrip().startswith(b"sudo:")
+
+
+def privilege_note(binary: str | None) -> str:
+    """How the UDP scan would get raw sockets, known without sending or running anything."""
+    elevation = privilege.resolve(binary)
+    return f"{elevation.mode}: {elevation.note}"
 
 
 def detected_version(result: Result) -> str:
@@ -572,19 +697,36 @@ def _recorded_ports(
 def import_result(root: Path, selected: Plan, result: Result) -> int:
     """Import exactly the original XML after validating the result remains in scope."""
     if result.return_code != 0:
-        raise ExecutionError("Nmap failed; output was retained without importing it.")
+        said = result.stderr.decode("utf-8", errors="replace").strip().splitlines()
+        reason = f" ({said[-1][:200]})" if said else ""
+        raise ExecutionError(
+            f"Nmap failed with exit {result.return_code}{reason}; output was retained without "
+            "importing it."
+        )
     if not result.stdout or len(result.stdout) > MAX_INPUT_SIZE:
         raise ExecutionError("Nmap XML is empty or exceeds the import limit.")
     try:
         observations = nmap.parse(result.stdout)
-        probed = selected.profile == SERVICE_DETECTION
-        transport = "udp" if selected.profile == UDP else "tcp"
-        if probed and selected.ports:
+        probed = selected.profile in (SERVICE_DETECTION, UDP_DETECTION)
+        udp = selected.profile in UDP_PROFILES
+        transport = "udp" if udp else "tcp"
+        if udp and gave_up_on_host(result.stdout, b""):
+            raise ExecutionError(
+                "Nmap stopped the scan at its own host timeout, so the XML holds no port result."
+            )
+        if udp:
+            # The scaninfo Nmap wrote must name the UDP ports that were asked for, no others.
+            if selected.ports is not None:
+                allowed = port_ranges.expand(selected.ports)
+                recorded = _recorded_ports(result.stdout, len(allowed), "udp", "udp")
+            else:
+                allowed = recorded = _recorded_ports(result.stdout, UDP_TOP_PORTS, "udp", "udp")
+            if recorded != allowed:
+                raise ExecutionError(
+                    "Invalid profile scaninfo: the ports Nmap recorded are not those requested."
+                )
+        elif probed and selected.ports:
             allowed = port_ranges.expand(selected.ports)
-        elif selected.profile == UDP:
-            allowed = _recorded_ports(result.stdout, len(UDP_PORTS), "udp", "udp")
-            if allowed != set(UDP_PORTS):
-                raise ExecutionError("Invalid profile scaninfo: not the UDP ports requested.")
         elif selected.profile not in PROFILES:
             raise ExecutionError("Unsupported scan profile.")
         elif selected.profile == "tcp-basic":

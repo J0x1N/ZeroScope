@@ -1,8 +1,9 @@
 # Security, quality and OSCP+ compliance audit (phase 8)
 
-> Conservative hardening: NFS export enumeration, SNMP queries and Nmap UDP execution are
-> disabled. The [UDP clarification](OSCP_COMPLIANCE.md#udp-clarification) records the project's
-> restriction and the user's account of the OffSec reply. Other network operations remain
+> Conservative hardening: NFS export enumeration and SNMP queries are disabled; Nmap UDP runs
+> with reviewed payloads and only Nmap elevated (this audit predates that change). The
+> [UDP clarification](OSCP_COMPLIANCE.md#udp-clarification) records the project's
+> restrictions and the user's account of the OffSec reply. Other network operations remain
 > available and an isolated local-only variant has yet to be verified. Do not use ZeroScope during the exam. Audit integrity does not prove that all
 > original outputs were captured. Historical findings below describe earlier states.
 
@@ -615,7 +616,7 @@ no traffic to any system):
 | `sitemap.xml`, `security.txt`, not-found probe | `GET` only with `--check-references` |
 | Default bodies kept | `GET /`, `GET /robots.txt` (2 MiB each); none with `--metadata-only` |
 | SNMP discovery datagram | refused in `probes.run` before any workspace, audit or socket; the sending code is kept and unreachable |
-| Nmap UDP | refused at the only place that starts Nmap, and in `scan --udp`, `udp` and `discovery udp` |
+| Nmap UDP (at the time of this audit) | refused at the only place that starts Nmap; since replaced, see the UDP clarification |
 | NetBIOS UDP 137 | unchanged |
 | `--tee FILE` | new file only, owner-only, symbolic links refused, path and SHA-256 audited; derived copy outside retention, sanitizing and export |
 

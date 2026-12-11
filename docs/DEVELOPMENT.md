@@ -75,9 +75,14 @@ Historically, the advanced reconnaissance engine added `tests/test_engine.py` (r
 preflight, sensitive services, UDP states and privileges, protocol parsers, ledger, budget, resume,
 history, page analysis and the Windows view). `tests/conftest.py` supplies a fictional
 `nmap-service-probes`, so no test depends on an installed Nmap. Three expectations of earlier tests
-changed with the behaviour at the time. Nmap UDP and NFS export enumeration are now disabled;
-the UDP hint was removed and historical references to those operations do not describe the current
-execution path.
+changed with the behaviour at the time. NFS export enumeration is now disabled. Nmap UDP scanning
+is part of `scan`; `tests/test_udp_scan.py` covers its privileges (root, capabilities, sudo with
+process doubles), credential lifetime, integrity checks before the run, captured evidence,
+refusals, timeouts, cancellation and the final report. `tests/conftest.py` switches the UDP stage
+off by default (`enumeration.UDP_BY_DEFAULT`) so other tests need no raw-socket privileges.
+`scripts/lab/udp_loopback.sh` repeats the essential checks with real Nmap and real sudo against
+fictional UDP services on 127.0.0.1 (`udp_services.py`, `udp_check.py`); run it on Kali and on
+each platform you want to call validated.
 
 The lab has these parts: `scripts/lab/services.py` (fictional services and the expected
 inventories), `scripts/lab/real-services.sh` and `scripts/lab/real-services-extra.sh` (the

@@ -7,6 +7,7 @@ import time
 import uuid
 from collections.abc import Callable
 from contextlib import nullcontext
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated
@@ -33,8 +34,9 @@ from zeroscope.cli.session import (
 from zeroscope.core.privacy import reject_symlinks
 from zeroscope.core.workspace import MARKER, default_workspace, init_workspace
 from zeroscope.execution import budget as budgets
-from zeroscope.execution import health, nmapdata, probes, protocols, selection
+from zeroscope.execution import health, nmapdata, privilege, probes, protocols, selection
 from zeroscope.execution import nmap as nmap_execution
+from zeroscope.execution import ports as port_ranges
 from zeroscope.execution import tls as tls_execution
 from zeroscope.execution import web as web_execution
 from zeroscope.execution import wordlist as wordlists
@@ -57,14 +59,18 @@ from zeroscope.ui.terminal import console, error_console, safe
 from zeroscope.ui.views import show_dashboard
 
 INTERRUPTED_EXIT = 130
+# ``scan`` includes the UDP stage unless --no-udp or the quick tcp-basic profile; a switch rather
+# than a constant so that tests of other behaviour do not each need Nmap's raw-socket privileges.
+UDP_BY_DEFAULT = True
 MAX_SILENT_STEPS = 3  # follow-ups without any answer before the target itself is checked
 DISABLED = (
     "Disabled by design: NSE script scans (-sC, --script), exploitation, password attacks, "
     "vulnerability scanning, SNMP queries (community strings), SMB share and user listing, "
     "FTP/SMB login attempts, DNS zone transfers, NFS export listing, NTLM or CredSSP exchanges. "
     "Version detection (-sV) runs by default on open ports with a reviewed probe set and no NSE "
-    "script. Nmap UDP scanning is disabled: ZeroScope's own conservative restriction, not an "
-    "OffSec rule."
+    "script. Nmap UDP scanning (-sU on the 1,000 most common UDP ports, reviewed payloads) runs "
+    "in scan by default and in the udp command; -sV then identifies only the UDP ports that "
+    "answered or stayed silent, with the reviewed probes. --no-udp leaves it out."
 )
 
 TargetArgument = Annotated[str, typer.Argument(help="One explicitly authorized IP address.")]
@@ -124,6 +130,20 @@ GobusterTimeout = Annotated[
 StrictWordlist = Annotated[
     bool,
     typer.Option("--strict-wordlist", help="Fail if any wordlist entry cannot be requested."),
+]
+UdpPorts = Annotated[
+    str | None,
+    typer.Option(
+        "--udp-ports",
+        help="UDP ports instead of Nmap's 1,000 most common: 'all', or e.g. 53,161,1000-2000.",
+    ),
+]
+NoSudo = Annotated[
+    bool,
+    typer.Option(
+        "--no-sudo",
+        help="Never run Nmap through sudo; without root or file capabilities UDP is skipped.",
+    ),
 ]
 Verbose = Annotated[
     bool,
@@ -740,6 +760,8 @@ SETTING_NAMES = {
     "wordlist": "the wordlist",
     "service_detection": "service detection",
     "metadata_only": "--metadata-only",
+    "udp": "the UDP scan",
+    "udp_ports": "--udp-ports",
 }
 
 
@@ -750,6 +772,36 @@ def _changed_settings(previous: dict, current: dict) -> list[str]:
         for key, name in SETTING_NAMES.items()
         if key in earlier and earlier[key] != current.get(key)
     ]
+
+
+def _udp_ports(spec: str | None) -> port_ranges.Ranges | None:
+    """The UDP ports the operator asked for; None means Nmap's 1,000 most common."""
+    if spec is None:
+        return None
+    try:
+        return port_ranges.parse_list(spec)
+    except ValueError as exc:
+        raise nmap_execution.ExecutionError(
+            f"--udp-ports takes 'all' or ports and ranges such as 53,161,1000-2000: {exc}."
+        ) from exc
+
+
+def _udp_scope(ranges: port_ranges.Ranges | None) -> str:
+    if ranges is None:
+        return f"Nmap's {nmap_execution.UDP_TOP_PORTS} most common UDP ports"
+    return f"{port_ranges.count(ranges)} UDP ports ({port_ranges.spell(ranges, 6)})"
+
+
+def _udp_detection_preview(
+    target: str, limits: nmap_execution.Limits, elevation: privilege.Elevation
+) -> str:
+    """The second UDP command with a placeholder where the ports that answered will go."""
+    selected = nmap_execution.plan(
+        target, nmap_execution.UDP_DETECTION, ports=((1, 1),), limits=limits, elevation=elevation
+    )
+    arguments = list(selected.arguments)
+    arguments[arguments.index("-p") + 1] = "<UDP ports that answered>"
+    return nmap_execution.command_line(replace(selected, arguments=tuple(arguments)), elevation)
 
 
 def _plan_lines(
@@ -765,24 +817,44 @@ def _plan_lines(
     probe_unknown: bool,
     check_references: bool = False,
     metadata_only: bool = False,
+    elevation: privilege.Elevation | None = None,
+    udp_scope: str = "",
+    udp_off: str = "",
 ) -> list[str]:
     """What the command will do, in a few words. The exact commands are in --dry-run."""
-    lines = [
+    lines = []
+    if elevation is not None and not elevation.usable:
+        udp = (
+            f"Nmap UDP cannot run here ({elevation.note}): it will be skipped, with the reason "
+            "recorded, and the TCP scan goes on"
+        )
+    elif elevation is not None:
+        udp = (
+            f"First, Nmap UDP: {udp_scope} (-sU, reviewed payloads only)"
+            + (
+                ", then -sV on the UDP ports that answered or stayed silent (reviewed probes, "
+                "no NSE script)"
+                if detect
+                else "; no -sV"
+            )
+            + f"; raw sockets: {elevation.mode}"
+        )
+    else:
+        udp = f"No Nmap UDP scan ({udp_off})"
+    if not ports_only and "netbios" not in skipped:
+        udp += (
+            "; besides it, one NetBIOS node status request (UDP 137) when 139 or 445 is open"
+            if elevation is not None
+            else "; the only UDP sent is one NetBIOS node status request (UDP 137) when 139 or "
+            "445 is open"
+        )
+    lines.append(udp)
+    lines.append(
         "Nmap TCP connect inventory, then -sV on the open ports (reviewed probes only; no NSE "
         "script)"
         if detect
         else "Nmap TCP connect inventory; no -sV, no NSE: service names stay port labels"
-    ]
-    udp = (
-        "Nmap UDP scanning is disabled (ZeroScope's own conservative restriction, not an "
-        "OffSec rule)"
     )
-    if not ports_only and "netbios" not in skipped:
-        udp += (
-            "; the only UDP sent is one NetBIOS node status request (UDP 137) when 139 or 445 "
-            "is open"
-        )
-    lines.append(udp)
     if origin:
         extra = " + GET /, GET /robots.txt, OPTIONS" if get else ""
         gobuster = f" + gobuster ({words.entries} entries)" if words is not None else ""
@@ -879,12 +951,18 @@ def scan(
     load: Load = "normal",
     max_connections: MaxConnections = None,
     udp: Annotated[
-        bool,
+        bool | None,
         typer.Option(
-            "--udp",
-            help="Disabled: effective Nmap UDP payloads have not been verified.",
+            "--udp/--no-udp",
+            help=(
+                "Nmap -sU on the 1,000 most common UDP ports, then -sV on the ports that "
+                "answered (default: yes, except tcp-basic). Raw sockets: root, file "
+                "capabilities or sudo; without them UDP is skipped and TCP goes on."
+            ),
         ),
-    ] = False,
+    ] = None,
+    udp_ports: UdpPorts = None,
+    no_sudo: NoSudo = False,
     resume: Annotated[
         bool,
         typer.Option(
@@ -951,7 +1029,6 @@ def scan(
                 name
                 for name, enabled in (
                     ("--service-detection", service_detection is True),
-                    ("--udp", udp),
                     ("--web-url", web_url is not None),
                     ("--tls-port", tls_port is not None),
                     ("--get", get),
@@ -967,8 +1044,15 @@ def scan(
                 raise nmap_execution.ExecutionError(
                     "--ports-only cannot be combined with " + ", ".join(incompatible) + "."
                 )
-        if udp:
-            raise nmap_execution.ExecutionError(nmap_execution.UDP_DISABLED)
+        use_udp = udp if udp is not None else UDP_BY_DEFAULT and profile != "tcp-basic"
+        udp_off = "--no-udp" if udp is False else "tcp-basic skips it; add --udp"
+        for name, given in (("--no-sudo", no_sudo), ("--udp-ports", udp_ports is not None)):
+            if given and not use_udp:
+                raise nmap_execution.ExecutionError(
+                    f"{name} applies to the UDP scan, which is off for this command "
+                    "(--no-udp, or the tcp-basic profile without --udp)."
+                )
+        udp_ranges = _udp_ports(udp_ports)
         if metadata_only and (get or check_references or wordlist or gobuster_method != "HEAD"):
             raise nmap_execution.ExecutionError(
                 "--metadata-only excludes --get, --check-references and Gobuster."
@@ -989,6 +1073,19 @@ def scan(
         )
         limits = budget.limits
         selected = nmap_execution.plan(target, profile, limits=limits)
+        # Local only: how Nmap -sU would get raw sockets. sudo is not run before the plan is shown.
+        elevation = (
+            privilege.resolve(nmap_execution.executable(), allow_sudo=not no_sudo)
+            if use_udp
+            else None
+        )
+        datagrams = nmap_execution.plan(
+            selected.target,
+            nmap_execution.UDP,
+            ports=udp_ranges,
+            limits=limits,
+            elevation=elevation,
+        )
         skipped = frozenset(skip or ())
         if not skipped <= set(selection.KINDS):
             raise nmap_execution.ExecutionError(
@@ -1078,6 +1175,12 @@ def scan(
         )
         echo("Planned " + line)
         planned.append(line)
+    udp_detection = None
+    if elevation is not None:
+        planned.append(nmap_execution.command_line(datagrams, elevation))
+        if detect:
+            udp_detection = _udp_detection_preview(selected.target, limits, elevation)
+            planned.append(udp_detection)
     limit = f"timeout {timeout}s"
     if len(runs) > 1:
         limit += f" for each of {len(runs)} blocks"
@@ -1111,10 +1214,15 @@ def scan(
                     probe_unknown=probe_unknown,
                     check_references=check_references,
                     metadata_only=metadata_only,
+                    elevation=elevation,
+                    udp_scope=_udp_scope(udp_ranges),
+                    udp_off=udp_off,
                 )
             ),
         )
     )
+    if elevation is not None:
+        rows.append(("UDP privileges", f"{elevation.mode}: {elevation.note}"))
     live.facts(console, rows)
     for tip in _tips(selected.profile, shown_words, ports_only, skipped, source, metadata_only):
         live.note(console, tip)
@@ -1122,6 +1230,18 @@ def scan(
         for tool, path in found.items():
             say(f"Dependency {tool}: {path or 'not available'}")
         console.print("Planned dependency check: nmap --version")
+        if elevation is not None:
+            say(
+                "Planned command (UDP, first): "
+                + nmap_execution.command_line(datagrams, elevation)
+                + f" (timeout {nmap_execution.timeout_for(nmap_execution.UDP, udp_ranges)}s)"
+            )
+            if udp_detection:
+                say(
+                    "Planned command (UDP, if ports answer): "
+                    + udp_detection
+                    + f" (timeout {nmap_execution.UDP_DETECTION_TIMEOUT}s)"
+                )
         for command in planned[: len(runs)]:
             say("Planned command: " + command)
         if detect:
@@ -1158,6 +1278,7 @@ def scan(
     except ERRORS as exc:
         show_error(exc)
     session = Session(root, selected.target, compact=not verbose)
+    session.elevation = elevation
     session.profile = selected.profile
     session.budget = budget
     session.pause = budget.pause
@@ -1178,6 +1299,8 @@ def scan(
         "wordlist": follow_words.sha256 if follow_words else None,
         "service_detection": detect,
         "metadata_only": metadata_only,
+        "udp": elevation is not None,
+        "udp_ports": udp_ports,
     }
     changed = _changed_settings(previous or {}, session.settings)
     if changed:
@@ -1201,6 +1324,10 @@ def scan(
             for item in previous.get("operations") or ():
                 if (item.get("kind"), item.get("port")) in done:
                     session.operation(item["kind"], item["port"], item["status"], "earlier run")
+        if elevation is not None:
+            # First, so that sudo is asked once before anything is sent, and its credentials are
+            # dropped before the long TCP scan instead of being kept alive through it.
+            _udp_stage(session, selected.target, limits, authorize, previous, udp_ranges, detect)
         result = discovery.run(
             session,
             selected.target,
@@ -1253,7 +1380,32 @@ def scan(
                 _check_earlier_origins(session, {port for kind, port in done if kind == "web"})
         return not result.imports
 
-    _execute(session, work, report_count=explicit, overview=True)
+    try:
+        _execute(session, work, report_count=explicit, overview=True)
+    finally:
+        if elevation is not None:
+            elevation.release()  # idempotent: nothing stays authorized after the command
+
+
+def _udp_stage(
+    session: Session,
+    target: str,
+    limits: nmap_execution.Limits,
+    authorize: Callable[[list[str]], None],
+    previous: dict | None,
+    ports: port_ranges.Ranges | None,
+    detect: bool,
+) -> None:
+    """The UDP stage of ``scan``; a resumed run does not repeat one that finished."""
+    earlier = (previous or {}).get("udp") or {}
+    follow = (earlier.get("detection") or {}).get("status", "not run")
+    if earlier.get("status") == "completed" and (
+        not detect or follow in ("completed", "not needed")
+    ):
+        session.udp = earlier
+        live.note(console, "UDP was scanned completely by the earlier run; not repeated.")
+        return
+    session.udp = discovery.udp(session, target, limits, authorize, ports=ports, detect=detect)
 
 
 def web_command(
@@ -1370,8 +1522,12 @@ def _single(
     dry_run: bool,
     preview: Callable[[], list[str]],
     work: Callable[[Session], object],
+    failed: Callable[[Session], bool] | None = None,
 ) -> None:
-    """Shared preview, audit and analysis for one explicit query command."""
+    """Shared preview, audit and analysis for one explicit query command.
+
+    ``failed`` says, after ``work``, that the command did not do what it was asked (exit 1).
+    """
     root, exists = _select_workspace(workspace, target)
     planned = preview()
     if dry_run:
@@ -1384,7 +1540,7 @@ def _single(
 
     def run() -> bool:
         work(session)
-        return False
+        return failed is not None and failed(session)
 
     _execute(session, run)
 
@@ -1442,22 +1598,76 @@ def udp_command(
     target: TargetArgument,
     workspace: SelectedWorkspace = None,
     dry_run: DryRun = False,
+    ports: Annotated[
+        str | None,
+        typer.Option(
+            "--ports",
+            help="UDP ports instead of Nmap's 1,000 most common: 'all', or e.g. 53,161,1000-2000.",
+        ),
+    ] = None,
+    service_detection: Annotated[
+        bool,
+        typer.Option(
+            "--service-detection/--no-service-detection",
+            help="nmap -sV on the UDP ports that answered or stayed silent (default: yes).",
+        ),
+    ] = True,
     max_rate: Annotated[
         int | None,
         typer.Option(
             "--max-rate",
             min=1,
             max=nmap_execution.UDP_MAX_RATE,
-            help="Accepted for compatibility and ignored: Nmap UDP scanning is disabled.",
+            help=f"Ceiling of UDP probes per second (default {nmap_execution.UDP_MAX_RATE}).",
         ),
     ] = None,
     load: Load = "normal",
+    no_sudo: NoSudo = False,
 ) -> None:
-    """Nmap UDP scanning is disabled: a conservative restriction of ZeroScope itself."""
+    """Scan the UDP ports with nmap -sU (reviewed payloads), then identify the ports that answer."""
+    elevation = None
     try:
-        raise nmap_execution.ExecutionError(nmap_execution.UDP_DISABLED)
+        budget = budgets.resolve(load)
+        limits = nmap_execution.Limits(
+            max_rate or min(budget.rate, nmap_execution.UDP_MAX_RATE), budget.parallelism
+        ).validate()
+        ranges = _udp_ports(ports)
+        elevation = privilege.resolve(nmap_execution.executable(), allow_sudo=not no_sudo)
+        selected = nmap_execution.plan(
+            target, nmap_execution.UDP, ports=ranges, limits=limits, elevation=elevation
+        )
+
+        def preview() -> list[str]:
+            lines = [nmap_execution.command_line(selected, elevation)]
+            if service_detection:
+                lines.append(_udp_detection_preview(selected.target, limits, elevation))
+            _planned(lines)
+            say(f"Scope: {_udp_scope(ranges)}")
+            say(f"UDP privileges: {elevation.mode}: {elevation.note}")
+            say(f"Timeout: {nmap_execution.timeout_for(nmap_execution.UDP, ranges)}s")
+            return lines
+
+        def work(session: Session) -> None:
+            session.elevation = elevation
+            session.udp = discovery.udp(
+                session,
+                selected.target,
+                limits,
+                lambda lines: _record_authorization(session.root, session.target, lines),
+                ports=ranges,
+                detect=service_detection,
+            )
+
+        def failed(session: Session) -> bool:
+            # Asked for UDP and got none: the exit status says so, unlike in ``scan``.
+            return session.udp is None or session.udp["status"] != "completed"
+
+        _single(selected.target, workspace, dry_run, preview, work, failed)
     except ERRORS as exc:
         show_error(exc)
+    finally:
+        if elevation is not None:
+            elevation.release()
 
 
 def banner_command(
@@ -1569,11 +1779,12 @@ def doctor(workspace: SelectedWorkspace = None) -> None:
                 warn(str(exc))
     say(f"TLS, greeting and SMB negotiation: Python ssl/socket; {ssl.OPENSSL_VERSION}")
     say(
-        "Nmap UDP scan: disabled; ZeroScope's own conservative restriction (effective payloads "
-        "not verified), not an OffSec rule. A question about UDP is pending with OffSec."
+        f"Nmap UDP scan (scan, udp): {nmap_execution.UDP_TOP_PORTS} most common ports with "
+        "reviewed payloads, then -sV on the ports that answered; raw sockets: "
+        + nmap_execution.privilege_note(binary)
     )
     say(
-        "UDP exception: scan sends one NetBIOS node status request (UDP 137) when 139 or 445 is "
+        "Other UDP: scan sends one NetBIOS node status request (UDP 137) when 139 or 445 is "
         "open; --skip netbios omits it. No SNMP or NFS query is ever sent."
     )
     words, source = wordlists.default_path()

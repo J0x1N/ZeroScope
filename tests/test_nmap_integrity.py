@@ -106,7 +106,7 @@ def test_another_version_is_refused(root, monkeypatch, version):
         (lambda d: (d / "nmap-service-probes").write_bytes(b"Probe TCP NULL q||\n"), "modified"),
         (lambda d: (d / "scripts" / "script.db").write_bytes(b"Entry {}\n"), "modified"),
         (lambda d: (d / "nmap-services").unlink(), "missing file nmap-services"),
-        (lambda d: (d / "nmap-os-db").write_bytes(b"x"), "unexpected file nmap-os-db"),
+        (lambda d: (d / "nmap-payloads").write_bytes(b"x"), "unexpected file nmap-payloads"),
     ],
 )
 def test_a_changed_data_directory_is_refused_and_not_repaired(root, monkeypatch, tamper, reason):

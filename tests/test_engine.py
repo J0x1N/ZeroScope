@@ -100,25 +100,7 @@ def test_sensitive_services_get_no_follow_up_query():
     assert sorted(port for port, _ in left) == [5000, 9100]
 
 
-# --- UDP --------------------------------------------------------------------------------------
-
-
-def udp_xml(states: dict[int, str]) -> bytes:
-    listed = "".join(
-        f'<port protocol="udp" portid="{number}"><state state="{state}"/></port>'
-        for number, state in states.items()
-    )
-    spec = ",".join(map(str, nmap_execution.UDP_PORTS))
-    return (
-        '<nmaprun scanner="nmap" start="1900000000">'
-        f'<scaninfo type="udp" protocol="udp" numservices="{len(nmap_execution.UDP_PORTS)}" '
-        f'services="{spec}"/><host><status state="up"/>'
-        f'<address addr="{TARGET}" addrtype="ipv4"/><ports>{listed}</ports></host>'
-        '<runstats><finished exit="success"/></runstats></nmaprun>'
-    ).encode()
-
-
-STATES = {53: "open", 123: "closed", 161: "open|filtered", 500: "filtered"}
+# --- SMB and UDP plans ------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -142,30 +124,46 @@ def test_smb_follows_what_answered(port, name, expected):
     assert any(step.kind == "smb" for step in steps) is expected
 
 
-def test_udp_plan_is_bounded_and_never_detects_versions():
+def test_udp_plan_is_bounded_and_never_scripts():
     selected = nmap_execution.plan(TARGET, "udp-common")
     arguments = list(selected.arguments)
     assert "-sU" in arguments and "-sV" not in arguments and "-sC" not in arguments
-    spec = arguments[arguments.index("-p") + 1]
-    assert ports.count(ports.parse(spec)) == len(nmap_execution.UDP_PORTS) <= 30
+    assert "--script" not in arguments and "-A" not in arguments and "-O" not in arguments
+    assert arguments[arguments.index("--top-ports") + 1] == "1000" and "-p" not in arguments
     assert int(arguments[arguments.index("--max-rate") + 1]) <= nmap_execution.UDP_MAX_RATE
+    # Nmap ends the scan itself a little before ZeroScope stops waiting for it.
+    limit = nmap_execution.UDP_TIMEOUT - nmap_execution.HOST_TIMEOUT_MARGIN
+    assert arguments[arguments.index("--host-timeout") + 1] == f"{limit}s"
+    assert arguments[-3:-1] == ["-oX", nmap_execution.XML_FILE]
 
 
-def test_udp_scan_is_refused_before_tools_run(root, monkeypatch):
-    calls = lab(monkeypatch, scanner(OPEN, SERVICES))
-    result = invoke("scan", TARGET, "--udp", "-w", str(root))
-    assert result.exit_code != 0
-    assert "UDP scanning is disabled" in " ".join(result.output.split())
-    assert calls == []
+def test_udp_ports_can_be_widened_and_the_time_follows():
+    ranges = ports.parse_list("161,53,1000-1099,100-120")
+    selected = nmap_execution.plan(TARGET, "udp-common", ports=ranges)
+    arguments = list(selected.arguments)
+    assert arguments[arguments.index("-p") + 1] == "53,100-120,161,1000-1099"
+    assert "--top-ports" not in arguments
+    assert nmap_execution.timeout_for("udp-common", ranges) == nmap_execution.UDP_SHORTEST_TIMEOUT
+    assert nmap_execution.timeout_for("udp-common", ports.ALL) == nmap_execution.UDP_LONGEST_TIMEOUT
+    assert nmap_execution.timeout_for("udp-common") == nmap_execution.UDP_TIMEOUT
+    assert ports.parse_list("ALL") == ports.ALL
+    for bad in ("", "0", "70000", "1-", "a,b", "5-3", "1,,2", "-1", "٣"):
+        with pytest.raises(ValueError):
+            ports.parse_list(bad)
+    with pytest.raises(nmap_execution.ExecutionError):
+        nmap_execution.plan(TARGET, "tcp-common", ports=ranges)
 
 
-def test_udp_command_is_disabled_without_suggesting_a_manual_bypass(root, monkeypatch):
-    calls = lab(monkeypatch, scanner(OPEN, SERVICES))
-    result = invoke("udp", TARGET, "-w", str(root))
-    assert result.exit_code != 0
-    assert "UDP scanning is disabled" in " ".join(result.output.split())
-    assert "sudo" not in result.output
-    assert calls == []
+def test_udp_detection_plan_probes_only_the_ports_it_is_given():
+    with pytest.raises(nmap_execution.ExecutionError, match="open ports"):
+        nmap_execution.plan(TARGET, "udp-service-detection")
+    selected = nmap_execution.plan(TARGET, "udp-service-detection", ports=((53, 53), (161, 161)))
+    arguments = list(selected.arguments)
+    assert "-sU" in arguments and "-sV" in arguments and "-sT" not in arguments
+    assert arguments[arguments.index("-p") + 1] == "53,161" and "--script" not in arguments
+    assert arguments[arguments.index("--host-timeout") + 1] == (
+        f"{nmap_execution.UDP_DETECTION_TIMEOUT - nmap_execution.HOST_TIMEOUT_MARGIN}s"
+    )
 
 
 def test_the_privilege_refusal_is_recognised():

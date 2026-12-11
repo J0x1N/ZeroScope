@@ -24,9 +24,10 @@ The planned `0.1.0` release is for authorized laboratories and development. For 
 setup, validation evidence and outstanding release checks, see
 [laboratory release readiness](docs/LAB_RELEASE_READINESS.md). No release has yet been published.
 
-**Release limitations:** NFS export enumeration, SNMP queries and Nmap UDP scanning are disabled
-as conservative project restrictions. Other active operations remain available, including a
-NetBIOS UDP 137 query. See the [UDP clarification](docs/OSCP_COMPLIANCE.md#udp-clarification).
+**Release limitations:** NFS export enumeration and SNMP queries are disabled as conservative
+project restrictions. Nmap UDP scanning is part of `scan` (and the `udp` command), with reviewed
+payloads and only that Nmap process elevated; see [UDP](#udp). A NetBIOS UDP 137 query is part of
+`scan`. See the [UDP clarification](docs/OSCP_COMPLIANCE.md#udp-clarification).
 TLS inspection does not validate certificate trust. Audit
 records may be incomplete, and redacted exports may still contain secrets. Windows ACLs are not
 verified automatically; inspect the workspace and its parent. The user-reported 937-test Kali run
@@ -171,13 +172,16 @@ or DNS answers are recorded but never queried.
 2. **Preview.** Scope, profile, available tools, exact Nmap arguments, explicitly requested
    queries and the catalogue of possible follow-ups. The command itself is the authorization, which
    is recorded in the audit log together with the displayed plan.
-3. **Port discovery** with the selected Nmap profile, `tcp-full` unless you choose another.
-4. **Service identification** (`nmap -sV`, reviewed probes only) on the ports found open, and
-   only on them. Nmap UDP scanning is disabled pending verification of its effective payloads.
+3. **UDP** (unless `--no-udp`), first of all so that sudo is asked once before any traffic: the
+   1,000 common ports, then the ports that answered. See [UDP](#udp).
+4. **Port discovery** with the selected Nmap profile, `tcp-full` unless you choose another, then
+   **service identification** (`nmap -sV`, reviewed probes only) on the TCP ports found open, and
+   only on them.
 5. **Follow-up selection** from the open ports, shown with their exact arguments and recorded as
    part of the authorization. There is no second question; use `--ports-only` or `--skip KIND` to
-   leave queries out. `--ports-only` rejects explicit service detection, UDP, web, TLS, domain,
-   wordlist, skip, reference and resume options that are incompatible with that scope.
+   leave queries out. `--ports-only` rejects explicit service detection, web, TLS, domain,
+   wordlist, skip, reference and resume options that are incompatible with that scope; UDP is
+   a port inventory and still runs, without its identification phase.
 6. **Queries**, one at a time; each result is imported and a failure does not discard earlier ones.
 7. **Analysis and overview.** The same deterministic analysis as `analyze`, then the overview
    described under [Terminal output](#terminal-output). A run summary (profile, outcome, duration,
@@ -313,7 +317,7 @@ bounds whatever is running.
 | Activity | `--load normal` (default) | `--load low` |
 | --- | --- | --- |
 | Nmap TCP discovery and identification | 500 probes/s, 32 awaiting an answer | 100 probes/s, 8 awaiting |
-| Nmap UDP profile | disabled | disabled |
+| Nmap UDP scan and identification | 100 probes/s, 32 awaiting | 100 probes/s, 8 awaiting |
 | Gobuster (in `scan` and in `web`) | 5 workers, 10 ms per worker | 2 workers, 100 ms per worker |
 | Pause between follow-up queries | none | 1 s |
 | `curl`, sockets, TLS, `dig`, `ldapsearch` | one request at a time; 10 s to connect, 30 s per request | same |
@@ -526,7 +530,7 @@ and review status.
 | `rdp` (scan) | the X.224 negotiation request, then only the TLS handshake | selected security layer, certificate; no CredSSP, NTLM or logon |
 | `rpc` (scan) | portmapper `DUMP`, what `rpcinfo -p` asks | registered programs, versions and ports |
 | `nfs` | disabled; no export query | historical imported records may remain |
-| `snmp` after Nmap UDP | not run because Nmap UDP is disabled | historical imported records may remain |
+| `snmp` after Nmap UDP | disabled; Nmap's reviewed SNMPv3 probe (no community string) is the only datagram ZeroScope lets Nmap send to 161 | historical imported records may remain |
 | `dns` | `dig` to the target over TCP with recursion disabled: reverse lookup, `SOA`/`NS` for `--domain`, and three AD SRV queries only with `--ad-srv` | status and records returned |
 | `ldap` | `ldapsearch -x` base-scope read of the rootDSE (anonymous bind), cleartext or `ldaps` (certificate not verified), fixed attribute list | naming contexts, host and server names, functional levels, SASL mechanisms, vendor |
 
@@ -535,16 +539,87 @@ widen a query. Nothing here reads directory entries, files or shares.
 
 ### UDP
 
-Nmap UDP scanning is disabled in both `scan --udp` and `udp`: the effective payload database
-has not been sufficiently verified. Existing UDP evidence can still be imported and inspected;
-its provenance and payloads may be unknown. This is a **conservative restriction of ZeroScope
-itself**, not an OffSec rule: whether the exam rules say anything about UDP has been put to OffSec
-and the reply is pending, so the existing UDP behaviour is unchanged until it arrives. Nothing in
-`--help`, `doctor` or the coverage offers UDP scanning as an option. It does not disable the
-separate NetBIOS node status request to UDP 137, which `scan` still sends when 139 or 445 is open
-(`--skip netbios` omits it); no SNMP or NFS query is ever sent, and the SNMP datagram code is
-refused at its execution point. The conservative exam recommendation excludes all active
-operations.
+`scan TARGET` includes the UDP stage by default, and `zeroscope udp TARGET` runs it alone. It is
+left out by `--no-udp` and, unless you add `--udp`, by the quick `tcp-basic` profile. It runs
+**first**, before any TCP traffic, for the reason given under Privileges.
+
+| Phase | Nmap arguments (`-Pn -n --disable-arp-ping` and the load ceilings omitted) | What it sends |
+| --- | --- | --- |
+| 1. Scan | `-sU -v --datadir DIR --host-timeout T --top-ports 1000` | Nmap's 1,000 most common UDP ports with the reviewed UDP payloads; no `-sV`, no NSE |
+| 2. Identify | `-sU -sV -v --datadir DIR --host-timeout T -p PORTS` | the reviewed UDP probes, only to the ports that were `open` or `open\|filtered`; no NSE |
+
+Phase 2 runs when service detection is on (the default; not with `--ports-only`,
+`--no-service-detection` or `tcp-basic`). It leaves out the ports ZeroScope never probes
+(printing, industrial and broker ports) and at most 100 ports are probed, confirmed-open ones
+first. `--udp-ports 53,161,1000-2000` (or `all`, which can take hours) replaces the top 1,000,
+and the `udp` command takes `--ports` the same way. The scan is capped at 100 probes per second.
+
+**Payloads and data files, checked before Nmap starts.** Since Nmap 7.94 the `-sU` payloads come
+from the `Probe UDP` lines of `nmap-service-probes`, which ZeroScope reduces to the reviewed UDP
+probes (no community string, file or access request) in a private directory inside the
+workspace. Before every run ZeroScope verifies the Nmap program and every data file against the
+SHA-256 values of the reviewed builds and requires that private directory to hold *every* file
+Nmap can request, so its search (`--datadir`, `NMAPDIR`, `~/.nmap`, then the installation) can
+never reach another one. `NMAPDIR` and the other variables that redirect Nmap are removed, and an
+unprivileged run is refused if `~/.nmap` holds a data table the directory does not replace. An
+unreviewed build (Homebrew's, a distribution's other version) is refused: UDP is not run and the
+reason is shown. Nmap's own `-v` report of where it read its files is still checked afterwards,
+as a second check and never the only one.
+
+**Privileges.** `nmap -sU` needs raw sockets. ZeroScope never runs as root and never elevates
+itself: Python, the database, the evidence and the reports stay with your user, and only the
+Nmap process that needs it gets privileges. Chosen without running anything:
+
+| Situation | What runs |
+| --- | --- |
+| ZeroScope was started as root by you | `nmap` directly |
+| Linux: the Nmap program has an effective `CAP_NET_RAW` file capability (checked from the file, the mount and the process: not `nosuid`, not `no_new_privs`, inside the bounding set) | `nmap --privileged ...` as you, no sudo |
+| Otherwise, with a real sudo (root-owned setuid) | `sudo -n -- nmap ...`: that one process |
+| Windows | no elevation: needs Npcap and the rights its installation requires |
+| `--no-sudo`, or nothing above applies | UDP is skipped, with the reason recorded; Nmap is not started |
+
+With sudo, the order is: local checks of Nmap and its data (no password yet, so an unusable
+build never asks for one), then `sudo -n -l -- nmap`; if a password is needed, sudo asks for it on
+the terminal, once, **before anything is sent**. sudo reads it, not ZeroScope. The scan itself
+always runs `sudo -n`, never prompting. The UDP stage runs first so the credentials exist only
+for it: while the first Nmap runs (it can outlast sudo's 15-minute cache, and a second one
+follows) the timestamp is refreshed with `sudo -n -v` once a minute; as soon as the last elevated
+Nmap has started, the renewal stops and credentials that ZeroScope asked for or refreshed are
+dropped (`sudo -k`). Credentials you had already made are left alone. Nothing is renewed during
+the TCP scan or the follow-up queries. ZeroScope creates no SUID file and no sudoers rule, and
+refuses a `sudo` that root did not install. The audit records the sudo binary and its SHA-256
+apart from Nmap's own arguments. Without a terminal, a needed password skips UDP with that reason
+and the TCP scan goes on.
+
+**Results.** The XML goes to a file ZeroScope creates before Nmap starts, so it stays yours even
+when Nmap runs as root; it is imported once and kept with Nmap's report and standard error, each
+with its SHA-256. The four states stay apart: `open` is an answer, `closed` an ICMP refusal,
+`filtered` an ICMP prohibition, and silence is `open|filtered`: never confirmed open. A service
+named for an `open|filtered` port stays tentative. Both phases are separate imports (the second
+is a service detection import), so coverage, provenance, product and version are those of the
+Nmap run that produced them. The report separates TCP from UDP, and its TCP statistics count TCP
+only.
+
+**Errors, time and cancellation.** Scan: 3,600 s (the top 1,000 take about 20 minutes against a
+Linux host that rate-limits ICMP); identification: 1,800 s; explicit ranges about 3.6 s per
+port, 600 s to 24 h. Nmap is given `--host-timeout` 60 s before ZeroScope's own limit, so an Nmap
+that ZeroScope can no longer stop (sudo cannot always be signalled) ends by itself, and a host
+that times out is never imported as an empty result. On a timeout or Ctrl+C the process gets
+SIGTERM (sudo relays it) and 10 s before SIGKILL; if it may still be running as root the message
+says so and how to check. A skipped, refused, failed or interrupted UDP step never discards TCP
+results: it is recorded with its reason and the overview lists "UDP requested but not scanned".
+`scan` exits 0 when UDP was skipped for lack of privileges; `zeroscope udp` exits 1.
+
+The NetBIOS node status request to UDP 137, which `scan` sends when 139 or 445 is open
+(`--skip netbios` omits it), is separate from this scan. No SNMP or NFS query is ever sent by
+ZeroScope itself, and the SNMP datagram code is refused at its execution point.
+
+**Validation status.** The behaviour above is covered by simulated tests. Against real Nmap it is
+checked by `scripts/lab/udp_loopback.sh` (a controlled UDP service on 127.0.0.1 only: arguments,
+sudo, cancellation, both time limits, orphan processes, evidence, report). Run it on each
+platform before relying on it: until it has been run there, that platform is not validated. On
+Windows (not validated), the operator needs Npcap installed, not restricted to administrators,
+or a terminal started as Administrator; ZeroScope does not elevate itself there.
 
 ### Windows and directory services
 
@@ -713,7 +788,7 @@ still produces a report with the evidence available. Dry runs produce no report.
 reports and notes are preserved. Export errors appear separately from the execution status,
 and `report prepare --run ID` can regenerate a report from its saved summary.
 
-The active single-purpose commands (`web`, `tls`, `banner`, `smb`, `dns`, `ldap`) keep their own output. `udp` is disabled.
+The active single-purpose commands (`web`, `tls`, `banner`, `smb`, `dns`, `ldap`, `udp`) keep their own output.
 
 ## Execution, evidence and audit
 

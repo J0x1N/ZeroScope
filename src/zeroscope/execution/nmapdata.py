@@ -15,8 +15,19 @@ reviewed build (``execution.nmapreleases``), and the private directory holds exa
 
 Nothing is written or modified by ZeroScope inside a probe: this only removes. Probes that a later
 Nmap adds, or whose payload it changes (PAYLOADS), are left out until they are reviewed.
-This filter does not establish which payload database a UDP scan would load. UDP scanning is
-disabled until its effective payloads can be verified.
+
+The UDP scan (``-sU``, with or without ``-sV``) uses the same directory. Since Nmap 7.94 both
+scans take their payloads from the ``Probe`` lines of ``nmap-service-probes`` (the old
+``nmap-payloads`` file is gone, and ``verify`` refuses one as unexpected), so only the reviewed
+UDP probes below can be sent.
+
+Which files Nmap reads is settled **before** it starts, not inferred from its output. It searches
+``--datadir`` first, then ``NMAPDIR``, then ``~/.nmap`` of the user it runs as, then the
+installation. ``restrict`` therefore requires the private directory to hold every data file Nmap
+can request (``REQUIRED``), so that the search never goes past ``--datadir``, and refuses to run
+if ``~/.nmap`` holds a data table the directory does not replace. ``NMAPDIR`` and the other
+variables that redirect Nmap are removed from its environment. Nmap's own ``-v`` report is still
+read after the run (``read_only_from``) as a second check, never as the only one.
 """
 
 import hashlib
@@ -45,6 +56,10 @@ DATA_FILES = (
     "nmap.xsl",
     "nse_main.lua",
 )
+# Every data file Nmap can request for a port scan, version detection and NSE start-up (-sV
+# always starts NSE). The private directory must hold all of them: whatever is missing from it
+# would be looked for in ``NMAPDIR``, ``~/.nmap`` and the installation.
+REQUIRED = (*DATA_FILES, SCRIPT_DB_FILE)
 LIBRARY_DIR = "nselib"  # only its ``*.lua`` modules: its data files are read by scripts alone
 MAX_FILE_BYTES = 20 * 1024 * 1024
 SHOWN_PROBLEMS = 5
@@ -427,6 +442,67 @@ def prepare(
         dict(release.programs),
         files,
     )
+
+
+def _user_data_dir() -> Path | None:
+    """``~/.nmap`` of the user Nmap would run as, found as Nmap finds it (not from ``$HOME``)."""
+    try:
+        import pwd
+
+        return Path(pwd.getpwuid(os.getuid()).pw_dir) / ".nmap"
+    except (ImportError, KeyError):
+        return None
+
+
+def stray_user_files(data: DataDirectory, user_dir: Path | None) -> list[str]:
+    """Data tables in ``~/.nmap`` that ``data`` does not replace: Nmap could read them instead.
+
+    Only the tables Nmap fetches by name count. ``scripts/`` and ``nselib/`` there do not: Nmap
+    reads scripts through ``scripts/script.db``, which is the private directory's empty one, and
+    a library only when a script asks for it. Operators keep their own scripts there.
+    """
+    if user_dir is None or not user_dir.is_dir():
+        return []
+    try:
+        names = {entry.name for entry in user_dir.iterdir() if entry.is_file()}
+    except OSError:
+        return []
+    return sorted(
+        name
+        for name in names
+        if (name.startswith("nmap-") or name in ("nse_main.lua", "nmap.xsl"))
+        and name not in data.files
+    )
+
+
+def restrict(data: DataDirectory, *, user_dir: Path | None = None, inspect_user_dir: bool) -> dict:
+    """Settle, before Nmap starts, that it can only read ZeroScope's reviewed data files.
+
+    ``inspect_user_dir`` is False when Nmap will run as another user (root through sudo): that
+    user's ``~/.nmap`` cannot be read here, is not writable by the user ZeroScope runs as, and
+    sits behind ``--datadir`` anyway. Returns what was checked, for the audit.
+    """
+    missing = [name for name in REQUIRED if name not in data.files]
+    if missing:
+        raise IntegrityError(
+            "ZeroScope's Nmap data directory lacks " + ", ".join(missing) + ", so Nmap could take "
+            "them from elsewhere; the run was not started."
+        )
+    stray = stray_user_files(data, user_dir or _user_data_dir()) if inspect_user_dir else []
+    if stray:
+        raise IntegrityError(
+            "~/.nmap holds data tables that ZeroScope's directory does not replace ("
+            + _listed(stray)
+            + "), so Nmap could read them instead of the reviewed ones; the run was not started."
+        )
+    return {
+        "required_files": list(REQUIRED),
+        "search_stops_at_datadir": True,
+        "nmapdir_in_environment": False,
+        "user_data_dir": "checked, nothing unshadowed"
+        if inspect_user_dir
+        else "not inspected: Nmap runs as another user",
+    }
 
 
 def _same_folder(reported: bytes, directory: Path) -> bool:

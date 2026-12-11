@@ -17,7 +17,6 @@ TARGET = "192.0.2.10"
     "extra",
     [
         ["--service-detection"],
-        ["--udp"],
         ["--web-url", "http://192.0.2.10"],
         ["--tls-port", "443"],
         ["--get"],
@@ -50,11 +49,8 @@ def test_ports_only_dry_run_has_no_follow_up_or_udp(tmp_path):
     assert not (tmp_path / "w").exists()
 
 
-def test_low_level_udp_and_nfs_are_refused_before_any_process_or_socket(tmp_path, monkeypatch):
+def test_low_level_nfs_is_refused_before_any_process_or_socket(tmp_path, monkeypatch):
     root = init_workspace(tmp_path / "w")
-    monkeypatch.setattr(nmap, "executable", lambda: pytest.fail("must not look up Nmap"))
-    with pytest.raises(ExecutionError, match="UDP scanning is disabled"):
-        nmap.run_operation(root, nmap.UDP, target=TARGET, authorized=True)
     with pytest.raises(ExecutionError, match="NFS export enumeration is disabled"):
         probes.run(root, TARGET, 20048, "nfs", authorized=True, variant="3")
 
@@ -113,6 +109,6 @@ def test_doctor_reports_the_actual_blocks(monkeypatch, tmp_path):
     result = CliRunner().invoke(app, ["doctor"])
     assert result.exit_code == 0, result.output
     output = " ".join(result.output.split())
-    assert "Nmap UDP scan: disabled" in output
-    assert "NFS export listing" in output
-    assert "UDP scan (optional)" not in output
+    assert "Nmap UDP scan (scan, udp): 1000 most common ports with reviewed payloads" in output
+    assert "then -sV on the ports that answered; raw sockets:" in output
+    assert "NFS export listing" in output and "No SNMP or NFS query is ever sent" in output

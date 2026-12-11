@@ -1,7 +1,7 @@
 # OSCP+ compliance
 
-> **Conservative hardening:** NFS export enumeration, SNMP queries and Nmap UDP scanning are
-> disabled. The UDP restriction belongs to ZeroScope. See the [UDP clarification](#udp-clarification)
+> **Conservative hardening:** NFS export enumeration and SNMP queries are disabled. Nmap UDP
+> scanning is part of `scan`, with reviewed payloads. See the [UDP clarification](#udp-clarification)
 > for the distinction between the public rules, the reported ticket and the implementation.
 > `--ports-only` rejects incompatible active options. Other active operations remain available,
 > so there is no verified isolated local-only variant and ZeroScope should not be used during
@@ -189,7 +189,8 @@ arguments. This is the complete catalogue; no command accepts free-form tool arg
 | --- | --- |
 | Nmap `tcp-full` (default), `tcp-common`, `tcp-basic` | TCP connect scan at no more than 500 probes/s and 32 outstanding (configurable); no NSE, UDP or OS detection |
 | Nmap service identification | `-sT -sV --datadir` on the open ports only: reviewed probes, no NSE script ([review](#nmap-version-detection-review)); on by default except for `tcp-basic` and `--ports-only` |
-| Nmap UDP profile | Disabled: ZeroScope's own conservative restriction (effective payloads not verified), not an OffSec rule. The `udp` command, `scan --udp` and the execution point refuse it |
+| Nmap UDP scan | `scan` (unless `--no-udp`) and `udp`: `-sU -v --datadir --host-timeout --top-ports 1000` (or `-p` ranges you name), at most 100 probes/s, reviewed payloads from the reduced `nmap-service-probes`, verified before the run and confirmed from Nmap's `-v` report; no `-sV`, no NSE. Raw sockets from root, file capabilities or `sudo -n` for that one process |
+| Nmap UDP identification | `-sU -sV -v --datadir --host-timeout -p PORTS` on the UDP ports that answered or stayed silent (at most 100, none of the sensitive ports): reviewed UDP probes only, no NSE |
 | curl | `HEAD /`, `GET /`, `GET /robots.txt`, `OPTIONS /`; no redirects |
 | curl, redirect targets | `HEAD` of the same-origin redirect targets of stored pages. Scripts and source maps are never requested |
 | curl, content and references | only with `--check-references`: `GET /sitemap.xml`, `/.well-known/security.txt`, one path that should not exist, and links and listed or API-looking paths. No query strings, form targets, write operations or action-like names; at most 500 per origin by default |
@@ -235,7 +236,7 @@ listing are disabled. The test descriptions below include historical results fro
 | RPC / NFS | registered programs | portmapper `DUMP`; NFS export listing disabled | logged | nothing is mounted or read; MS-RPC endpoints are not queried | RPC real; NFS tests are historical |
 | RDP | security layer, certificate | negotiation and handshake | logged connection | no logon; Nmap names xrdp "Microsoft Terminal Service", so that product name is not proof of Windows | real (xrdp) and fictional |
 | WinRM | HTTP headers, authentication offered | web queries without enumeration | logged | no request to the WS-Management service itself | unit |
-| SNMP | historical engine ID and vendor number | not run after UDP: Nmap UDP is disabled | historical data may remain | no community, user or object read | historical (Net-SNMP) |
+| SNMP | historical engine ID and vendor number | not run after UDP: SNMP queries are disabled | historical data may remain | no community, user or object read | historical (Net-SNMP) |
 | Databases | product/version when a probe matches | Nmap probes (for example Redis `INFO`, memcached `stats`, MongoDB status, MS SQL pre-login, Oracle TNS version) | logged connection; these read server status without credentials | no login, no queries | real (MariaDB, PostgreSQL, Redis, memcached); others not tested |
 | TLS | protocol, cipher, certificate | one handshake | logged | trust is not verified | real (OpenLDAP, Postfix, Dovecot) and fictional |
 
@@ -342,7 +343,6 @@ attack or test credentials, spoof or poison, generate payloads, or integrate AI 
 | NSE scripts, including the `version` category | selection by ZeroScope is not possible for `version`; none is available to the run |
 | Nmap probes outside the fixed list | some ask a server to compile, print, list jobs or log in; the rest were not reviewed |
 | Version probes and queries on sensitive ports and services | printers print what they receive; controllers and brokers can be disturbed or disclose messages |
-| Nmap UDP scanning | ZeroScope's own conservative restriction: the effective payload database has not been verified. Not an OffSec rule ([UDP clarification](#udp-clarification)) |
 | SNMP queries (discovery and reads) | no datagram is sent; the discovery code is refused at its execution point. Reads would also require a community string or a user |
 | SNMP reads (any OID) | require a community string or a user; supplying or guessing one is credential testing |
 | SMB shares, users, anonymous sessions; NTLM or CredSSP messages | access through a session, or authentication |
@@ -373,11 +373,23 @@ enumeration under the general exam rules, with no additional UDP-specific restri
 Spoofing and poisoning remain prohibited. The private reply was supplied as a summary and
 was not independently examined. It is general exam guidance and does not approve ZeroScope.
 
-Nmap UDP scanning, SNMP queries, NFS export enumeration and NSE remain blocked.
-The existing NetBIOS node-status query on UDP 137 remains a separate active operation. Its
-scope and conditions are unchanged. This revision only presents existing records and verified
-stored Nmap XML. It adds no privilege elevation or active validation. **Do not use ZeroScope
-during the OSCP+ exam.**
+**What is ZeroScope's own restriction and what is OffSec's.** Per the reported reply, standard
+Nmap UDP scanning and service/version detection are not prohibited. ZeroScope therefore runs
+`nmap -sU` on the 1,000 most common UDP ports in `scan`, and `-sV` on the UDP ports that answered.
+What it still refuses is its own conservative hardening, not an OffSec rule: NSE scripts, SNMP
+queries (community strings), NFS export enumeration, any probe that was not reviewed, and version
+probes to printing, industrial and broker ports. What OffSec prohibits, and ZeroScope does not do
+in any case: spoofing and poisoning, automatic exploitation, credential attacks and brute force,
+restricted automatic vulnerability scanners, chatbots and LLMs, and any scope beyond the one
+authorized IP. The UDP stage widens neither the target nor the techniques.
+
+Nmap needs raw sockets for `-sU`. ZeroScope does not run as root: only the Nmap process that
+needs it is elevated (file capabilities if the installed Nmap has them, otherwise `sudo -n`),
+sudo reads the password itself and before any traffic, the credentials are dropped when the last
+elevated Nmap has started, and ZeroScope creates no SUID file and no sudoers rule (see
+[UDP in the README](../README.md#udp)). The existing NetBIOS node-status query on UDP 137 remains
+a separate active operation; its scope and conditions are unchanged. **Do not use ZeroScope
+during the OSCP+ exam**; this change does not alter that recommendation.
 
 ### Privilegios de Nmap y trabajo con evidencias UDP
 
@@ -385,9 +397,18 @@ En Kali, el escaneo UDP de Nmap requiere acceso a sockets sin procesar. Habitual
 proporciona una cuenta con privilegios o una instalación de Nmap a la que el sistema ya
 otorga las capacidades adecuadas. En Windows, el acceso depende de la instalación de Npcap
 y de sus permisos. Si Npcap está restringido a administradores, una cuenta ordinaria no
-tiene ese acceso sin autorización del sistema. Esta revisión no ejecutó Nmap en Kali ni
-Windows y no verificó permisos en esos sistemas. La limitación también está descrita en la
-comprobación local de privilegios del proyecto.
+tiene ese acceso sin autorización del sistema. ZeroScope no se eleva a sí mismo: si no es root
+ni Nmap tiene `CAP_NET_RAW` con `--privileged`, ejecuta solo ese proceso como `sudo -n -- nmap`;
+la contraseña, si hace falta, la pide y la lee sudo antes de cualquier tráfico, y `--no-sudo`
+lo evita. Las credenciales de sudo solo existen mientras la etapa UDP las necesita y se
+descartan (`sudo -k`) en cuanto arranca el último Nmap elevado; ZeroScope no crea reglas de
+sudoers ni archivos SUID, y no mantiene credenciales durante el escaneo TCP. En Windows no hay
+elevación: hace falta Npcap instalado y sin restricción a administradores, o una terminal
+iniciada como Administrador. Esta revisión no ejecutó Nmap en Kali ni Windows y no verificó
+permisos en esos sistemas: `scripts/lab/udp_loopback.sh` valida el comportamiento con Nmap real
+contra servicios UDP propios en 127.0.0.1, y hasta que se ejecute en una plataforma esa
+plataforma no está validada. La limitación también está descrita en la comprobación local de
+privilegios del proyecto.
 [Opciones de escaneo de Nmap](https://nmap.org/book/man-port-scanning-techniques.html),
 [guía de Npcap](https://npcap.com/guide/npcap-users-guide.html).
 
@@ -459,13 +480,14 @@ in an exam is the candidate's determination**; each one can be turned off.
 
 ## Advanced reconnaissance review
 
-Historical review; Nmap UDP is now disabled. This review **changed network behaviour**:
+Historical review; its UDP profile has since been replaced (see the
+[UDP clarification](#udp-clarification)). This review **changed network behaviour**:
 
 | Change | Traffic | Safeguard |
 | --- | --- | --- |
 | Version detection without NSE | fewer packets than before | reduced data directory, preflight |
 | New pre-authentication queries (mail upgrade, RDP, RPC, NetBIOS, LDAPS rootDSE) | a few packets per matching port | fixed bytes, `--skip KIND`, sensitive ports excluded |
-| Optional UDP profile | 22 ports, once, on request | no elevation, 100 probes/s, reviewed payloads |
+| Optional UDP profile (replaced) | 22 ports, once, on request | no elevation, 100 probes/s, reviewed payloads |
 | Load budget and `--load low` | lower on request | one tool at a time |
 | `--resume` | only what was missing | read from the audit record of the earlier run |
 
@@ -475,14 +497,15 @@ observation is classified as a vulnerability.
 
 ## Enumeration depth and precision review
 
-Historical review; NFS exports and Nmap UDP are now disabled. This review **changed network behaviour**:
+Historical review; NFS exports and SNMP queries are now disabled, and Nmap UDP runs as the
+[UDP clarification](#udp-clarification) describes. This review **changed network behaviour**:
 
 | Change | Traffic | Safeguard |
 | --- | --- | --- |
 | Content files and page resources | a few `GET` per web origin | same origin, no query, bounded, stops on 429 or three failures; `--skip web` |
 | `--check-references` | one `GET` per referenced path | only on request; forms, writes and action names never requested |
 | NFS export list | one call after `rpc` | `--skip nfs` |
-| SNMPv3 engine discovery | one datagram | only after an answered `--udp` scan; `--skip snmp` |
+| SNMPv3 engine discovery (since disabled) | one datagram | only after an answered UDP scan; `--skip snmp` |
 | `web` uses the load budget | less than before | same ceilings as `scan` |
 
 The resource map, the correlation of services, the capture imports and the coverage verdict send
@@ -549,7 +572,7 @@ error. Tracing Nmap 7.94 showed that the earlier two-file directory left `nmap-s
 `nmap-protocols`, `nse_main.lua` and NSE libraries (code that runs even with no script loaded) to
 the installation.
 
-**Reviewed builds.** Version detection runs only with one of these builds. Nmap UDP scanning is disabled:
+**Reviewed builds.** Version detection and the Nmap UDP scan run only with one of these builds:
 
 | Build | Provenance checked on 8 December 2026 |
 | --- | --- |

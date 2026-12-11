@@ -2,6 +2,25 @@
 
 ## 0.1.0 — pending publication
 
+- `scan` includes Nmap UDP by default: `-sU --top-ports 1000` with reviewed payloads, then
+  `-sU -sV` on the UDP ports that answered or stayed silent (reviewed probes, no NSE). `--no-udp`
+  and the `tcp-basic` profile leave it out, `--udp-ports` widens it, `zeroscope udp` runs it
+  alone. The UDP stage runs first; both phases are separate imports with their own evidence and
+  hashes, and `open|filtered` is never reported as open.
+- Privileges are the least that works and only for Nmap: root, verified file capabilities
+  (`--privileged`), or `sudo -n -- nmap` for that process; ZeroScope never runs as root. sudo asks
+  for the password once, before any traffic. The earlier keep-alive that held credentials through
+  the whole scan is gone: they are renewed only while the first elevated Nmap runs and dropped
+  when the last has started. Without privileges UDP is skipped with the reason and TCP goes on.
+- Nmap's data selection is restricted before the run, not inferred from its output: the private
+  data directory must hold every file Nmap can request, `NMAPDIR` is removed, and an unprivileged
+  run is refused if `~/.nmap` holds a data table that directory does not replace. An unreviewed
+  build never runs UDP, and no password is asked for it. `-v`'s report is still checked after.
+- UDP has its own time limits (3,600 s for the scan, 1,800 s for identification) and Nmap gets
+  `--host-timeout` 60 s earlier, so an Nmap that cannot be signalled ends by itself; a host that
+  timed out is never imported. A stopped elevated Nmap gets SIGTERM before SIGKILL, and a
+  possibly orphaned root process is reported. `scripts/lab/udp_loopback.sh` validates this with
+  real Nmap on loopback.
 - Imported UDP port states, source-reported services, descriptive results and verified XML ranges
   are visible in terminal views and exports. Manual DNS imports distinguish an explicitly
   recorded transport from an unknown one.

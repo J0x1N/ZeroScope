@@ -95,8 +95,7 @@ def test_the_plan_is_short_and_says_what_is_not_done(tmp_path, monkeypatch):
     assert "one literal IP; no other address is contacted" in output
     assert "no -sV, no NSE" in output and "Then, on open ports only: web, tls" in output
     flat = " ".join(output.split())
-    assert "tcp-full" in output and "Nmap UDP scanning is disabled" in flat
-    assert "not an OffSec rule" in flat
+    assert "tcp-full" in output and "No Nmap UDP scan (" in flat
     basic = invoke(["scan", TARGET, "--dry-run", "--profile", "tcp-basic"]).output
     assert "tcp-basic checks 16 ports" in basic and "--profile tcp-common" in basic
     assert "No --wordlist" in output

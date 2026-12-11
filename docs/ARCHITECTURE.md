@@ -342,7 +342,8 @@ as lines, never with live-updating widgets.
 | `execution.sensitive` | One list of ports and answering services that get no probe and no query |
 | `execution.metadata` | Fixed pre-authentication exchanges (mail upgrade, RDP, RPC, NetBIOS) and their bounded parsers |
 | `execution.selection` | Chooses queries by what answered, else by port number; the extension point for a new protocol family |
-| `execution.budget` | One load budget from which Nmap and Gobuster take their ceilings, in `scan` and standalone `web`; Nmap UDP scanning is disabled |
+| `execution.budget` | One load budget from which Nmap and Gobuster take their ceilings, in `scan` and standalone `web`; the Nmap UDP scan is capped at 100 probes/s |
+| `execution.privilege` | How the Nmap UDP processes get raw sockets with the least privilege: root, verified file capabilities, `sudo -n` for that process only, none; the sudo credentials' lifetime (asked once before any traffic, renewed only while the first elevated process runs, dropped after the last has started) |
 
 A new protocol family needs a fixed operation (no free arguments), a parser with bounds, a
 selection rule, a side-effect entry in the compliance matrix and a test against a stand-in and,

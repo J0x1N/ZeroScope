@@ -11,7 +11,8 @@
 - Audit discrepancy inspection and append-only reconciliation, with explicit limitations on
   completeness, integrity and the confidentiality of exports.
 - Existing bounded operations for authorized labs and a synthetic loopback lab. NFS export
-  enumeration and Nmap UDP scanning are disabled; the application is not isolated from networks.
+  enumeration is disabled; Nmap UDP scanning runs with reviewed payloads and only Nmap elevated; the
+  application is not isolated from networks.
 - POSIX private creation defaults and inspection of existing permissions, with no automatic repair.
 - Documentation, version-pinned dependencies and the user-reported Kali test record linked to
   the commit on which it ran. The later lab harness correction awaits end-to-end validation.

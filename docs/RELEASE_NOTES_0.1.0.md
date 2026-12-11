@@ -19,10 +19,11 @@ OffSec ticket shared by the user provides general conditional guidance, not proj
 
 ## Known limitations
 
-- NFS export enumeration, SNMP queries and Nmap UDP scanning are disabled. The UDP restriction is
-  ZeroScope's own conservative choice, not an OffSec rule; a question about UDP is pending with
-  OffSec and nothing UDP-related changes until it answers. `--ports-only` rejects incompatible
-  options including `--resume`. Other operations can contact a target, including a separate
+- NFS export enumeration and SNMP queries are disabled. Nmap UDP scanning is part of `scan` (the
+  1,000 common UDP ports with reviewed payloads, then `-sV` on the ports that answered); only that
+  Nmap process is elevated, through file capabilities or `sudo -n`, never ZeroScope itself.
+  `scripts/lab/udp_loopback.sh` validates it with real Nmap; a platform where it has not been
+  run is not validated. `--ports-only` rejects incompatible options including `--resume`. Other operations can contact a target, including a separate
   NetBIOS UDP query (UDP 137), so the application is not a network-isolated evidence organizer.
 - Scripts and source maps are never downloaded. Some web bodies are still kept (`GET /` and
   `GET /robots.txt` by default; none with `--metadata-only`). ZeroScope has no deletion command:

@@ -96,7 +96,15 @@ def _bytes(value: bytes | str | None) -> bytes:
     return (value or "").encode("utf-8", errors="replace")
 
 
-def _stop(process) -> tuple[bytes, bytes]:
+def _stop(process, grace: float = 0) -> tuple[bytes, bytes]:
+    """Stop a child. With ``grace``, ask it to end first (SIGTERM) and wait that long."""
+    if grace:
+        try:
+            process.terminate()
+            stdout, stderr = process.communicate(timeout=grace)
+            return _bytes(stdout), _bytes(stderr)
+        except (subprocess.TimeoutExpired, OSError, ValueError):
+            pass  # still running, or not ours to signal: SIGKILL below
     try:
         process.kill()
     except OSError:
@@ -155,6 +163,15 @@ class Bounded:
 
     def kill(self) -> None:
         self._process.kill()
+
+    def terminate(self) -> None:
+        """SIGTERM, which sudo relays to the command it runs; SIGKILL would orphan it."""
+        getattr(self._process, "terminate", self._process.kill)()
+
+    @property
+    def draining(self) -> bool:
+        """A process (a grandchild, such as the Nmap that sudo started) still holds the pipes."""
+        return any(thread.is_alive() for thread in self._threads)
 
     def communicate(
         self,

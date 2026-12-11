@@ -81,6 +81,30 @@ def parse(text: str) -> Ranges:
     return check(tuple(items)) if items else ()
 
 
+MAX_LISTED = 256
+
+
+def parse_list(text: str) -> Ranges:
+    """Ports as an operator writes them: ``53,161,1000-2000`` or ``all``, in any order."""
+    if text.strip().lower() == "all":
+        return ALL
+    items = [item.strip() for item in text.split(",")]
+    if not 1 <= len(items) <= MAX_LISTED:
+        raise ValueError(f"give between 1 and {MAX_LISTED} ports or ranges")
+    ranges = []
+    for item in items:
+        bounds = item.split("-")
+        if len(bounds) not in (1, 2) or not all(
+            part.isascii() and part.isdigit() and len(part) <= 5 for part in bounds
+        ):
+            raise ValueError(f"{item!r} is not a port or a range of ports")
+        first, last = int(bounds[0]), int(bounds[-1])
+        if not 1 <= first <= last <= 65535:
+            raise ValueError(f"{item!r} is outside 1-65535")
+        ranges.append((first, last))
+    return merge(ranges)
+
+
 def split(ranges: Ranges, size: int) -> list[Ranges]:
     """Cut one range list into blocks of at most ``size`` ports each."""
     blocks: list[Ranges] = []

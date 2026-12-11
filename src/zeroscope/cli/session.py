@@ -222,7 +222,8 @@ class Session:
         self.greeted: set[int] = set()  # ports whose server spoke first
         self.throttled: set[str] = set()  # web origins that asked to be queried less
         self.operations: dict[tuple[str, int], dict] = {}  # what applies to which port
-        self.udp: dict | None = None  # historical UDP coverage in recorded runs
+        self.udp: dict | None = None  # what the Nmap UDP scan of this run covered
+        self.elevation = None  # how the Nmap UDP process gets raw sockets (execution.privilege)
         self.budget = None  # the load budget of a scan (execution.budget)
         self.pause = 0.0  # seconds between follow-ups under a reduced load budget
         self.check_references = False  # request what stored pages link to, not only scripts

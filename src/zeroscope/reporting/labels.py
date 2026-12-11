@@ -123,6 +123,7 @@ _GAPS: Sequence[tuple[re.Pattern[str], Callable[[re.Match[str]], str]]] = tuple(
             lambda m: "algunos resultados TCP cerrados o filtrados son poco fiables",
         ),
         (r"UDP not scanned", lambda m: "UDP no examinado"),
+        (r"UDP requested but not scanned", lambda m: "UDP solicitado pero no examinado"),
         (
             r"UDP coverage is limited to the ranges of each import\.",
             lambda m: "Cobertura UDP limitada a los rangos de cada importación.",
