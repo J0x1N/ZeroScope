@@ -15,6 +15,7 @@ from zeroscope.cli.main import app
 from zeroscope.cli.session import Record, Session
 from zeroscope.core.observations import ImportDataError, Observations
 from zeroscope.core.workspace import init_workspace
+from zeroscope.reporting import reports
 from zeroscope.reporting.audit import digest, read_events, record_event
 from zeroscope.reporting.reports import report, write_managed
 from zeroscope.reporting.runs import select_run
@@ -120,6 +121,33 @@ def test_incomplete_or_invalid_run_selection_does_not_infer_membership(tmp_path)
     assert not list((root / "reports").glob("*.md"))
 
 
+def test_manifest_includes_all_and_only_summaries_in_selected_run_group(tmp_path):
+    root = init_workspace(tmp_path / "work")
+    group = uuid.uuid4().hex
+    identifiers = [uuid.uuid4().hex for _ in range(4)]
+    for identifier, target, report_group in (
+        (identifiers[0], synthetic.TARGET, group),
+        (identifiers[1], synthetic.TARGET, group),
+        (identifiers[2], synthetic.TARGET, uuid.uuid4().hex),
+        (identifiers[3], "192.0.2.99", group),
+    ):
+        record_event(
+            root,
+            {
+                "event_id": identifier,
+                "operation": "run-summary",
+                "target": target,
+                "report_group": report_group,
+            },
+        )
+    assert prepare(root, "--run", identifiers[0]).exit_code == 0
+    manifest = (root / "reports" / f"run-{synthetic.TARGET}-(1).evidence.md").read_text(
+        encoding="utf-8"
+    )
+    assert all(identifier in manifest for identifier in identifiers[:2])
+    assert all(identifier not in manifest for identifier in identifiers[2:])
+
+
 def test_historical_reports_preserve_personal_files_and_previous_hashes(tmp_path):
     root = synthetic.populate(tmp_path / "work")
     personal = root / "reports" / "report.md"
@@ -157,6 +185,43 @@ def test_failed_atomic_publication_keeps_the_existing_managed_note(tmp_path, mon
     with pytest.raises(ImportDataError, match="simulated publication failure"):
         write_managed(note, "updated")
     assert note.read_bytes() == before and list(tmp_path.iterdir()) == [note]
+
+
+def test_managed_update_compares_matching_stat_sources(tmp_path, monkeypatch):
+    note = tmp_path / "note.md"
+    write_managed(note, "original")
+    note.write_text("personal\n" + note.read_text(), encoding="utf-8")
+    fstat = os.fstat
+
+    class DescriptorStat:
+        def __init__(self, value):
+            self.value = value
+            self.st_ino = value.st_ino + 1
+
+        def __getattr__(self, name):
+            return getattr(self.value, name)
+
+    monkeypatch.setattr(os, "fstat", lambda fd: DescriptorStat(fstat(fd)))
+    write_managed(note, "updated")
+    assert "personal\n" in note.read_text(encoding="utf-8")
+    assert "updated" in note.read_text(encoding="utf-8")
+
+
+def test_managed_update_rejects_concurrent_edit(tmp_path, monkeypatch):
+    note = tmp_path / "note.md"
+    write_managed(note, "original")
+    open_private = reports.open_private
+
+    def edit_during_staging(path):
+        note.write_text(note.read_text(encoding="utf-8") + "personal edit\n", encoding="utf-8")
+        return open_private(path)
+
+    monkeypatch.setattr(reports, "open_private", edit_during_staging)
+    with pytest.raises(ImportDataError, match="note changed"):
+        write_managed(note, "updated")
+    assert "personal edit" in note.read_text(encoding="utf-8")
+    assert "updated" not in note.read_text(encoding="utf-8")
+    assert list(tmp_path.iterdir()) == [note]
 
 
 def test_automatic_reports_preserve_history_and_reuse_manual_export(tmp_path, monkeypatch, capsys):

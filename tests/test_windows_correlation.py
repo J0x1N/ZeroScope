@@ -113,7 +113,7 @@ def test_disagreement_and_udp_kerberos_remain_visible():
         response("dns-reverse", 53, "answer", "10.2.0.192.in-addr.arpa. 60 IN PTR other.lab.test."),
     ]
     found = windows.build(ports, responses, [], [], target="192.0.2.10")
-    assert found.datagrams == [(88, "Kerberos", "confirmed as kerberos-sec (Nmap probe)")]
+    assert found.datagrams == [(88, "Kerberos", "reported as kerberos-sec (Nmap probe)")]
     assert found.controller_status == "unknown"
     assert any("dc.lab.test" in item and "other.lab.test" in item for item in found.conflicts)
 

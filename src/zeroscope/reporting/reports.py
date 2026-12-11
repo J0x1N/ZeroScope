@@ -1411,7 +1411,10 @@ def report(
         label("Detalle por servicio", "Service details"),
         *service_details,
         (
-            label("TLS en otros puertos observados", "TLS on other observed ports"),
+            label(
+                "TLS en otros puertos observados (certificado no verificado)",
+                "TLS on other observed ports (certificate not verified)",
+            ),
             _table(
                 label(
                     "Objetivo|Puerto|Protocolo|Cifrado|Huella del certificado|Evidencia",
@@ -1860,13 +1863,22 @@ def write_managed(
         stamp = None
         text = block + "\n"
         try:
+            path_stamp = _file_stamp(path.lstat())
             existing_file = open_existing(path)
         except FileNotFoundError:
             existing_file = None
         if existing_file is not None:
             with existing_file as stream:
-                stamp = _file_stamp(os.fstat(stream.fileno()))
+                descriptor_stamp = _file_stamp(os.fstat(stream.fileno()))
                 existing = stream.read().decode("utf-8")
+                if _file_stamp(os.fstat(stream.fileno())) != descriptor_stamp:
+                    raise OSError("The note changed while exporting; retry after saving its edits.")
+            reject_symlinks(path)
+            if _file_stamp(path.lstat()) != path_stamp:
+                raise OSError("The note changed while exporting; retry after saving its edits.")
+            # Windows may report different inode or timestamp values for fstat and lstat.
+            # Compare each kind of metadata only with another reading of the same kind.
+            stamp = path_stamp
             if create_only:
                 if existing == text:
                     return
