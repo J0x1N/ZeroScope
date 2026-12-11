@@ -1,6 +1,7 @@
 import re
 import sqlite3
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 
 import overview_data as synthetic
@@ -10,7 +11,7 @@ from typer.testing import CliRunner
 from zeroscope.cli.main import app
 from zeroscope.core.observations import ImportDataError
 from zeroscope.core.workspace import init_workspace
-from zeroscope.parsers import gobuster
+from zeroscope.parsers import curl, gobuster
 from zeroscope.reporting.audit import read_events, record_event
 from zeroscope.reporting.reports import BEGIN, END, export_obsidian, md, report, write_managed
 from zeroscope.storage.database import DATABASE
@@ -24,7 +25,7 @@ def test_report_legacy_import_and_integrity(tmp_path):
     output = report(root)
     assert "Evidencias y referencias" in output
     assert "| verificada |" in output
-    assert "históricos" in output
+    assert "Alcance y cobertura" in output
     with sqlite3.connect(root / ".zeroscope" / "zeroscope.sqlite3") as connection:
         connection.execute("UPDATE imports SET original = ?", (b"altered",))
     assert "| ERROR |" in report(root)
@@ -41,13 +42,13 @@ def test_report_starts_with_incidents_and_links_evidence_without_rewriting_it(tm
     assert read_events(root) == events
     assert re.findall(r"^## (.+)$", document, re.M) == [
         "Executive summary",
-        "Scope and coverage",
         "Ports and services",
-        "Products and versions",
-        "Key findings",
         "Web enumeration",
-        "Evidence and references",
+        "Service details",
+        "Key findings",
+        "Scope and coverage",
         "Incomplete operations",
+        "Evidence and references",
         "Limitations",
     ]
     assert "HTTP Server \\#7" in document and "product/version declared" in document
@@ -101,7 +102,6 @@ def test_obsidian_uses_semantic_callouts_and_preserves_ordinary_markdown(tmp_pat
     overview = export_obsidian(root, vault, None, "en")
     assert overview.parent.name == synthetic.TARGET
     decorated = overview.read_text(encoding="utf-8")
-    assert "> [!info] Context" in decorated
     assert "> [!success] Confirmed" in decorated
     assert "> [!warning] Incomplete or tentative" in decorated
     assert "> [!warning] Incomplete coverage" in decorated
@@ -121,7 +121,7 @@ def test_obsidian_uses_semantic_callouts_and_preserves_ordinary_markdown(tmp_pat
 
     plain = report(root, language="en")
     assert "[!" not in plain and "| Protocol confirmed |" in plain and "| OK |" in plain
-    assert re.findall(r"\b[0-9a-f]{64}\b", plain)
+    assert not re.findall(r"\b[0-9a-f]{64}\b", plain)
     with closing(sqlite3.connect(root / DATABASE)) as connection, connection:
         connection.execute("UPDATE imports SET original = ? WHERE id = 4", (b"altered",))
     changed = report(root, language="en", obsidian=True, evidence_href="Evidence/manifest.md")
@@ -191,17 +191,19 @@ def table_cells(document: str) -> list[list[list[str]]]:
     return tables
 
 
-def test_repetitive_http_answers_share_one_row_and_pending_references_are_listed(tmp_path):
+def test_every_path_is_listed_even_when_answers_repeat(tmp_path):
     root = synthetic.populate(tmp_path / "work")
     document = report(root, language="en")
     web = document.split("## Web enumeration", 1)[1].split("\n## ", 1)[0]
     same = [line for line in web.splitlines() if "4242 bytes" in line]
-    assert len(same) == 1 and "8 paths: /page00, /page01" in same[0] and "/page07" in same[0]
-    assert "ambiguous" in same[0]
-    assert len([line for line in web.splitlines() if "/page0" in line]) == 1
-    forbidden = [line for line in web.splitlines() if "| 403 " in line]
-    assert not forbidden
-    assert any("2 paths: /backup, /\\.htaccess" in line for line in web.splitlines())
+    assert len(same) == 8
+    assert all(
+        f"| /page{number:02d} |" in row and "ambiguous" in row for number, row in enumerate(same)
+    )
+    forbidden = [line for line in web.splitlines() if "HTTP 403" in line]
+    assert "### 403 responses" in web and len(forbidden) == 2
+    assert any(r"/\.htaccess" in row for row in forbidden)
+    assert any("/backup" in row for row in forbidden)
     assert any(
         "Referenced, not requested" in line and "/sitemap" in line for line in web.splitlines()
     )
@@ -251,8 +253,8 @@ def test_summary_separates_confirmed_incomplete_and_failed_without_repeating_tab
     summary = document.split("## Executive summary", 1)[1].split("\n## ", 1)[0]
     assert "[!success] Confirmed" in summary and "[!warning] Incomplete or tentative" in summary
     assert "[!danger]" not in summary
-    assert "5 of 6 open ports with a protocol confirmed" in summary
-    assert not re.search(r"\b\d+/tcp\b", summary) and "|" not in summary
+    assert "5 of 6 recorded open ports with a protocol confirmed" in summary
+    assert "22/tcp SSH OpenSSH" in summary and "|" not in summary
     record_event(
         root,
         {
@@ -301,7 +303,7 @@ def _web_rows(document: str) -> list[str]:
     return [line for line in web.splitlines() if line.startswith("|")]
 
 
-def test_a_long_group_is_split_into_rows_and_no_path_or_reference_is_dropped(tmp_path):
+def test_no_path_or_reference_is_dropped_from_a_long_group(tmp_path):
     root = synthetic.populate(tmp_path / "work")
     origin = f"http://{synthetic.TARGET}:80"
     many = "".join(f"long{n:02d}      (Status: 200) [Size: 77]\n" for n in range(21)).encode()
@@ -310,7 +312,7 @@ def test_a_long_group_is_split_into_rows_and_no_path_or_reference_is_dropped(tmp
     )
     document = report(root, language="en")
     rows = [row for row in _web_rows(document) if "/long" in row]
-    assert len(rows) == 3  # 8 + 8 + 5 paths: split, never truncated
+    assert len(rows) == 21
     for n in range(21):
         assert sum(f"/long{n:02d}" in row for row in rows) == 1
     assert "more)" not in document and "más)" not in document
@@ -348,7 +350,9 @@ def test_paths_that_differ_only_in_an_omitted_query_stay_counted(tmp_path):
         if "/item" in row and "HTTP 200" in row
     ]
     assert len(rows) == 1
-    assert "?id" not in rows[0] and "/item ×2" in rows[0]  # two records, query still omitted
+    assert (
+        "?id" not in rows[0] and "| /item | HTTP 200 · 5 bytes ×2 |" in rows[0]
+    )  # two records, query still omitted
 
 
 def test_the_same_path_with_a_different_outcome_is_not_merged(tmp_path):
@@ -364,3 +368,43 @@ def test_the_same_path_with_a_different_outcome_is_not_merged(tmp_path):
     assert len(rows) == 3
     assert any("HTTP 403" in row for row in rows) and any("10 bytes" in row for row in rows)
     assert any("11 bytes" in row for row in rows)
+
+
+def test_inventory_keeps_non_open_ports_and_labels_declared_versions(tmp_path):
+    root = synthetic.populate(tmp_path / "work")
+    document = report(root, language="en")
+    inventory = document.split("## Ports and services", 1)[1].split("\n## ", 1)[0]
+    assert "| Port | Protocol | State | Service | Product | Version | Identification |" in inventory
+    assert "| 25 | tcp | closed |" in inventory
+    assert "| 110 | tcp | filtered |" in inventory
+    ssh = next(row for row in inventory.splitlines() if "| 22 | tcp |" in row)
+    assert "OpenSSH" in ssh and "product/version declared" in ssh and "[#2]" in ssh
+    details = document.split("## Service details", 1)[1].split("\n## ", 1)[0]
+    assert len(re.findall(r"^### \d+/tcp", details, re.M)) == len(synthetic.OPEN)
+
+
+def test_web_methods_and_repeated_cookie_declarations_keep_all_evidence(tmp_path):
+    root = synthetic.populate(tmp_path / "work", runs=False)
+    origin = f"http://{synthetic.TARGET}:80"
+    path = "/account/"
+    body = b"HTTP/1.1 200 OK\r\nSet-Cookie: synthetic=opaque-one; HttpOnly\r\n\r\n"
+    ids = []
+    for method, raw in (("HEAD", body), ("GET", body.replace(b"opaque-one", b"opaque-two"))):
+        observations = curl.parse(raw, origin + path, headers_only=method == "HEAD")
+        observations.resources = [
+            replace(row, method=method, size=None) for row in observations.resources
+        ]
+        ids.append(synthetic.store(root, "curl", raw, f"{origin + path}#{method}", observations))
+    synthetic.web(root, origin + "/gone", b"HTTP/1.1 404 Not Found\r\n\r\n", headers_only=True)
+    document = report(root, language="en")
+    rows = _web_rows(document)
+    route = [row for row in rows if "| /account/ |" in row]
+    assert len(route) == 1 and "GET / HEAD HTTP 200" in route[0]
+    cookie = [row for row in rows if r"synthetic \(HttpOnly" in row]
+    assert len(cookie) == 1
+    assert all(
+        f"[#{identifier}]" in route[0] and f"[#{identifier}]" in cookie[0] for identifier in ids
+    )
+    assert "opaque-one" not in document and "opaque-two" not in document
+    assert "### Directories" in document and "### 404 and 410 responses" in document
+    assert any("/gone" in row and "HTTP 404" in row for row in rows)

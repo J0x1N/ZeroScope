@@ -35,7 +35,9 @@ def target_key(value: str) -> str:
         return value.casefold()
 
 
-def read_view(root: Path, target: str | None = None) -> ViewData:
+def read_view(
+    root: Path, target: str | None = None, *, linked_imports: frozenset[int] = frozenset()
+) -> ViewData:
     selected = target_key(target) if target is not None else None
     db = root / DATABASE
     empty = {
@@ -106,6 +108,16 @@ def read_view(root: Path, target: str | None = None) -> ViewData:
         if row["target"]
     }
     if selected is not None:
+        foreign = (
+            {
+                row["import_id"]
+                for rows in data.values()
+                for row in rows
+                if row["target"] and target_key(row["target"]) != selected
+            }
+            if linked_imports
+            else set()
+        )
         data = {
             kind: [row for row in rows if row["target"] and target_key(row["target"]) == selected]
             for kind, rows in data.items()
@@ -114,6 +126,9 @@ def read_view(root: Path, target: str | None = None) -> ViewData:
             row for row in findings if row["target"] and target_key(row["target"]) == selected
         ]
         relevant = {row["import_id"] for rows in data.values() for row in rows}
+        # A run can own an original that yielded no normalized rows. An import with rows only
+        # for another target is never included.
+        relevant |= linked_imports - foreign
         imports = [row for row in imports if row["id"] in relevant]
     return ViewData(root, selected, known, data, findings, imports, last_import, freshness)
 

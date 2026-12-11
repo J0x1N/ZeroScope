@@ -13,12 +13,13 @@ from typer.testing import CliRunner
 from zeroscope.cli import enumeration, report_output
 from zeroscope.cli.main import app
 from zeroscope.cli.session import Record, Session
-from zeroscope.core.observations import ImportDataError
+from zeroscope.core.observations import ImportDataError, Observations
 from zeroscope.core.workspace import init_workspace
 from zeroscope.reporting.audit import digest, read_events, record_event
 from zeroscope.reporting.reports import report, write_managed
 from zeroscope.reporting.runs import select_run
 from zeroscope.storage.database import DATABASE, original_evidence
+from zeroscope.storage.views import read_view
 
 
 def save_run(root, *, outcome="completed", discovery=None, steps=(), target=synthetic.TARGET):
@@ -69,9 +70,15 @@ def test_scope_uses_only_recorded_links_and_never_uses_workspace_history(tmp_pat
     assert result.exit_code == 0, (result.output, result.exception)
     path = root / "reports" / f"run-{synthetic.TARGET}-(2).md"
     text = path.read_text(encoding="utf-8")
-    assert current in text and older not in text and "3 failed requests" in text
+    manifest = path.with_suffix(".evidence.md")
+    evidence = manifest.read_text(encoding="utf-8")
+    assert current not in text.split("# Recorded run report", 1)[1]
+    assert older not in evidence and current in evidence
+    assert "3 failed requests" in text and not re.search(r"\b[0-9a-f]{64}\b", text)
     assert "Not applicable" in text and "References without a verifiable import" in text
-    assert re.findall(r'id="evidence-(\d+)"', text) == ["1", "2", "7", "11"]
+    assert re.findall(r'id="evidence-(\d+)"', evidence) == ["1", "2", "7", "11"]
+    refs = re.findall(r"\[#(\d+)\]\(" + re.escape(manifest.name) + r"#evidence-(\d+)\)", text)
+    assert refs and all(label == identifier for label, identifier in refs)
     assert "nginx" not in text and "OpenSSH" in text and "## Web enumeration" in text
     assert read_events(root)[-1]["generated_files"][0] == {
         "path": str(path),
@@ -81,10 +88,12 @@ def test_scope_uses_only_recorded_links_and_never_uses_workspace_history(tmp_pat
     (note,) = vault.rglob(path.name)
     assert str(path) in result.output and str(note) in result.output
     assert "> [!info]" in note.read_text(encoding="utf-8")
+    assert note.with_suffix(".evidence.md").read_bytes() == manifest.read_bytes()
     assert not list(vault.rglob("Overview.md"))
     assert prepare(root, "--run", older).exit_code == 0
     prior = root / "reports" / f"run-{synthetic.TARGET}-(1).md"
-    assert re.findall(r'id="evidence-(\d+)"', prior.read_text(encoding="utf-8")) == ["1"]
+    prior_manifest = prior.with_suffix(".evidence.md").read_text(encoding="utf-8")
+    assert re.findall(r'id="evidence-(\d+)"', prior_manifest) == ["1"]
 
 
 def test_interrupted_run_without_imports_still_has_report(tmp_path):
@@ -169,11 +178,12 @@ def test_automatic_reports_preserve_history_and_reuse_manual_export(tmp_path, mo
     output = capsys.readouterr()
     assert str(path) in output.out and str(note) in output.out
     assert older.read_bytes() == original
-    assert re.findall(r'id="evidence-(\d+)"', path.read_text(encoding="utf-8")) == ["2"]
+    manifest = path.with_suffix(".evidence.md")
+    assert re.findall(r'id="evidence-(\d+)"', manifest.read_text(encoding="utf-8")) == ["2"]
     assert "> [!info]" in note.read_text(encoding="utf-8")
     result = CliRunner().invoke(app, ["report", "prepare", "--run", latest, "-w", str(root)])
     assert result.exit_code == 0 and str(path) in result.output
-    assert sorted(root.joinpath("reports").glob("*.md")) == sorted([older, path])
+    assert sorted(root.joinpath("reports").glob("*.md")) == sorted([older, path, manifest])
 
 
 def test_automatic_vault_failure_keeps_markdown_and_reports_error(tmp_path, monkeypatch, capsys):
@@ -231,7 +241,7 @@ def test_numbering_and_publication_are_independent_per_ip_and_handle_concurrency
         assert run.identifier in (root / "reports" / run.filename).read_text(encoding="utf-8")
     (first,) = [run for run in runs if run.target == synthetic.TARGET and run.number == 1]
     same = prepare(root, "--run", first.identifier, "-l", "es")
-    assert same.exit_code == 0 and len(list((root / "reports").glob("*.md"))) == 3
+    assert same.exit_code == 0 and len(list((root / "reports").glob("*.md"))) == 6
 
 
 def test_conflicting_managed_report_is_preserved(tmp_path):
@@ -315,13 +325,119 @@ def test_methodology_and_path_states_use_recorded_evidence(tmp_path):
     path = root / "reports" / f"run-{synthetic.TARGET}-(1).md"
     text = path.read_text(encoding="utf-8")
     assert "Recorded methodology" in text and "Nmap 7" in text and "Gobuster 3" in text
-    assert "4613" in text and "| Extensions | None specified |" in text
+    assert "4613" in text and "| Extensions | None specified" in text
     assert "| Requests sent | Not recorded |" in text and "3 failed requests" in text
     assert "Recorded query with no usable response stored" in text and "/unanswered" in text
-    assert "remains untested" in text and "Referenced, not requested" in text
+    assert "literal entries" in text and "Referenced, not requested" in text
     assert r"/search\.php" in text and r"/local\.js" in text and "Left alone on purpose" in text
     assert "hidden" not in text and "> [!info] Recorded configuration" in text
     (note,) = vault.rglob(path.name)
     assert note.read_bytes() == path.read_bytes()
     plain = report(root, language="en", recorded_run=select_run(root, identifier))
     assert "[!info]" not in plain and "Recorded methodology" in plain
+
+
+def test_legacy_recovers_only_imports_with_correlated_audit_evidence(tmp_path):
+    root = synthetic.populate(tmp_path / "work", runs=False)
+    original = next(row for row in read_view(root).imports if row["id"] == 7)
+    invocation = uuid.uuid4().hex
+    run = uuid.uuid4().hex
+    standalone = uuid.uuid4().hex
+    record_event(
+        root,
+        {
+            "event_id": invocation,
+            "tool": "ZeroScope",
+            "command": "zeroscope",
+            "arguments": ["--color", "never", "scan", synthetic.TARGET],
+            "started_at": "2026-12-11T12:00:00+00:00",
+        },
+    )
+    record_event(
+        root,
+        {
+            "event_id": uuid.uuid4().hex,
+            "tool": "probe",
+            "operation": "greeting",
+            "target": synthetic.TARGET,
+            "started_at": "2026-12-11T12:00:03+00:00",
+            "import_id": 2,
+        },
+    )
+    record_event(
+        root,
+        {
+            "event_id": uuid.uuid4().hex,
+            "tool": "curl",
+            "operation": "metadata",
+            "target": synthetic.TARGET,
+            "started_at": "2026-12-11T12:00:04+00:00",
+            "arguments": ["--request", "GET"],
+            "url": f"http://{synthetic.TARGET}:80/",
+            "generated_files": [
+                {"type": "stdout", "path": original["source_path"], "sha256": original["sha256"]},
+                {"type": "stdout", "path": original["source_path"], "sha256": "f" * 64},
+            ],
+        },
+    )
+    record_event(
+        root,
+        {
+            "event_id": standalone,
+            "tool": "ZeroScope",
+            "arguments": ["tls", synthetic.TARGET],
+            "started_at": "2026-12-11T12:00:06+00:00",
+            "duration_seconds": 2,
+        },
+    )
+    record_event(
+        root,
+        {
+            "event_id": uuid.uuid4().hex,
+            "tool": "openssl",
+            "operation": "tls",
+            "target": synthetic.TARGET,
+            "started_at": "2026-12-11T12:00:07+00:00",
+            "import_id": 4,
+        },
+    )
+    record_event(
+        root,
+        {
+            "event_id": run,
+            "operation": "run-summary",
+            "target": synthetic.TARGET,
+            "started_at": "2026-12-11T12:00:01+00:00",
+            "duration_seconds": 9,
+            "discovery": {"imports": [1]},
+        },
+    )
+    record_event(root, {"event_id": invocation, "duration_seconds": 12, "status": "completed"})
+
+    selected = select_run(root, run)
+    assert selected.references == {1, 2, 7}
+    assert 4 in selected.unattributed and 3 in selected.unattributed
+    result = prepare(root, "--run", run)
+    assert result.exit_code == 0, (result.output, result.exception)
+    path = root / "reports" / selected.filename
+    main = path.read_text(encoding="utf-8")
+    assert "3/3 imports verified" in main and "without reliable attribution" in main
+    assert "GET HTTP 200" in main
+    assert "Unattributed imports" in path.with_suffix(".evidence.md").read_text(encoding="utf-8")
+
+
+def test_explicit_run_import_without_normalized_rows_remains_in_scope(tmp_path):
+    root = synthetic.populate(tmp_path / "work", runs=False)
+    identifier = synthetic.store(root, "curl", b"discarded record", "synthetic", Observations())
+    event = uuid.uuid4().hex
+    record_event(
+        root,
+        {
+            "event_id": event,
+            "operation": "run-summary",
+            "target": synthetic.TARGET,
+            "report_imports": [identifier],
+        },
+    )
+    selected = select_run(root, event)
+    assert [row["id"] for row in selected.view(root).imports] == [identifier]

@@ -140,6 +140,13 @@ def test_evidence_counts_and_verifies_every_import(overview):
     assert all(len(sha) == 8 for _, _, sha in evidence.refs)  # short references, not full hashes
 
 
+def test_verification_count_uses_the_same_target_scope_as_the_import_count(root):
+    foreign = "192.0.2.11"
+    data.web(root, f"http://{foreign}/", b"HTTP/1.1 200 OK\r\n\r\n")
+    evidence = build(root, foreign).evidence
+    assert (evidence.imports, evidence.verified, evidence.damaged) == (1, 1, ())
+
+
 def test_a_damaged_original_is_reported_as_an_integrity_failure(root):
     with closing(sqlite3.connect(root / DATABASE)) as conn, conn:
         conn.execute("UPDATE imports SET original = X'00' WHERE id = 3")

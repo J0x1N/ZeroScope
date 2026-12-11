@@ -50,7 +50,7 @@ from zeroscope.overview.model import (
     WebRow,
 )
 from zeroscope.reporting.audit import read_events
-from zeroscope.storage.database import DATABASE, read_connection
+from zeroscope.storage.database import DATABASE, evidence_state, read_connection
 from zeroscope.storage.views import ViewData, latest_ports, read_view
 
 SAME_RESPONSE_MIN = 5  # identical status and size at least this many times is "the same answer"
@@ -752,16 +752,27 @@ def _runs(events: list[dict], target: str) -> tuple[RunInfo, list[CoverageRow], 
 
 def _evidence(root: Path, view: ViewData, events: list[dict]) -> EvidenceInfo:
     damaged, verified = [], 0
-    if (root / DATABASE).exists():
+    selected = {item["id"] for item in view.imports}
+    if selected and (root / DATABASE).exists():
         try:
             with closing(read_connection(root / DATABASE)) as conn:
                 for number, expected, original in conn.execute(
                     "SELECT id, sha256, original FROM imports ORDER BY id"
                 ):
-                    if hashlib.sha256(original).hexdigest() == expected:
+                    if number not in selected:
+                        continue
+                    if (
+                        isinstance(original, bytes)
+                        and hashlib.sha256(original).hexdigest() == expected
+                    ):
                         verified += 1
                     else:
-                        damaged.append(number)
+                        try:
+                            _, state = evidence_state(root, number)
+                        except ImportDataError:
+                            damaged.append(number)
+                        else:
+                            verified += state["state"] == "verified"
         except sqlite3.Error as exc:
             raise ImportDataError(f"Cannot read workspace view: {exc}") from exc
     refs = tuple((i["id"], i["kind"], i["sha256"][:8]) for i in view.imports[-6:])

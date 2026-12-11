@@ -278,38 +278,28 @@ zeroscope report export --format obsidian --vault ~/Vault -w "$WORKSPACE" --migr
 
 ### Estructura del informe
 
-El mismo orden en el informe Markdown y en el de Obsidian; los capítulos sin contenido se
-omiten, igual que las filas y columnas vacías.
+El encabezado identifica el objetivo. Los descubrimientos se muestran antes que la metodología.
+Los capítulos sin contenido se omiten.
 
-| N.º | Capítulo | Contenido |
-| ---: | --- | --- |
-| 1 | Resumen ejecutivo | callouts de confirmado, incompleto y errores; solo cifras |
-| 2 | Alcance y cobertura | alcance, perfil, ejecución y lo sin determinar |
-| 3 | Puertos y servicios | estado, servicio, identificación y fuente; TLS y consultas |
-| 4 | Productos y versiones | producto y versión con su procedencia |
-| 5 | Hallazgos importantes | observaciones, diferencias entre fuentes, Windows y directorio |
-| 6 | Enumeración web | respuestas agrupadas, información declarada, cabeceras |
-| 7 | Evidencias y referencias | resumen por tipo y enlace al manifiesto |
-| 8 | Operaciones incompletas | solo las que no terminaron bien |
-| 9 | Limitaciones | lectura del informe |
-
-Los callouts siguen un único criterio, sin CSS ni plugins:
-
-| Callout | Uso |
+| Capítulo | Contenido |
 | --- | --- |
-| `success` | resultados confirmados |
-| `warning` | indicios, cobertura incompleta, original omitido |
-| `danger` | errores de integridad y operaciones fallidas |
-| `info` | contexto, metodología y referencias técnicas |
-| `note` | limitaciones |
+| Resumen ejecutivo | puertos abiertos, servicios, versiones y cobertura |
+| Puertos y servicios | inventario completo con estados y procedencia |
+| Enumeración web | rutas por respuesta, tecnologías, formularios, cookies y referencias |
+| Detalle por servicio | un apartado por puerto abierto, con TLS y otras respuestas almacenadas |
+| Hallazgos importantes | diferencias entre fuentes y observaciones para revisión manual |
+| Alcance y cobertura | perfil, cobertura y operaciones completadas |
+| Metodología registrada | argumentos efectivos de una ejecución guardada |
+| Operaciones incompletas | estado y motivo de los pasos pendientes, omitidos o fallidos |
+| Evidencias y referencias | integridad del alcance mostrado y acceso al manifiesto |
+| Limitaciones | interpretación de las evidencias y recomendación sobre el examen |
 
-Extracto del resumen ejecutivo generado desde el workspace sintético:
+Los callouts nativos de Obsidian mantienen etiquetas que también se leen como citas en un visor
+Markdown convencional. Extracto del workspace sintético:
 
 ```markdown
 > [!success] Confirmado
-> - 5 de 6 puertos abiertos con protocolo confirmado por la respuesta del servidor.
-> - 11/11 importaciones verificadas por SHA-256.
-> - 3 operaciones completadas: nmap (1), greeting (1), TLS (1).
+> - 5 de 6 puertos abiertos registrados con protocolo confirmado por la respuesta del servidor.
 
 > [!warning] Incompleto o tentativo
 > - Cobertura incompleta; el detalle está en «Alcance y cobertura».
@@ -317,81 +307,36 @@ Extracto del resumen ejecutivo generado desde el workspace sintético:
 > - Análisis de observaciones: sin analizar.
 ```
 
-El mismo resumen con un original alterado y un paso fallido (copia sintética para probar la
-detección). Los dos rojos llevan además su palabra:
+Las rutas conservan sus filas aunque coincidan sus respuestas. Los métodos pueden compartir una
+fila de la misma ruta. Si las respuestas difieren, se muestran las variantes. Las consultas y los
+fragmentos se omiten para proteger posibles valores sensibles.
 
 ```markdown
-> [!danger] Errores e incidencias
-> - 1 importación con error de integridad.
-> - 1 operación fallida.
-```
+### Otras rutas observadas
 
-La enumeración web agrupa las respuestas idénticas. Antes, cada página repetida era una fila:
+| Origen | Ruta | Respuesta o referencia | Estado | Evidencia |
+| --- | --- | --- | --- | --- |
+| http://192\.0\.2\.10:80 | /page00 | HTTP 200 · 4242 bytes | ambiguo | [#11](Evidence/manifest.md#evidence-11) |
+| http://192\.0\.2\.10:80 | /page01 | HTTP 200 · 4242 bytes | ambiguo | [#11](Evidence/manifest.md#evidence-11) |
 
-```markdown
-| http://192\.0\.2\.10:80/page00 | — | 200 | 4242 | — | ambiguous | [#11](#evidence-11) |
-| http://192\.0\.2\.10:80/page01 | — | 200 | 4242 | — | ambiguous | [#11](#evidence-11) |
-…  (8 filas)
-```
+### Respuestas 403
 
-Ahora es una, con el estado traducido y la evidencia enlazada al manifiesto:
+| Origen | Ruta | Respuesta o referencia | Estado | Evidencia |
+| --- | --- | --- | --- | --- |
+| http://192\.0\.2\.10:80 | /backup | HTTP 403 · 277 bytes | inaccesible | [#11](Evidence/manifest.md#evidence-11) |
 
-```markdown
-| Resultado | Rutas | Estado | Evidencia |
+### Referencias pendientes
+
+| Origen | Ruta | Respuesta o referencia | Estado |
 | --- | --- | --- | --- |
-| HTTP 403 · 277 bytes | 2 rutas: /backup, /\.htaccess | inaccesible | [#11](Evidence/manifest.md#evidence-11) |
-| HTTP 200 · 4242 bytes | 8 rutas: /page00, /page01, /page02, /page03, /page04, /page05, /page06, /page07 | ambiguo | [#11](Evidence/manifest.md#evidence-11) |
-| Referenciado, sin consultar | 2 rutas: /admin/, /sitemap\.xml | pendiente | — |
+| http://192\.0\.2\.10:80 | /sitemap\.xml | Referenciado, sin consultar \(referencia en /robots\.txt\) | pendiente |
 ```
 
-Qué agrupa y qué nunca hace (verificado con pruebas en `tests/test_reporting.py`):
-
-- Solo se agrupan registros con el **mismo resultado visible y las mismas importaciones de
-  origen**. Dos importaciones distintas nunca comparten fila, así que cada ruta se enlaza con la
-  importación que la aportó (no con la unión de varias).
-- Método, código, tamaño, redirección y estado forman parte de la clave: la misma ruta con otro
-  resultado va en otra fila.
-- Nada se oculta. Con más de ocho valores, el grupo se parte en varias filas de ocho con las
-  mismas referencias; ya no hay «… (y N más)».
-- Las consultas y fragmentos de URL no se muestran (pueden contener secretos). Si varios
-  registros se ven igual por eso, se cuentan: `/item ×2`, en lugar de parecer uno solo.
-- Lo mismo se aplica a cabeceras, respuestas a consultas y hechos web declarados
-  (tecnologías, formularios, cookies, `robots.txt`…).
-
-El cuerpo ya no incluye los
-SHA-256 de las importaciones; solo una tabla por tipo con enlaces. Los hashes completos, las
-fechas y la integridad de cada importación, y los hashes de certificados, están en el
-manifiesto:
-
-```markdown
-| Tipo | Importaciones | Integridad |
-| --- | --- | --- |
-| nmap | [#1](Evidence/manifest.md#evidence-1) | 🟢 verificada |
-| greeting | [#2](Evidence/manifest.md#evidence-2), [#3](Evidence/manifest.md#evidence-3) | 🟢 verificada |
-| tls | [#4](Evidence/manifest.md#evidence-4) | 🔴 ERROR |
-```
-
-La integridad se muestra con 🟢/🔴 y con la palabra. Los estados de presentación están en
-español (`abierto`, `verificado`, `ambiguo`, `pendiente`, `parcial`, `incompleta`) y los nombres
-técnicos (`tcp-basic`, `HTTP`, `content-type`, productos) no se traducen.
-
-Medido con el mismo workspace sintético, `Overview.md` de Obsidian, antes y después:
-
-| Medida | Antes | Después |
-| --- | ---: | ---: |
-| Tamaño | 10 628 bytes | 8 673 bytes |
-| Filas de tabla | 81 | 65 |
-| SHA-256 completos en el cuerpo | 13 | 0 |
-| Capítulos (`##`) | 14 | 9 |
-| Callouts | 4 | 6 |
-
-El número de líneas apenas baja (151 → 144) porque los callouts añaden líneas; la reducción
-está en filas repetidas, hashes y capítulos.
-
-Quedan en inglés las frases de observaciones generadas por el modelo de correlación que no
-tienen traducción fija (por ejemplo, el texto de «Hallazgos importantes» para un banner
-concreto); se traducen los títulos y contextos conocidos y, si una frase no se reconoce,
-se muestra el original en lugar de adivinar.
+La ruta de un informe de ejecución es `run-IP-(número).md`. Su nota compañera,
+`run-IP-(número).evidence.md`, contiene los UUID, las fechas, los SHA-256 completos y las
+referencias a importaciones cuya atribución quedó pendiente. La exportación acumulada a
+Obsidian enlaza con `Evidence/manifest.md`. El Markdown estándar conserva los anclajes locales
+de las importaciones y sus estados de integridad.
 
 ## Ejemplos anteriores de seguridad de presentación
 

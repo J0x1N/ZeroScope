@@ -243,6 +243,26 @@ def _local(parts) -> str:
     return (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
 
 
+def cookie_attributes(header: str) -> tuple[str, str] | None:
+    """Read the cookie name and displayable attributes without its value."""
+    first, *rest = header.split(";")
+    name = first.split("=", 1)[0].strip()[:80]
+    if not name:
+        return None
+    flags = {}
+    for part in rest:
+        key, _, value = part.strip().partition("=")
+        flags[key.lower()] = value.strip()[:60]
+    described = [label for label in ("HttpOnly", "Secure") if label.lower() in flags]
+    described += [f"no {label}" for label in ("HttpOnly", "Secure") if label.lower() not in flags]
+    described += [
+        f"{label}={flags[label.lower()]}"
+        for label in ("SameSite", "Domain", "Path")
+        if flags.get(label.lower())
+    ]
+    return name, "; ".join(described)
+
+
 class _Collector:
     def __init__(self, origin: str, target: str, observed: dict[str, str]) -> None:
         self.origin = _origin_key(origin)
@@ -408,24 +428,11 @@ class _Collector:
                         self.add("hostnames", host.lower(), (host.lower(), f"CSP on {page}"))
 
     def cookie(self, header: str, import_id: int | None) -> None:
-        first, *rest = header.split(";")
-        name = first.split("=", 1)[0].strip()[:80]
-        if not name:
+        attributes = cookie_attributes(header)
+        if attributes is None:
             return
-        flags = {}
-        for part in rest:
-            key, _, value = part.strip().partition("=")
-            flags[key.lower()] = value.strip()[:60]
-        described = [label for label in ("HttpOnly", "Secure") if label.lower() in flags]
-        described += [
-            f"no {label}" for label in ("HttpOnly", "Secure") if label.lower() not in flags
-        ]
-        described += [
-            f"{label}={flags[label.lower()]}"
-            for label in ("SameSite", "Domain", "Path")
-            if flags.get(label.lower())
-        ]
-        self.add("cookies", name, (name, "; ".join(described)))
+        name, flags = attributes
+        self.add("cookies", name, (name, flags))
         self.content.cookie_imports.setdefault(name, import_id)
         for marker, technology in COOKIE_HINTS:
             if name.lower().startswith(marker):

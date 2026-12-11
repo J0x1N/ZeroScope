@@ -4,7 +4,7 @@ from collections.abc import Callable, Iterable
 from urllib.parse import urlsplit, urlunsplit
 
 from zeroscope.reporting import labels
-from zeroscope.reporting.runs import RecordedRun
+from zeroscope.reporting.runs import RecordedRun, matching_output_imports, output_import_index
 
 
 def argument(event: dict, flag: str) -> str | None:
@@ -33,6 +33,23 @@ def web_method(event: dict) -> str | None:
     return None
 
 
+def recorded_web_methods(events: Iterable[dict], imports: Iterable[dict]) -> dict[int, str]:
+    """Recover a missing HTTP method from the audit output that matches the original import."""
+    by_output = output_import_index(imports)
+    candidates: dict[int, set[str]] = {}
+    for event in events:
+        if event.get("tool") == "curl" and event.get("url"):
+            method = web_method(event)
+        elif event.get("tool") == "gobuster" and event.get("operation") == "directories":
+            method = argument(event, "--method")
+        else:
+            continue
+        if method:
+            for identifier in matching_output_imports(event, by_output):
+                candidates.setdefault(identifier, set()).add(method)
+    return {i: next(iter(methods)) for i, methods in candidates.items() if len(methods) == 1}
+
+
 def sections(
     run: RecordedRun,
     es: bool,
@@ -43,7 +60,6 @@ def sections(
         return spanish if es else english
 
     missing = label("No registrado", "Not recorded")
-    none = label("Ninguna explícita", "None specified")
 
     def row(spanish: str, english: str, value: object) -> list[object]:
         return [label(spanish, english), missing if value is None or value == "" else value]
@@ -107,15 +123,20 @@ def sections(
             row("Origen", "Origin", origin),
             row("Versión", "Version", event.get("version")),
             row("Ruta de la lista original", "Original wordlist path", wordlist.get("path")),
-            row(
-                "SHA-256 de la lista original", "Original wordlist SHA-256", wordlist.get("sha256")
-            ),
             row("Entradas de la lista usada", "Entries in the list used", event.get("entries")),
             row("Método HTTP", "HTTP method", argument(event, "--method")),
             row(
                 "Extensiones",
                 "Extensions",
-                argument(event, "--extensions") or (none if args else None),
+                argument(event, "--extensions")
+                or (
+                    label(
+                        "Ninguna explícita. Solo constan las entradas literales de la lista.",
+                        "None specified. Only the literal entries in the list are recorded.",
+                    )
+                    if isinstance(args, list) and args
+                    else None
+                ),
             ),
             row("Hilos", "Threads", argument(event, "--threads")),
             row("Espera por hilo", "Delay per thread", argument(event, "--delay")),
@@ -136,7 +157,6 @@ def sections(
             ),
             row("Código de salida", "Exit code", event.get("return_code")),
             row("Error registrado", "Recorded error", event.get("error")),
-            row("Evento de auditoría", "Audit event", event.get("event_id")),
         ]
         result.append(("Gobuster", rows))
 

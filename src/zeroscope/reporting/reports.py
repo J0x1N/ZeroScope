@@ -27,9 +27,10 @@ from zeroscope.overview.presentation import (
     service_status,
     service_tone,
 )
-from zeroscope.overview.webtech import describe as describe_technology
+from zeroscope.overview.webcontent import cookie_attributes
 from zeroscope.overview.windows import describe_ad_service
 from zeroscope.reporting import labels, methodology
+from zeroscope.reporting.audit import read_events
 from zeroscope.reporting.runs import RecordedRun
 from zeroscope.reporting.vault import claim, exclusive, primary_target, workspace_identity
 from zeroscope.storage.database import evidence_state
@@ -150,10 +151,11 @@ def safe_reference_path(value: str) -> str:
         return "[URL omitted]"
 
 
-def _reference_source(value: str) -> str:
+def _reference_source(value: str, *, include_id: bool = True) -> str:
     path, separator, reference = value.rpartition(" #")
     if separator and reference.isdecimal():
-        return f"{safe_reference_path(path)} #{reference}"
+        shown = safe_reference_path(path)
+        return f"{shown} #{reference}" if include_id else shown
     return safe_reference_path(value)
 
 
@@ -255,7 +257,6 @@ IMPORTED_SOURCES = frozenset(
         "-",
     }
 )
-WEB_ORDER = ("verified", "inaccessible", "ambiguous", "pending", "skipped", "absent")
 # Observation kinds that the web chapter or the service tables already present from structured
 # data, so the highlights chapter does not repeat them.
 COVERED_ELSEWHERE = frozenset(
@@ -327,13 +328,12 @@ def report(
 ) -> str:
     """Describe the recorded evidence.
 
-    With ``evidence_href`` the report does not repeat the SHA-256 table: references link to that
-    manifest note instead. Without it the document is self-contained.
+    References link to the companion manifest when supplied, or to local anchors.
     """
     if language not in ("es", "en"):
         raise ImportDataError("Language must be es or en.")
-    if recorded_run is not None and (target is not None or evidence_href is not None):
-        raise ImportDataError("A recorded run has its own target and evidence manifest.")
+    if recorded_run is not None and target is not None:
+        raise ImportDataError("A recorded run has its own target.")
     view = recorded_run.view(root) if recorded_run else read_view(root, target)
     if target is not None and view.target not in view.known_targets:
         raise ImportDataError("Target not found in workspace.")
@@ -392,45 +392,39 @@ def report(
         if key not in latest_row or row["import_id"] >= latest_row[key]["import_id"]:
             latest_row[key] = row
     services = []
-    products = []
-    for key, fact in shown_facts.items():
+    for key, fact in sorted(facts.items()):
         address, protocol, number = key
-        port = f"{number}/{protocol}"
         source = SOURCES.get(fact.source, (fact.source, fact.source))[0 if es else 1]
         if fact.source in IMPORTED_SOURCES and key in latest_row:
             source = service_provenance(latest_row[key], language)
+        if fact.product_source:
+            source = " · ".join(
+                filter(
+                    None,
+                    (
+                        source,
+                        f"{label('producto/versión declarados', 'product/version declared')}: "
+                        f"{fact.product_source}",
+                    ),
+                )
+            )
         services.append(
             [
                 where(address),
-                port,
+                number,
+                protocol,
                 label("abierto (anterior)", "open (earlier)")
                 if fact.earlier or fact.stale_by
                 else word(fact.state),
-                identification(replace(fact, product=None, version=None), language),
+                identification(replace(fact, product=None, version=None), language) or "—",
+                fact.product or label("Sin dato", "Unrecorded"),
+                fact.version or label("Sin dato", "Unrecorded"),
                 indicator(service_status(fact, language), service_tone(fact)),
                 source,
-                refs(*fact.imports),
+                refs(*fact.imports, *_reference_ids(fact.product_source or "")),
             ]
         )
-        if fact.product or fact.version:
-            declared = (
-                f"{label('producto/versión declarados', 'product/version declared')}: "
-                f"{fact.product_source}"
-                if fact.product_source
-                else source
-            )
-            products.append(
-                [
-                    where(address),
-                    port,
-                    fact.product,
-                    fact.version,
-                    declared,
-                    refs(*(tuple(_reference_ids(fact.product_source or "")) or fact.imports)),
-                ]
-            )
-    # Keep raw source claims where they differ from the consolidated observation. Routine
-    # closed/filtered records and repeated rows remain available in the original import.
+    # Keep differing claims alongside the consolidated inventory.
     claims = []
     seen = set()
     for row in view.data["ports"]:
@@ -461,7 +455,7 @@ def report(
             r["port"],
             r["protocol"],
             r["cipher"],
-            _short_hash(r["certificate_sha256"]) if evidence_href else r["certificate_sha256"],
+            _short_hash(r["certificate_sha256"]),
             refs(r["import_id"]),
         ]
         for r in view.data["tls"]
@@ -486,33 +480,45 @@ def report(
     ]
 
     # --- web enumeration --------------------------------------------------------------------
-    resource_states = {
-        (origin.origin, item.path): item.state
+    mapped_resources = {
+        (origin.origin, item.path): item
         for overview in overviews.values()
         for origin in overview.web
         for item in origin.map.resources
     }
-    # A group is a set of records with the same visible outcome *and* the same sources. Paths are
-    # kept once per record (a repeated display path is counted, never dropped), so two distinct
-    # records are never presented as one.
+    # First retain provenance and outcomes, then combine methods for each displayed path.
     groups: dict[tuple, list[str]] = {}
+    web_events = (
+        recorded_run.tool_events
+        if recorded_run
+        else [event for event in read_events(root) if event.get("target") in addresses]
+    )
+    recorded_methods = methodology.recorded_web_methods(web_events, view.imports)
     for row in view.data["resources"]:
         origin_name, path = _origin_and_path(row["url"])
         found = authority(row["url"])
         state = None
+        ids = {row["import_id"]} if type(row["import_id"]) is int else set()
         if found:
             parts = urlsplit(row["url"])
-            state = resource_states.get(
+            item = mapped_resources.get(
                 (found[0], (parts.path or "/") + (f"?{parts.query}" if parts.query else ""))
             )
+            if item:
+                state = item.state
+                ids.update(number for source in item.sources for number in _reference_ids(source))
+        if row["status"] in (404, 410):
+            state = "absent"
+        elif row["status"] is not None and row["status"] >= 400:
+            state = "inaccessible"
         key = (
             origin_name,
-            row.get("request_method"),
+            row.get("request_method") or recorded_methods.get(row["import_id"]),
             row["status"],
             row["size"],
             safe_reference_path(row["redirect"]) if row["redirect"] else None,
             state,
-            (row["import_id"],) if type(row["import_id"]) is int else (),
+            tuple(sorted(ids)),
         )
         groups.setdefault(key, []).append(path)
     for overview in overviews.values():
@@ -528,28 +534,47 @@ def report(
                     )
                     if type(n) is int
                 }
+                reasons = [labels.reason(item.reason, es)] if item.reason else []
+                if item.sources:
+                    pages = dict.fromkeys(
+                        _reference_source(page, include_id=False) for page in item.sources
+                    )
+                    reasons.append(label("referencia en ", "reference on ") + ", ".join(pages))
                 key = (
                     safe_url(origin.origin),
                     None,
                     None,
                     None,
-                    item.reason or None,
+                    " · ".join(reasons) or None,
                     item.state,
                     tuple(sorted(ids)),
                 )
                 groups.setdefault(key, []).append(safe_reference_path(item.path))
-    if recorded_run:
-        for event in recorded_run.tool_events:
-            if (
-                event.get("tool") != "curl"
-                or not event.get("url")
-                or event.get("status") not in ("failed", "timeout", "interrupted")
-            ):
-                continue
-            origin_name, path = _origin_and_path(event["url"])
-            key = (origin_name, methodology.web_method(event), None, None, None, "no response", ())
-            groups.setdefault(key, []).append(path)
-    origins = {key[0] for key in groups}
+            for page, _kind, url in origin.map.relations:
+                if url.startswith("/"):
+                    continue
+                address, path = _origin_and_path(url)
+                source_page = _reference_source(page, include_id=False)
+                key = (
+                    address,
+                    None,
+                    None,
+                    None,
+                    source_page,
+                    "external reference",
+                    tuple(_reference_ids(page)),
+                )
+                groups.setdefault(key, []).append(path)
+    for event in web_events:
+        if (
+            event.get("tool") != "curl"
+            or not event.get("url")
+            or event.get("status") not in ("failed", "timeout", "interrupted")
+        ):
+            continue
+        origin_name, path = _origin_and_path(event["url"])
+        key = (origin_name, methodology.web_method(event), None, None, None, "no response", ())
+        groups.setdefault(key, []).append(path)
 
     def outcome(key: tuple) -> str:
         _, method, status, size, redirect, state, _ids = key
@@ -565,7 +590,10 @@ def report(
                 if state == "pending"
                 else label("Omitido a propósito", "Left alone on purpose")
             )
-            return text + (f" ({labels.reason(redirect, es)})" if redirect else "")
+            return text + (f" ({redirect})" if redirect else "")
+        if state == "external reference":
+            reference = label("Referencia a otro origen", "Reference to another origin")
+            return f"{reference} · {redirect}" if redirect else reference
         text = (f"{method} " if method else "") + (
             f"HTTP {status}" if status else label("sin código", "no code")
         )
@@ -573,38 +601,73 @@ def report(
             text += f" · {size} bytes"
         return text + (f" → {redirect}" if redirect else "")
 
-    web_rows = [
-        [
-            key[0] if recorded_run or len(origins) > 1 else None,
-            outcome(key),
-            _paths(chunk, es),
-            (
-                indicator(word(key[5]), "danger")
-                if key[5] == "no response"
-                else word(key[5])
-                if key[5]
-                else None
-            ),
-            refs(*key[6]),
-        ]
-        for key, paths in sorted(
-            groups.items(),
-            key=lambda item: (
-                item[0][0],
-                WEB_ORDER.index(item[0][5]) if item[0][5] in WEB_ORDER else len(WEB_ORDER),
-                item[1][0],
-                item[0][6],
-            ),
+    categories = (
+        label("Archivos", "Files"),
+        label("Directorios", "Directories"),
+        label("Otras rutas observadas", "Other observed paths"),
+        label("Redirecciones", "Redirects"),
+        label("Respuestas 403", "403 responses"),
+        label("Respuestas 404 y 410", "404 and 410 responses"),
+        label("Consultas sin respuesta válida", "Queries without a usable response"),
+        label("Referencias pendientes", "Pending references"),
+        label("Omisiones deliberadas", "Deliberate omissions"),
+        label("Referencias a otros orígenes", "References to other origins"),
+    )
+
+    def category(path: str, key: tuple) -> int:
+        _, _, status, _, redirect, state, _ = key
+        if state in ("no response", "pending", "skipped", "external reference"):
+            return ("no response", "pending", "skipped", "external reference").index(state) + 6
+        if status == 403:
+            return 4
+        if status in (404, 410):
+            return 5
+        if redirect or (type(status) is int and 300 <= status < 400):
+            return 3
+        if path.endswith("/"):
+            return 1
+        return 0 if "." in path.rsplit("/", 1)[-1] else 2
+
+    by_path: dict[tuple, dict[tuple, tuple[set[str], set[int], int]]] = {}
+    for key, paths in groups.items():
+        origin, method, status, size, redirect, state, ids = key
+        for path, hits in Counter(paths).items():
+            path_results = by_path.setdefault((category(path, key), origin, path), {})
+            result = status, size, redirect, state
+            methods, sources, repeated = path_results.get(result, (set(), set(), 0))
+            if method:
+                methods.add(method)
+            sources.update(ids)
+            path_results[result] = methods, sources, max(hits, repeated)
+    web_rows: dict[int, list[list[object]]] = {}
+    for (index, origin, path), outcomes in sorted(by_path.items()):
+        descriptions, states = [], []
+        sources = set()
+        for (status, size, redirect, state), (methods, ids, hits) in outcomes.items():
+            result = outcome((origin, None, status, size, redirect, state, ()))
+            if methods:
+                result = f"{' / '.join(sorted(methods))} {result}"
+            descriptions.append(result + (f" ×{hits}" if hits > 1 else ""))
+            if state == "no response":
+                states.append(indicator(word(state), "danger"))
+            elif state == "external reference":
+                states.append(label("Solo referenciado", "Referenced only"))
+            elif state:
+                states.append(word(state))
+            sources.update(ids)
+        web_rows.setdefault(index, []).append(
+            [
+                origin,
+                path,
+                " · ".join(descriptions),
+                " / ".join(dict.fromkeys(states)),
+                refs(*sorted(sources)),
+            ]
         )
-        for chunk in _chunks(_counted(paths))
-    ]
-    declared: dict[tuple[str, str, tuple[int, ...]], list[str]] = {}
+    declared: dict[tuple[str, str, str], set[int]] = {}
 
     def web_fact(origin: str, kind: str, value: str, ids: Iterable[int] = ()) -> None:
-        # Facts that come from different imports stay in different rows.
-        key = (origin, kind, tuple(sorted({n for n in ids if type(n) is int})))
-        if value not in declared.setdefault(key, []):
-            declared[key].append(value)
+        declared.setdefault((origin, kind, value), set()).update(n for n in ids if type(n) is int)
 
     windows_inventory: list[list[object]] = []
     for address, overview in overviews.items():
@@ -614,8 +677,6 @@ def report(
         for origin in overview.web:
             content = origin.content
             web_origin = safe_url(origin.origin)
-            fact = facts.get((address, "tcp", origin.port))
-            server_in_service = bool(fact and (fact.product_source or "").startswith("HTTP Server"))
             if origin.title:
                 web_fact(
                     web_origin,
@@ -631,13 +692,12 @@ def report(
                     (origin.robots_import,) if origin.robots_import else (),
                 )
             for f in content.technologies:
-                if f.name != "Server" or not server_in_service:
-                    web_fact(
-                        web_origin,
-                        label("tecnología", "technology"),
-                        describe_technology(f),
-                        _reference_ids(f.source),
-                    )
+                web_fact(
+                    web_origin,
+                    label("tecnología", "technology"),
+                    f"{f.name} {f.version or ''}".rstrip() + f" · {word(f.state)} · {f.evidence}",
+                    _reference_ids(f.source),
+                )
             for f in content.forms:
                 web_fact(
                     web_origin,
@@ -650,7 +710,7 @@ def report(
                 web_fact(
                     web_origin,
                     f"{label('parámetro', 'parameter')} ({word(f.state)})",
-                    f"{f.name}: {_reference_source(f.source)}",
+                    f"{f.name}: {_reference_source(f.source, include_id=False)}",
                     _reference_ids(f.source),
                 )
             for name, flags in content.cookies:
@@ -664,45 +724,51 @@ def report(
                 web_fact(
                     web_origin,
                     label("llamada JS (declarada)", "JS call (declared)"),
-                    f"{_reference_source(page)}: {method} {safe_reference_path(value)}",
+                    f"{_reference_source(page, include_id=False)}: {method} "
+                    f"{safe_reference_path(value)}",
                     _reference_ids(page),
                 )
             for page, value in content.dependencies:
                 web_fact(
                     web_origin,
                     label("dependencia JS", "JS dependency"),
-                    f"{_reference_source(page)}: {safe_reference_path(value)}",
+                    f"{_reference_source(page, include_id=False)}: {safe_reference_path(value)}",
                     _reference_ids(page),
                 )
-    web_facts = [
-        [
-            origin if len({k[0] for k in declared}) > 1 else None,
-            kind,
-            ", ".join(chunk),
-            refs(*ids),
-        ]
-        for (origin, kind, ids), values in declared.items()
-        for chunk in _chunks(values)
-    ]
     # Show selected values only. Authentication challenges, cookies and arbitrary headers
     # may contain opaque secrets, which a name-based redactor cannot reliably locate.
-    header_paths: dict[tuple, list[str]] = {}
+    header_paths: dict[tuple, set[str]] = {}
+    header_ids: dict[tuple, set[int]] = {}
     for row in view.data["headers"]:
         name = row["name"].casefold()
+        origin_name, path = _origin_and_path(row["url"])
+        if name == "set-cookie" and (attributes := cookie_attributes(row["value"])):
+            cookie, flags = attributes
+            web_fact(
+                origin_name,
+                label("cookie (nombre y atributos)", "cookie name and attributes"),
+                f"{cookie} ({flags})",
+                (row["import_id"],),
+            )
         if name in {"content-type", "allow"}:
-            origin_name, path = _origin_and_path(row["url"])
-            key = (origin_name, name, row["value"], row["import_id"])
-            header_paths.setdefault(key, []).append(path)
+            key = (origin_name, name, row["value"])
+            header_paths.setdefault(key, set()).add(path)
+            header_ids.setdefault(key, set()).add(row["import_id"])
     header_rows = [
         [
             key[0] if len({k[0] for k in header_paths}) > 1 else None,
             key[1],
             key[2],
             _paths(chunk, es),
-            refs(key[3]),
+            refs(*sorted(header_ids[key])),
         ]
         for key, paths in header_paths.items()
-        for chunk in _chunks(_counted(paths))
+        for chunk in _chunks(sorted(paths))
+    ]
+
+    web_facts = [
+        [origin, kind, value, refs(*sorted(ids))]
+        for (origin, kind, value), ids in sorted(declared.items())
     ]
 
     # --- highlights and review --------------------------------------------------------------
@@ -734,7 +800,6 @@ def report(
             r["title"],
             r["category"],
             word(r["review_state"]),
-            r["id"],
             refs(*_finding_imports(r)),
         ]
         for r in sorted(
@@ -752,7 +817,6 @@ def report(
     unknowns: list[tuple[str, str]] = []
     outside: list[tuple[str, str]] = []
     incomplete = []
-    completed_total = 0
     completed_names: Counter[str] = Counter()
     failed = 0  # operations that ended in error
     unfinished = 0  # operations that did not complete without an error
@@ -795,8 +859,7 @@ def report(
                 overview.stats.scanned,
             ]
         )
-        counts, exceptions = operation_summary(overview)
-        completed_total += counts.get("completed", 0)
+        _, exceptions = operation_summary(overview)
         for (status, _), names in exceptions.items():
             if operation_tone(status) == "danger":
                 failed += len(names)
@@ -836,20 +899,6 @@ def report(
         priority == HIGHLIGHT_ORDER.index("contradiction") for priority, _, _ in signals
     )
     verdicts = ", ".join(dict.fromkeys(word(item.gaps.verdict) for item in overviews.values()))
-    introduction = label(
-        "Análisis descriptivo de registros históricos para un laboratorio autorizado. "
-        "No use ZeroScope durante el examen OSCP+. OffSec no ha aprobado el proyecto.",
-        "Descriptive analysis of historical records from an authorized lab. "
-        "Do not use ZeroScope during the OSCP+ exam. OffSec has not approved the project.",
-    )
-    scope_line = label(
-        "**Alcance registrado.** 1 objetivo."
-        if len(addresses) == 1
-        else f"**Alcance registrado.** {len(addresses)} objetivos.",
-        "**Recorded scope.** 1 target."
-        if len(addresses) == 1
-        else f"**Recorded scope.** {len(addresses)} targets.",
-    )
 
     def n(number: int, es_one: str, es_many: str, en_one: str, en_many: str) -> str:
         """A count with its noun in the right number: ``1 operación``, ``2 operaciones``."""
@@ -859,36 +908,19 @@ def report(
 
     confirmed_facts = []
     if confirmed:
-        ports_word = n(open_count, "puerto abierto", "puertos abiertos", "open port", "open ports")
+        ports_word = n(
+            open_count,
+            "puerto abierto registrado",
+            "puertos abiertos registrados",
+            "recorded open port",
+            "recorded open ports",
+        )
         confirmed_facts.append(
             label(
                 f"{confirmed} de {ports_word} con protocolo confirmado por la respuesta del "
                 "servidor.",
                 f"{confirmed} of {ports_word} with a protocol confirmed by the server's answer.",
             )
-        )
-    if verified:
-        word_imports = n(len(imports), "importación", "importaciones", "import", "imports")
-        confirmed_facts.append(
-            label(
-                f"{verified}/{word_imports} verificadas por SHA-256."
-                if len(imports) != 1
-                else f"{verified}/{word_imports} verificada por SHA-256.",
-                f"{verified}/{word_imports} verified by SHA-256.",
-            )
-        )
-    if completed_total:
-        names = ", ".join(f"{name} ({count})" for name, count in completed_names.items())
-        suffix = f": {names}." if names else "."
-        confirmed_facts.append(
-            n(
-                completed_total,
-                "operación completada",
-                "operaciones completadas",
-                "operation completed",
-                "operations completed",
-            )
-            + suffix
         )
     open_facts = []
     if limited:
@@ -948,65 +980,56 @@ def report(
         )
     if run_failed:
         problems.append(label("La ejecución registrada falló.", "The recorded run failed."))
-    summary_blocks = [
-        (_callout("info", label("Contexto", "Context"), introduction, scope_line))
-        if obsidian
-        else "\n\n".join((introduction, scope_line)),
-    ]
+    summary_blocks = []
     if recorded_run:
         summary_blocks.append(
             label("**Ejecución registrada.** ", "**Recorded run.** ")
-            + f"{_presentation_md(recorded_run.target)} · {recorded_run.number} · "
+            + f"{recorded_run.number} · "
             + _presentation_md(labels.operation(recorded_run.event.get("outcome") or "unknown", es))
         )
+    open_services = [
+        f"{fact.number}/{fact.protocol} {identification(fact, language)}"
+        + (label(" (declarado)", " (declared)") if fact.product_source else "")
+        for fact in shown_facts.values()
+        if fact.state == "open"
+    ]
+    if open_services:
         summary_blocks.append(
-            label("**UUID de los intentos guardados.** ", "**Saved attempt UUIDs.** ")
-            + ", ".join(f"`{identifier}`" for identifier in recorded_run.attempt_ids)
+            "**"
+            + n(
+                open_count,
+                "puerto abierto registrado",
+                "puertos abiertos registrados",
+                "recorded open port",
+                "recorded open ports",
+            )
+            + ".** "
+            + ", ".join(_presentation_md(item) for item in open_services[:8])
+            + (f" +{len(open_services) - 8}" if len(open_services) > 8 else "")
         )
-        found_paths = {
-            (key[0], path)
-            for key, paths in groups.items()
-            if key[5] == "verified"
-            for path in paths
-        }
-        open_services = [
-            f"{fact.number}/{fact.protocol} {fact.service}"
-            if fact.service and (fact.confirmed or fact.reported)
-            else f"{fact.number}/{fact.protocol}"
-            for fact in shown_facts.values()
-            if fact.state == "open"
-        ]
-        if open_services:
-            summary_blocks.append(
-                label("**Puertos abiertos registrados.** ", "**Recorded open ports.** ")
-                + ", ".join(_presentation_md(item) for item in open_services[:8])
-                + (f" +{len(open_services) - 8}" if len(open_services) > 8 else "")
-            )
-        if found_paths or signals:
-            summary_blocks.append(
-                label(
-                    f"**Resumen de observaciones.** {len(found_paths)} rutas con respuesta "
-                    f"verificada. {len(signals)} indicios o diferencias para revisión.",
-                    f"**Observation summary.** {len(found_paths)} paths with verified responses. "
-                    f"{len(signals)} indications or differences for review.",
-                )
-            )
-        if started := recorded_run.event.get("started_at"):
-            summary_blocks.append(
-                label("**Inicio registrado.** ", "**Recorded start.** ") + _presentation_md(started)
-            )
+    found_paths = {
+        (key[0], path)
+        for key, paths in groups.items()
+        if type(key[2]) is int and 200 <= key[2] < 400
+        for path in paths
+    }
+    if found_paths:
+        examples = ", ".join(_presentation_md(path) for _, path in sorted(found_paths)[:5])
         summary_blocks.append(
-            label(
-                "Se incluyen las importaciones referenciadas por este resumen. Una referencia "
-                "puede corresponder a evidencia reutilizada. Pueden faltar importaciones sin "
-                "vínculo explícito. El historial y los hallazgos "
-                "acumulados se consultan en el informe general.",
-                "This report includes imports referenced by this summary. A reference can "
-                "point to reused evidence. Imports without explicit links may be absent. "
-                "Workspace history and accumulated findings "
-                "are available in the general report.",
+            "**"
+            + n(
+                len(found_paths),
+                "ruta con respuesta HTTP 2xx/3xx",
+                "rutas con respuesta HTTP 2xx/3xx",
+                "path with an HTTP 2xx/3xx response",
+                "paths with HTTP 2xx/3xx responses",
             )
+            + ".** "
+            + examples
         )
+    if not summary_blocks:
+        summary_blocks.append(label("Sin descubrimientos registrados.", "No discoveries recorded."))
+    if recorded_run:
         missing = sorted(recorded_run.references - available)
         if missing:
             problems.append(
@@ -1083,105 +1106,169 @@ def report(
         return _callout("warning", heading, *parts)
 
     chapter(
-        label("Alcance y cobertura", "Scope and coverage"),
-        (
-            None,
-            _table(
-                label(
-                    "Objetivo|Alcance registrado|Perfil|Ejecución|Cobertura|TCP examinados",
-                    "Target|Recorded scope|Profile|Run|Coverage|TCP examined",
-                ).split("|"),
-                coverage,
-            ),
-        ),
-        (None, coverage_notes()),
-    )
-    if recorded_run:
-        methods_note = label(
-            "Configuración y resultados recuperados de los resúmenes y eventos asociados.",
-            "Settings and results from the associated summaries and audit events.",
-        )
-        chapter(
-            label("Metodología registrada", "Recorded methodology"),
-            (
-                None,
-                _callout(
-                    "info",
-                    label("Configuración registrada", "Recorded configuration"),
-                    methods_note,
-                )
-                if obsidian
-                else methods_note,
-            ),
-            *(
-                (tool, _table([label("Dato", "Field"), label("Registro", "Record")], rows))
-                for tool, rows in methodology.sections(
-                    recorded_run, es, safe_url, view.data["resources"]
-                )
-            ),
-        )
-    tentative_ports = [
-        f"{number}/{protocol}"
-        for (_, protocol, number), fact in shown_facts.items()
-        if fact.tentative
-    ]
-    tentative_note = ""
-    if tentative_ports:
-        text = label(
-            "Los indicios tentativos requieren más evidencia: ",
-            "Tentative indications need more evidence: ",
-        ) + ", ".join(tentative_ports)
-        tentative_note = (
-            _callout("warning", label("Indicios tentativos", "Tentative indications"), text)
-            if obsidian
-            else text
-        )
-    chapter(
         label("Puertos y servicios", "Ports and services"),
         (
             None,
             _table(
                 label(
-                    "Objetivo|Puerto|Estado|Servicio|Identificación|Fuente|Evidencia",
-                    "Target|Port|State|Service|Identification|Source|Evidence",
+                    "Objetivo|Puerto|Protocolo|Estado|Servicio|Producto|Versión|Identificación|Procedencia|Evidencia",
+                    "Target|Port|Protocol|State|Service|Product|Version|Identification|Provenance|Evidence",
                 ).split("|"),
                 services,
             ),
         ),
-        (None, tentative_note),
+    )
+    group_labels = (
+        label("Tecnologías observadas", "Observed technologies"),
+        label("Formularios y parámetros", "Forms and parameters"),
+        label("Cookies y cabeceras", "Cookies and headers"),
+        label("Recursos referenciados", "Referenced resources"),
+    )
+    web_sections: list[list[list[object]]] = [[], [], [], []]
+    for row in web_facts:
+        kind = str(row[1])
+        if kind == label("tecnología", "technology"):
+            section = 0
+        elif kind.startswith((label("formulario", "form"), label("parámetro", "parameter"))):
+            section = 1
+        elif kind.startswith("cookie"):
+            section = 2
+        else:
+            section = 3
+        web_sections[section].append(row)
+    fact_headers = label(
+        "Origen|Tipo|Observación|Evidencia", "Origin|Type|Observation|Evidence"
+    ).split("|")
+    chapter(
+        label("Enumeración web", "Web enumeration"),
+        *(
+            (
+                categories[index],
+                _table(
+                    label(
+                        "Origen|Ruta|Respuesta o referencia|Estado|Evidencia",
+                        "Origin|Path|Response or reference|State|Evidence",
+                    ).split("|"),
+                    rows,
+                ),
+            )
+            for index, rows in sorted(web_rows.items())
+        ),
+        *(
+            (
+                name,
+                "\n\n".join(
+                    filter(
+                        None,
+                        (
+                            _table(fact_headers, rows),
+                            _table(
+                                label(
+                                    "Origen|Cabecera|Valor|Rutas|Evidencia",
+                                    "Origin|Header|Value|Paths|Evidence",
+                                ).split("|"),
+                                header_rows,
+                            )
+                            if index == 2
+                            else "",
+                        ),
+                    )
+                ),
+            )
+            for index, (name, rows) in enumerate(zip(group_labels, web_sections))
+        ),
+    )
+    tls_by_port: dict[tuple, list[list[object]]] = {}
+    responses_by_port: dict[tuple, list[list[object]]] = {}
+    claims_by_port: dict[tuple, list[list[object]]] = {}
+    for host, port, *details in tls:
+        tls_by_port.setdefault((host, port), []).append(details)
+    for host, port, *details in responses:
+        responses_by_port.setdefault((host, port), []).append(details)
+    for host, port, *details in claims:
+        claims_by_port.setdefault((host, port), []).append(details)
+    service_details = []
+    for (address, protocol, number), fact in shown_facts.items():
+        if fact.state != "open":
+            continue
+        endpoint = f"{number}/{protocol}"
+        host = where(address)
+        heading = (
+            f"{endpoint} · {identification(replace(fact, product=None, version=None), language)}"
+        )
+        if host is not None:
+            heading = f"{host} · {heading}"
+        details = [
+            _presentation_md(indicator(service_status(fact, language), service_tone(fact)))
+            + (" · " + refs(*fact.imports).markdown() if fact.imports else ""),
+        ]
+        if fact.product or fact.version:
+            product = " ".join(value for value in (fact.product, fact.version) if value)
+            if fact.product_source:
+                product += f" · {label('declarado por el servidor', 'server declared')}"
+            details.append(_presentation_md(product))
+        for lead, values, fields in (
+            (
+                label(
+                    "TLS (confianza del certificado sin verificar)",
+                    "TLS (certificate trust not verified)",
+                ),
+                tls_by_port.pop((host, number), []) if protocol == "tcp" else [],
+                label(
+                    "Protocolo|Cifrado|Huella del certificado|Evidencia",
+                    "Protocol|Cipher|Certificate fingerprint|Evidence",
+                ),
+            ),
+            (
+                label(
+                    "Respuestas de consultas (sin verificar)",
+                    "Service query responses (not verified)",
+                ),
+                responses_by_port.pop((host, number), []) if protocol == "tcp" else [],
+                label("Consulta|Atributos|Evidencia", "Query|Attributes|Evidence"),
+            ),
+            (
+                label("Otras declaraciones de la fuente", "Additional source claims"),
+                claims_by_port.pop((host, endpoint), []),
+                label(
+                    "Servicio|Producto|Versión|Procedencia|Evidencia",
+                    "Service|Product|Version|Provenance|Evidence",
+                ),
+            ),
+        ):
+            if values:
+                details.append(f"**{lead}**\n\n" + _table(fields.split("|"), values))
+        service_details.append((_presentation_md(heading), "\n\n".join(details)))
+    chapter(
+        label("Detalle por servicio", "Service details"),
+        *service_details,
         (
-            label("TLS (certificado no verificado)", "TLS (certificate trust not verified)"),
+            label("TLS en otros puertos observados", "TLS on other observed ports"),
             _table(
                 label(
-                    "Objetivo|Puerto|Protocolo|Cifrado|SHA-256 del certificado|Evidencia",
-                    "Target|Port|Protocol|Cipher|Certificate SHA-256|Evidence",
+                    "Objetivo|Puerto|Protocolo|Cifrado|Huella del certificado|Evidencia",
+                    "Target|Port|Protocol|Cipher|Certificate fingerprint|Evidence",
                 ).split("|"),
-                tls,
+                [[*endpoint, *row] for endpoint, rows in tls_by_port.items() for row in rows],
             ),
         ),
         (
-            label(
-                "Respuestas de consultas (sin verificar)", "Service query responses (not verified)"
-            ),
+            label("Otras respuestas de consultas", "Other service query responses"),
             _table(
                 label(
                     "Objetivo|Puerto|Consulta|Atributos|Evidencia",
                     "Target|Port|Query|Attributes|Evidence",
                 ).split("|"),
-                responses,
+                [[*endpoint, *row] for endpoint, rows in responses_by_port.items() for row in rows],
             ),
         ),
-    )
-    chapter(
-        label("Productos y versiones", "Products and versions"),
         (
-            None,
+            label("Inventario Windows y directorio", "Windows and directory inventory"),
             _table(
                 label(
-                    "Objetivo|Puerto|Producto|Versión|Procedencia|Evidencia",
-                    "Target|Port|Product|Version|Provenance|Evidence",
+                    "Objetivo|Campo|Valor|Fuente|Evidencia", "Target|Field|Value|Source|Evidence"
                 ).split("|"),
-                products,
+                windows_inventory,
             ),
         ),
         (
@@ -1191,7 +1278,7 @@ def report(
                     "Objetivo|Puerto|Servicio|Producto|Versión|Procedencia|Evidencia",
                     "Target|Port|Service|Product|Version|Provenance|Evidence",
                 ).split("|"),
-                claims,
+                [row for row in claims if tuple(row[:2]) in claims_by_port],
             ),
         ),
     )
@@ -1222,88 +1309,61 @@ def report(
             ),
         ),
         (
-            label("Observaciones para revisión", "Observations for review"),
+            label("Observaciones para revisión manual", "Observations for manual review"),
             _table(
                 label(
-                    "Objetivo|Título|Categoría|Revisión|ID|Evidencia",
-                    "Target|Title|Category|Review|ID|Evidence",
+                    "Objetivo|Título|Categoría|Revisión|Evidencia",
+                    "Target|Title|Category|Review|Evidence",
                 ).split("|"),
                 findings,
             ),
         ),
-        (
-            label("Inventario Windows y directorio", "Windows and directory inventory"),
-            _table(
-                label(
-                    "Objetivo|Campo|Valor|Fuente|Evidencia",
-                    "Target|Field|Value|Source|Evidence",
-                ).split("|"),
-                windows_inventory,
-            ),
-        ),
     )
     chapter(
-        label("Enumeración web", "Web enumeration"),
+        label("Alcance y cobertura", "Scope and coverage"),
         (
             None,
-            label(
-                "**Alcance de rutas.** Una ruta sin prueba registrada queda como no probada. "
-                "Las referencias pendientes y las omisiones tienen su propio estado. "
-                "Una consulta sin respuesta válida no acredita la ausencia del recurso.",
-                "**Path coverage.** A path with no recorded test remains untested. Pending "
-                "references and deliberate omissions have separate states. A query without "
-                "a usable response does not establish that the resource is absent.",
-            )
-            if recorded_run and groups
-            else "",
-        ),
-        (
-            label("Recursos agrupados por respuesta", "Resources grouped by answer"),
             _table(
                 label(
-                    "Origen|Resultado|Rutas|Estado|Evidencia",
-                    "Origin|Result|Paths|State|Evidence",
+                    "Objetivo|Alcance registrado|Perfil|Ejecución|Cobertura|TCP examinados",
+                    "Target|Recorded scope|Profile|Run|Coverage|TCP examined",
                 ).split("|"),
-                web_rows,
+                coverage,
             ),
         ),
+        (None, coverage_notes()),
         (
-            label("Información declarada por el sitio", "Information the site declares"),
+            label("Operaciones completadas", "Completed operations"),
             _table(
-                label(
-                    "Origen|Tipo|Observación|Evidencia", "Origin|Type|Observation|Evidence"
-                ).split("|"),
-                web_facts,
-            ),
-        ),
-        (
-            label("Cabeceras HTTP seleccionadas", "Selected HTTP headers"),
-            _table(
-                label(
-                    "Origen|Cabecera|Valor|Rutas|Evidencia",
-                    "Origin|Header|Value|Paths|Evidence",
-                ).split("|"),
-                header_rows,
+                [label("Operación", "Operation"), label("Registros", "Records")],
+                [list(item) for item in completed_names.items()],
             ),
         ),
     )
-    chapter(
-        label("Evidencias y referencias", "Evidence and references"),
-        (
-            None,
-            _evidence_block(
-                imports,
-                evidence_href,
-                obsidian,
-                es,
-                refs,
-                indicator,
-                word,
-                damaged,
-                omitted_originals,
+    if recorded_run:
+        methods_note = label(
+            "Configuración y resultados recuperados de los resúmenes y eventos asociados.",
+            "Settings and results from the associated summaries and audit events.",
+        )
+        chapter(
+            label("Metodología registrada", "Recorded methodology"),
+            (
+                None,
+                _callout(
+                    "info",
+                    label("Configuración registrada", "Recorded configuration"),
+                    methods_note,
+                )
+                if obsidian
+                else methods_note,
             ),
-        ),
-    )
+            *(
+                (tool, _table([label("Dato", "Field"), label("Registro", "Record")], rows))
+                for tool, rows in methodology.sections(
+                    recorded_run, es, safe_url, view.data["resources"]
+                )
+            ),
+        )
     operations_note = ""
     if (failed or run_failed) and obsidian:
         operations_note = _callout(
@@ -1328,17 +1388,56 @@ def report(
             ),
         ),
     )
+    evidence_summary = label(
+        f"**Integridad del alcance mostrado.** {verified}/{len(imports)} importaciones "
+        "verificadas por SHA-256.",
+        f"**Integrity of this scope.** {verified}/{len(imports)} imports verified by SHA-256.",
+    )
+    if recorded_run and recorded_run.unattributed:
+        unattributed_count = len(recorded_run.unattributed)
+        evidence_summary += "\n\n" + label(
+            "Importaciones del objetivo sin atribución fiable a la ejecución: "
+            f"{unattributed_count}.",
+            f"Target imports without reliable attribution to the run: {unattributed_count}.",
+        )
+        if not evidence_href:
+            evidence_summary += " " + ", ".join(f"#{i}" for i in recorded_run.unattributed) + "."
+    if recorded_run and evidence_href and not imports:
+        evidence_summary += "\n\n" + label(
+            f"[Manifiesto de evidencias]({evidence_href}).",
+            f"[Evidence manifest]({evidence_href}).",
+        )
+    chapter(
+        label("Evidencias y referencias", "Evidence and references"),
+        (None, evidence_summary if imports or recorded_run else ""),
+        (
+            None,
+            _evidence_block(
+                imports,
+                evidence_href,
+                obsidian,
+                es,
+                refs,
+                indicator,
+                word,
+                damaged,
+                omitted_originals,
+            ),
+        ),
+    )
     limits = label(
         "Los datos ausentes y las operaciones no ejecutadas dejan incógnitas sobre el objetivo. "
         "Las respuestas acreditan el protocolo observado. Los productos y versiones declarados "
         "dependen de su fuente. Un indicio tentativo conserva su incertidumbre. El estado actual "
         "queda fuera del alcance de este informe descriptivo. "
+        "No use ZeroScope durante el examen OSCP+. OffSec no ha aprobado el proyecto. "
         "El informe omite consultas y fragmentos de URL. Revise posibles datos sensibles antes de "
         "compartirlo. La auditoría puede carecer de salidas originales.",
         "Missing data and unexecuted operations leave the target's state open. "
         "Responses establish the observed protocol. Declared products and versions depend on "
         "their source. Tentative indications remain uncertain. Current state is outside the scope "
         "of this descriptive report. "
+        "Do not use ZeroScope during the OSCP+ exam. OffSec has not approved the project. "
         "The report omits URL queries and fragments. Review for sensitive data before sharing. "
         "The audit trail may lack original output.",
     )
@@ -1362,18 +1461,6 @@ def _short_hash(value: object) -> str:
 
 
 ROW_ITEMS = 8
-
-
-def _counted(paths: list[str]) -> list[str]:
-    """Each path once, with ``×N`` when several records show the same path.
-
-    Queries and fragments are never shown, so ``/a?x=1`` and ``/a?x=2`` both display as ``/a``;
-    the count keeps them from looking like one record.
-    """
-    seen: dict[str, int] = {}
-    for path in paths:
-        seen[path] = seen.get(path, 0) + 1
-    return [f"{path} ×{count}" if count > 1 else path for path, count in seen.items()]
 
 
 def _chunks(items: list[str]) -> list[list[str]]:
@@ -1470,8 +1557,10 @@ def _windows_rows(address, found, es, refs, where) -> list[list[object]]:
     return rows
 
 
-def _evidence_block(imports, href, obsidian, es, refs, indicator, word, damaged, omitted) -> str:
-    """Evidence chapter: the full hash table when self-contained, a grouped summary otherwise."""
+def _evidence_block(
+    imports, href, obsidian, es, refs, indicator, word, damaged, omitted, *, manifest=False
+) -> str:
+    """Link to the manifest or embed local anchors for a standalone document."""
 
     def label(spanish: str, english: str) -> str:
         return spanish if es else english
@@ -1499,8 +1588,8 @@ def _evidence_block(imports, href, obsidian, es, refs, indicator, word, damaged,
                     [
                         EvidenceRef((item["id"],), anchor=True),
                         item["kind"],
-                        item["time"],
-                        item["sha256"],
+                        item["time"] if manifest else None,
+                        item["sha256"] if manifest else None,
                         indicator(word(item["integrity"]), tone.get(item["integrity"], "neutral")),
                     ]
                     for item in imports
@@ -1656,14 +1745,74 @@ def _open_vault(vault: Path) -> Path:
     return vault
 
 
-def export_obsidian_run(root: Path, vault: Path, run: RecordedRun, content: str) -> Path:
-    """Add a self-contained run note without updating the accumulated workspace notes."""
+def run_manifest(root: Path, run: RecordedRun, language: str) -> str:
+    """Keep identifiers, timestamps and complete evidence hashes separate from discoveries."""
+    es = language == "es"
+    view = run.view(root)
+    imports, omitted = _import_rows(root, view.imports)
+    damaged = sum(item["integrity"] == "ERROR" for item in imports)
+    title = "Manifiesto de evidencias" if es else "Evidence manifest"
+    parts = [
+        f"# {title} · {_presentation_md(run.target)} ({run.number})",
+        f"[{('Informe' if es else 'Report')}]({run.filename})",
+        f"**UUID** · `{run.group}`",
+    ]
+    attempt_rows = [
+        [row["event_id"], row.get("started_at"), row.get("outcome")] for row in run.attempts
+    ]
+    parts.append(_table(["UUID", "UTC", "Resultado" if es else "Outcome"], attempt_rows))
+    parts.append(
+        _evidence_block(
+            imports,
+            None,
+            False,
+            es,
+            EvidenceRef,
+            lambda value, _tone: value,
+            lambda value: labels.state(value, es),
+            damaged,
+            omitted,
+            manifest=True,
+        )
+    )
+    wordlists = {
+        (str(item.get("path") or ""), str(item.get("sha256") or ""))
+        for event in run.tool_events
+        if isinstance(item := event.get("wordlist"), dict)
+    }
+    if wordlists:
+        parts.append(_table(["Wordlist", "SHA-256"], [list(item) for item in sorted(wordlists)]))
+    certificates = [
+        [
+            row["port"],
+            row["certificate_sha256"],
+            EvidenceRef((row["import_id"],), available=run.references),
+        ]
+        for row in view.data["tls"]
+    ]
+    if certificates:
+        parts.append(_table(["TLS", "SHA-256", "Evidencia" if es else "Evidence"], certificates))
+    missing = run.references - {row["id"] for row in imports}
+    if missing:
+        label = "Referencias sin una importación verificable" if es else "Unresolved import links"
+        parts.append(f"{label} · " + ", ".join(f"#{identifier}" for identifier in sorted(missing)))
+    if run.unattributed:
+        title = "Importaciones sin atribución fiable" if es else "Unattributed imports"
+        parts.append(f"{title} · " + ", ".join(f"#{identifier}" for identifier in run.unattributed))
+    return "\n\n".join(filter(None, parts)) + "\n"
+
+
+def export_obsidian_run(
+    root: Path, vault: Path, run: RecordedRun, content: str, manifest: str
+) -> Path:
+    """Publish a run note and its companion manifest in the vault."""
     vault = _open_vault(vault)
     workspaces = vault / "ZeroScope" / "Workspaces"
     with exclusive(workspaces):
         known = read_view(root).known_targets or {run.target}
         base = claim(workspaces, workspace_identity(root), primary_target(known))
         destination = base / "Runs" / run.filename
+        write_managed(destination.with_name(run.manifest_name), manifest, run_group=run.group)
         write_managed(destination, content, run_group=run.group)
         return destination
 

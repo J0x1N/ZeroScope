@@ -419,6 +419,7 @@ def _record_run(session: Session, outcome: str) -> str:
             "tool": "ZeroScope",
             "operation": "run-summary",
             "report_group": session.report_group,
+            "report_imports": sorted(set(session.imports)),
             "target": session.target,
             "workspace": str(session.root),
             "profile": session.profile,

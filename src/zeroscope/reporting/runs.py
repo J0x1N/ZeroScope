@@ -1,6 +1,7 @@
-"""Scope local reporting to import IDs explicitly referenced by a recorded run."""
+"""Attribute stored imports and tool records to recorded runs for local reporting."""
 
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from hashlib import sha256
@@ -27,6 +28,7 @@ class RecordedRun:
     attempt_ids: tuple[str, ...]
     attempts: tuple[dict, ...]
     tool_events: tuple[dict, ...]
+    unattributed: tuple[int, ...]
 
     @property
     def filename(self) -> str:
@@ -36,8 +38,12 @@ class RecordedRun:
             name += "-" + sha256(scope.encode()).hexdigest()[:16]
         return f"run-{name}-({self.number}).md"
 
+    @property
+    def manifest_name(self) -> str:
+        return f"{self.filename.removesuffix('.md')}.evidence.md"
+
     def view(self, root: Path) -> ViewData:
-        view = read_view(root, self.target)
+        view = read_view(root, self.target, linked_imports=self.references)
         imports = [row for row in view.imports if row["id"] in self.references]
         selected = {row["id"] for row in imports}
         return replace(
@@ -56,7 +62,8 @@ class RecordedRun:
 
 
 def _references(event: dict) -> frozenset[int]:
-    candidates = []
+    linked = event.get("report_imports")
+    candidates = list(linked) if isinstance(linked, list) else []
     discovery = event.get("discovery")
     if isinstance(discovery, dict):
         detection = discovery.get("service_detection")
@@ -66,7 +73,8 @@ def _references(event: dict) -> frozenset[int]:
                     candidates.extend(item["imports"])
                 if item is detection:
                     candidates.append(item.get("import"))
-    for step in event.get("steps", []):
+    steps = event.get("steps")
+    for step in steps if isinstance(steps, list) else ():
         if isinstance(step, dict) and step.get("status") in {"completed", "partial"}:
             match = _IMPORT_DETAIL.fullmatch(str(step.get("detail", "")))
             if match:
@@ -117,6 +125,72 @@ def _within(event: dict, summary: dict) -> bool:
         return False
 
 
+def _invocation(event: dict) -> tuple[str, str | None]:
+    args = event.get("arguments")
+    if event.get("operation") or event.get("tool") != "ZeroScope" or not isinstance(args, list):
+        return "", None
+    index = 0
+    while index < len(args) and isinstance(args[index], str):
+        option, equals, _ = args[index].partition("=")
+        if option not in ("--color", "--tee"):
+            break
+        index += 1 if equals else 2
+    if index < len(args) and args[index] == "--":
+        index += 1
+    command = args[index : index + 1]
+    target = _address(args[index + 1]) if len(args) > index + 1 else None
+    return (command[0], target) if command and isinstance(command[0], str) else ("", None)
+
+
+def _legacy_owner(
+    event: dict, summary: dict, invocations: list[tuple[dict, str, str | None]]
+) -> bool:
+    """Attribute an otherwise unlinked event only inside an unambiguous scan invocation."""
+    covering = [
+        (command, kind, target)
+        for command, kind, target in invocations
+        if target in (None, summary["target"]) and _within(event, command)
+    ]
+    return (
+        len(covering) == 1
+        and covering[0][1:] == ("scan", summary["target"])
+        and _within(summary, covering[0][0])
+        and _within(event, summary)
+    )
+
+
+def _event_imports(event: dict) -> set[int]:
+    return {
+        event[key]
+        for key in ("import_id", "certificate_import_id")
+        if type(event.get(key)) is int and event[key] > 0
+    }
+
+
+def output_import_index(imports: Iterable[dict]) -> dict[tuple[str, str], list[int]]:
+    by_output: dict[tuple[str, str], list[int]] = {}
+    for item in imports:
+        by_output.setdefault((item["source_path"], item["sha256"]), []).append(item["id"])
+    return by_output
+
+
+def matching_output_imports(event: dict, by_output: dict[tuple[str, str], list[int]]) -> set[int]:
+    """Match recorded output paths and hashes to import metadata without opening those paths."""
+    matched = set()
+    files = event.get("generated_files")
+    for item in files if isinstance(files, list) else ():
+        if (
+            isinstance(item, dict)
+            and item.get("type") in ("stdout", "xml", "result", "response", "certificate")
+            and isinstance(item.get("path"), str)
+            and isinstance(item.get("sha256"), str)
+        ):
+            candidates = by_output.get((item["path"], item["sha256"]), ())
+            if len(candidates) == 1:
+                matched.add(candidates[0])
+    return matched
+
+
 def select_run(root: Path, selector: str, target: str | None = None) -> RecordedRun:
     """Resolve an attempt to the current report for its logical run."""
     if selector != "latest" and not _RUN_ID.fullmatch(selector):
@@ -164,39 +238,67 @@ def select_run(root: Path, selector: str, target: str | None = None) -> Recorded
         _validate_summary(event)
     own_refs = {event["event_id"]: _references(event) for event in own}
     tagged = seen_attempts[selected]
-    tools = tuple(
-        event
+    invocations = [
+        (event, command, target)
         for event in events
-        if event.get("operation") not in ("run-summary", "scan-checkpoint", "authorization")
-        and _address(event.get("target")) == address
-        and (
-            (isinstance(event.get("report_attempt"), str) and event["report_attempt"] in tagged)
-            or (
-                "report_attempt" not in event
-                and type(event.get("import_id")) is int
-                and any(
-                    event["import_id"] in own_refs[summary["event_id"]] and _within(event, summary)
-                    for summary in own
-                )
+        for command, target in [_invocation(event)]
+        if command in {"scan", "web", "tls", "smb", "banner", "dns", "ldap", "udp", "import"}
+    ]
+    summaries = [
+        summary
+        for (target, _), group_summaries in attempts.items()
+        if target == address
+        for summary in group_summaries
+    ]
+    all_attempts = {
+        identifier
+        for (target, _), identifiers in seen_attempts.items()
+        if target == address
+        for identifier in identifiers
+    }
+    by_output = output_import_index(read_view(root).imports)
+    tools = []
+    attributed = set().union(*own_refs.values())
+    already_linked = set().union(*map(_references, summaries))
+    for event in events:
+        if (
+            event.get("operation") in ("run-summary", "scan-checkpoint", "authorization")
+            or _address(event.get("target")) != address
+        ):
+            continue
+        stamp = event.get("report_attempt")
+        if "report_attempt" not in event and event.get("tool") not in (None, "ZeroScope"):
+            owners = [s for s in summaries if _legacy_owner(event, s, invocations)]
+            if len(owners) == 1:
+                stamp = owners[0]["event_id"]
+        if isinstance(stamp, str) and stamp in all_attempts:
+            imports = _event_imports(event) | matching_output_imports(event, by_output)
+            already_linked.update(imports)
+            if stamp in tagged:
+                attributed.update(imports)
+                tools.append(event)
+        elif (
+            "report_attempt" not in event
+            and type(event.get("import_id")) is int
+            and any(
+                event["import_id"] in own_refs[summary["event_id"]] and _within(event, summary)
+                for summary in own
             )
-        )
-    )
+        ):
+            # Older reports could describe a tool event already linked by its import ID. That
+            # alone does not establish ownership of its other outputs.
+            tools.append(event)
+    references = frozenset(attributed)
+    view = read_view(root, address)
     return RecordedRun(
         own[-1]["event_id"],
         address,
         own[-1],
-        frozenset().union(
-            *own_refs.values(),
-            {
-                event[key]
-                for event in tools
-                for key in ("import_id", "certificate_import_id")
-                if type(event.get(key)) is int and event[key] > 0
-            },
-        ),
+        references,
         group,
         numbers[address][group],
         tuple(tagged),
         own,
-        tools,
+        tuple(tools),
+        tuple(sorted(row["id"] for row in view.imports if row["id"] not in already_linked)),
     )

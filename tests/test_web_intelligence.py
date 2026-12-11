@@ -195,7 +195,7 @@ def test_web_intelligence_reaches_all_views_and_reports(tmp_path):
         assert "Drupal" in shown.output and "jQuery" in shown.output
         assert "confirmed" in shown.output and "probable" in shown.output
     output = report(root, TARGET, language="en")
-    assert "Information the site declares" in output and "Drupal" in output
+    assert "Observed technologies" in output and "Drupal" in output
     assert "jQuery" in output
     assert "Referenced, not requested" in output and "/future" in output
     assert "secret" not in output

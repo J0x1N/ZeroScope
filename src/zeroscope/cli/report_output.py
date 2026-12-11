@@ -12,6 +12,7 @@ from zeroscope.reporting.reports import (
     export_obsidian,
     export_obsidian_run,
     report,
+    run_manifest,
     write_managed,
     write_snapshot,
 )
@@ -37,10 +38,20 @@ def publish_report(
             # The latest saved attempt may have changed while waiting for an earlier export.
             recorded = select_run(root, recorded.identifier)
             path = root / "reports" / recorded.filename
-            content = report(root, language=language, obsidian=True, recorded_run=recorded)
+            content = report(
+                root,
+                language=language,
+                obsidian=True,
+                evidence_href=recorded.manifest_name,
+                recorded_run=recorded,
+            )
+            manifest = run_manifest(root, recorded, language)
+            write_managed(
+                path.with_name(recorded.manifest_name), manifest, run_group=recorded.group
+            )
             write_managed(path, content, run_group=recorded.group)
             _announce(root, path, recorded, manual)
-            _vault(root, vault, recorded, None, language, manual, path, content)
+            _vault(root, vault, recorded, None, language, manual, path, content, manifest)
         return
     content = report(root, target, language)
     path = write_snapshot(root / "reports" / "report.md", content)
@@ -79,12 +90,13 @@ def _vault(
     manual: bool,
     path: Path,
     content: str,
+    manifest: str = "",
 ) -> None:
     if vault is None:
         return
     try:
         destination = (
-            export_obsidian_run(root, vault, recorded, content)
+            export_obsidian_run(root, vault, recorded, content, manifest)
             if recorded
             else export_obsidian(root, vault, target, language)
         )

@@ -69,12 +69,13 @@ def test_other_settings_and_another_nmap_are_said_aloud(root, monkeypatch, answe
     lab(monkeypatch, newer)
     updated = invoke("scan", TARGET, "--resume", "-w", str(root))
     assert "examined with Nmap version 7.99, the rest with Nmap version 7.991" in flat(updated)
-    (path,) = (root / "reports").glob("*.md")
+    (path,) = (root / "reports").glob("run-*).md")
     assert path.name == f"run-{TARGET}-(1).md"
     summaries = [e for e in read_events(root) if e.get("operation") == "run-summary"]
     text = path.read_text(encoding="utf-8")
     assert len({e["report_group"] for e in summaries}) == 1
-    assert all(e["event_id"] in text for e in summaries)
+    manifest = path.with_suffix(".evidence.md").read_text(encoding="utf-8")
+    assert all(e["event_id"] in manifest for e in summaries)
     again = invoke("report", "prepare", "--run", summaries[0]["event_id"], "-w", str(root))
     assert again.exit_code == 0 and str(path) in again.output
     assert path.read_text(encoding="utf-8") == text

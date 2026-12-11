@@ -639,14 +639,18 @@ Commands:
 | `zeroscope scan TARGET -v` | Restores the detailed stream: every planned command, evidence file and response |
 | `zeroscope scan TARGET --dry-run` | The plan and tools found; no traffic or new workspace, but an existing workspace may receive audit events |
 
-Reports open with an executive summary and follow one order: scope and coverage, ports and
-services, products and versions with their provenance, key findings, web enumeration, evidence and
-references, incomplete operations and limitations. Empty chapters, rows and columns are omitted,
-and repeated HTTP answers share one row. A Markdown file links import IDs to its own import table;
-an Obsidian export links them to `Evidence/manifest.md`, which keeps the full SHA-256 digests and
-the verification status, so the note body carries no digests. Reports suppress URL queries,
-fragments and sensitive HTTP headers. Review the report before sharing. Workspace paths, hostnames,
+Reports open with the target and a compact summary of discoveries. The port inventory includes
+stored closed and filtered ports and distinguishes tool identification, protocol responses,
+server declarations, and tentative indications. Web results come next. Each visible path has
+its own row in the relevant response or reference section, with methods grouped when possible.
+A separate detail section covers each recorded open service. Coverage, methodology, incomplete
+operations and verification follow the discoveries. Web paths omit URL queries and fragments.
+Cookie names and selected attributes are shown without cookie values. Workspace paths, hostnames,
 product strings and other recorded labels may still be sensitive.
+
+Verification is scoped to the imports shown. Full SHA-256 digests and audit timestamps are kept
+in the manifest for saved runs and Obsidian exports. Standalone Markdown reports keep local
+evidence anchors and integrity results. Use `import-info ID` to inspect the full recorded metadata.
 
 Terminal color is automatic. Set `--color always` or `--color never` before the subcommand to
 choose explicitly. A non-empty `NO_COLOR` or `TERM=dumb` disables color in all modes, including
@@ -669,24 +673,31 @@ indicators, without custom CSS or plugins. Standard Markdown exports keep their 
 `reports/report.md`. It reuses identical snapshots and uses numbered filenames for changes.
 With `--run latest` or `--run UUID` it writes a numbered note such as
 `reports/run-192.0.2.10-(1).md`. The workspace audit orders runs independently for each IP.
-IPv6 uses hyphens in place of colons. A resumed run keeps the same number and the note lists
-its attempt UUIDs. Re-exporting updates the managed block in that note, retaining personal text
+IPv6 uses hyphens in place of colons. A resumed run keeps the same number. The companion
+`run-IP-(number).evidence.md` lists the attempt UUIDs, timestamps, full hashes and import anchors. Re-exporting updates the managed block in that note, retaining personal text
 and other runs. Existing UUID-named reports stay where they are. Legacy summaries lacking
 an explicit resume link are counted individually. A run still needs a saved summary to export.
 
-Run reports show the methodology and route outcomes supported by linked audit records and
-imports. Missing fields are marked as unrecorded. A path outside the recorded tests stays
-untested. Workspace-wide findings remain available in the accumulated report.
+Run reports include imports linked by the summary or the stored attempt events. For older
+records, recovery requires a single matching scan invocation and summary, a matching target,
+and a tool event with an import ID or a generated output matching an import's path and SHA-256.
+Attribution uses local audit and database records. Imports without a reliable link are listed
+in the companion manifest when they can be associated with the target.
 
-`--vault` also exports to an existing Obsidian vault. A run-specific export is a self-contained
-`Runs/run-IP-(number).md` note. Run reports use native Obsidian callouts in both destinations.
-Ordinary Markdown viewers display those callouts as blockquotes. An accumulated export updates the workspace's managed vault
-notes. The command displays the file locations and keeps the Markdown snapshot if the vault
+The methodology lists the extensions recorded for Gobuster. For example, an entry named
+`search` in `common.txt` with no extensions recorded does not establish that `/search.php` was
+tested. Check the HTTP results for evidence of that literal path. Missing arguments are marked
+as unrecorded. Workspace-wide findings remain available in the accumulated report.
+
+`--vault` also exports to an existing Obsidian vault. A run-specific export places the report and
+its companion manifest together in `Runs/`. Run reports use native Obsidian callouts in both
+destinations. Ordinary Markdown viewers display those callouts as blockquotes. An accumulated
+export updates the workspace's managed vault notes and `Evidence/manifest.md`. The command displays the file locations and keeps the Markdown snapshot if the vault
 export fails. Files publish atomically on supported filesystems. A vault export updates one note
 at a time. Review and retain reports as derived documents alongside the original evidence.
 
 When `scan` saves its final run summary, it automatically writes the same local Markdown
-snapshot to `reports/run-IP-(number).md` and prints the full path. A recorded failure or interruption
+report and companion manifest in `reports/` and prints the full path of the report. A recorded failure or interruption
 still produces a report with the evidence available. Dry runs produce no report. Set
 `ZEROSCOPE_OBSIDIAN_VAULT` to an existing vault directory to also write a run note. Previous
 reports and notes are preserved. Export errors appear separately from the execution status,

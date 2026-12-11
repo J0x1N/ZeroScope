@@ -40,9 +40,7 @@ def test_port_table_product_and_version_remain_unidentified(tmp_path, service):
 
 def consolidated(rendered: str) -> str:
     """Ports, services, products and versions, without the raw claims kept for comparison."""
-    start = rendered.split("## Ports and services", 1)[1]
-    chapter = start.split("### Additional source claims", 1)[0]
-    return chapter.split("\n## Key findings", 1)[0].split("\n## Evidence and references", 1)[0]
+    return rendered.split("## Ports and services", 1)[1].split("\n## ", 1)[0]
 
 
 def test_port_label_does_not_promote_fields_into_views_or_findings(tmp_path):
